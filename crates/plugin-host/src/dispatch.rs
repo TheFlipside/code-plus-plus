@@ -200,9 +200,9 @@ pub const NPPM_GETBOOKMARKID: u32 = NPPMSG + 111;
 /// whether the host is actually following the system flip (the
 /// user can override host-level dark mode independently of the
 /// system setting). Code++ answers from the shell's stored colour
-/// scheme: TRUE on GTK while its theme is dark and on macOS while the
-/// application's appearance is, FALSE on Win32, which draws the light
-/// scheme only so far (DESIGN.md §7.4).
+/// scheme: TRUE on GTK while its theme is dark, and on macOS and Win32
+/// while Preferences → Dark Mode, or the system's appearance it follows,
+/// says dark (DESIGN.md §7.4).
 pub const NPPM_ISDARKMODEENABLED: u32 = NPPMSG + 107;
 /// wparam: size of the plugin's `NppDarkModeColors` struct
 ///         (host validates against `sizeof(NppDarkModeColors)`).
@@ -457,15 +457,13 @@ pub const NPPN_SNAPSHOTDIRTYFILELOADED: u32 = NPPN_FIRST + 18;
 /// recover the file). Plugins gating on file lifecycle audit-log
 /// this alongside `FILEOPENED` / `FILECLOSED`.
 pub const NPPN_FILEDELETED: u32 = NPPN_FIRST + 26;
-/// The OS-level dark/light theme preference changed. On Windows
-/// this is detected via `WM_SETTINGCHANGE` with the
-/// `"ImmersiveColorSet"` setting key. Plugins that paint their
-/// own chrome use this to re-read the system colour state and
-/// repaint. Code++ does not yet ship its own dark-mode rendering
-/// (a Phase 5 polish item alongside the dialog-template work in
-/// DESIGN.md §7.4) — the host fires the notification anyway so
-/// dark-mode-aware plugins (NppDarkMode-style tooling) can react
-/// to the live theme flip without the host holding them up.
+/// Code++'s colour scheme turned dark or light, and the editor has been
+/// restyled in it (`Shell::set_colour_scheme`), so
+/// [`NPPM_ISDARKMODEENABLED`] and [`NPPM_GETDARKMODECOLORS`] already
+/// answer for the new scheme. On Windows the system's own change is
+/// seen as `WM_SETTINGCHANGE` with the `"ImmersiveColorSet"` setting
+/// key, and is sent on only when the scheme follows the system and so
+/// changed (DESIGN.md §7.4).
 pub const NPPN_DARKMODECHANGED: u32 = NPPN_FIRST + 27;
 /// App is about to commit to shutdown. Plugins use this to save
 /// their own state alongside the host's session save. Upstream

@@ -44,7 +44,6 @@ use codepp_editor::EditorHandle;
 use codepp_scintilla_sys::{
     Sci_CharacterRangeFull, Sci_RangeToFormatFull, Sci_Rectangle, SCI_FORMATRANGEFULL,
     SCI_GETLENGTH, SCI_SETPRINTCOLOURMODE, SCI_SETPRINTMAGNIFICATION, SCI_SETPRINTWRAPMODE,
-    SC_PRINT_COLOURONWHITEDEFAULTBG,
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -475,10 +474,12 @@ fn default_printer_job() -> Option<PrintJob> {
 /// Configure the Scintilla view's print-side settings that both the
 /// real print pipeline and the on-screen Print Preview need.
 ///
-/// * `SC_PRINT_COLOURONWHITEDEFAULTBG` — lexer colours preserved,
-///   but every "default background" style gets forced to white so
-///   we don't burn the user's ink budget rendering a dark-theme
-///   backdrop. Matches N++'s default.
+/// * The scheme's print colour mode
+///   ([`codepp_editor::theme::print_colour_mode`]): in the light scheme
+///   `SC_PRINT_COLOURONWHITEDEFAULTBG`, lexer colours preserved but
+///   every "default background" style forced to white, N++'s default;
+///   in the dark scheme every colour's lightness turned over, on white,
+///   so its light text prints dark.
 /// * Magnification zero — use the same point-size the on-screen
 ///   editor uses. Scintilla scales font metrics to the target DC
 ///   via `hdc_target` automatically.
@@ -489,7 +490,7 @@ fn default_printer_job() -> Option<PrintJob> {
 pub(crate) fn configure_scintilla_for_print(editor: &EditorHandle) {
     editor.send(
         SCI_SETPRINTCOLOURMODE,
-        SC_PRINT_COLOURONWHITEDEFAULTBG as _,
+        codepp_editor::theme::print_colour_mode(crate::scheme::current()),
         0,
     );
     editor.send(SCI_SETPRINTMAGNIFICATION, 0, 0);

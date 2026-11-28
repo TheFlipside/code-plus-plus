@@ -1,0 +1,413 @@
+//! Whether Code++ is drawn light or dark on Windows (DESIGN.md §7.4, the
+//! dark-mode entry).
+//!
+//! Preferences → Dark Mode chooses light, dark, or the system's, and the
+//! system's is Windows' "Choose your app mode" setting, which Windows
+//! keeps as `AppsUseLightTheme` under the current user's `Personalize`
+//! key ([`system_is_dark`]). The scheme is resolved once at startup,
+//! before anything is styled ([`initial`]), and again when Windows says
+//! the setting changed (`WM_SETTINGCHANGE` with `"ImmersiveColorSet"`) and
+//! when the Preferences dialog closes with a new choice ([`check`]).
+//!
+//! The editor, the Document Map's miniature, the caret line and the fold
+//! margin, printing and the main window's title bar follow the scheme.
+//! The rest of the chrome (menus, toolbar, tab strip, status bar,
+//! dialogs) is still drawn light: Windows has no supported dark mode
+//! for classic controls, and drawing them dark is the next slices of
+//! the entry.
+//!
+//! The scheme in effect is kept here as well as in the shell, for code
+//! that runs with no state borrow (printing) and for `Win32Ui`, which is
+//! made afresh at every split. The shell is the one that decides: it
+//! records a change and then calls `Win32Ui::set_colour_scheme`, which
+//! is the one place this copy is written after startup.
+
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::sync::atomic::Ordering;
+
+use codepp_core::colour::ColourScheme;
+use codepp_core::preferences::Appearance;
+use windows::core::{w, BOOL};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+
+use crate::{state_from_hwnd, PluginCallGuard, PLUGIN_CALL_ACTIVE};
+
+thread_local! {
+    /// The scheme the UI thread draws in. Light until startup has
+    /// resolved it.
+    static CURRENT: Cell<ColourScheme> = const { Cell::new(ColourScheme::Light) };
+}
+
+/// The id of the timer [`check`] sets on the main window when it cannot
+/// reach the window's state, as inside a plugin call that holds it. The
+/// letters "CPSC" so a plugin's own timer on the same window is unlikely
+/// to share it.
+pub(crate) const RETRY_TIMER_ID: usize = 0x4350_5343;
+
+/// How long [`check`] waits before it tries again.
+const RETRY_AFTER_MS: u32 = 250;
+
+/// The scheme the UI thread draws in.
+pub(crate) fn current() -> ColourScheme {
+    CURRENT.with(Cell::get)
+}
+
+/// Record the scheme the shell has decided on. Called by
+/// `Win32Ui::set_colour_scheme` and by [`initial`].
+pub(crate) fn set_current(scheme: ColourScheme) {
+    CURRENT.with(|c| c.set(scheme));
+}
+
+/// The scheme `appearance` stands for, given whether the system's own
+/// appearance is dark.
+pub(crate) const fn scheme_for(appearance: Appearance, system_dark: bool) -> ColourScheme {
+    match appearance {
+        Appearance::Light => ColourScheme::Light,
+        Appearance::Dark => ColourScheme::Dark,
+        Appearance::FollowSystem => {
+            if system_dark {
+                ColourScheme::Dark
+            } else {
+                ColourScheme::Light
+            }
+        }
+    }
+}
+
+/// Whether Windows' app mode is dark: `AppsUseLightTheme` is 0 under
+/// `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`.
+///
+/// The value is what Settings → Personalization → Colors → "Choose your
+/// app mode" writes. A Windows that has no such value, as one older than
+/// Windows 10 1809, is light, and so is a value that cannot be read.
+pub(crate) fn system_is_dark() -> bool {
+    let mut value: u32 = 1;
+    let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: both strings are NUL-terminated literals; `value` and
+    // `size` are live locals that outlive the call, and `size` states
+    // `value`'s size in bytes, which is all `RRF_RT_REG_DWORD` writes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast::<c_void>()),
+            Some(&raw mut size),
+        )
+    };
+    status.is_ok() && value == 0
+}
+
+/// The scheme to start in, recorded here. The caller records it with
+/// `Shell::set_initial_colour_scheme` too.
+pub(crate) fn initial(appearance: Appearance) -> ColourScheme {
+    let scheme = scheme_for(appearance, system_is_dark());
+    tracing::info!(
+        scheme = scheme.name(),
+        ?appearance,
+        "colour scheme at startup"
+    );
+    set_current(scheme);
+    scheme
+}
+
+/// Draw `hwnd`'s title bar in `scheme`, through DWM's
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE` (documented from Windows 11; older
+/// Windows refuse it, and the title bar stays light).
+pub(crate) fn apply_title_bar(hwnd: HWND, scheme: ColourScheme) {
+    let dark = BOOL::from(scheme == ColourScheme::Dark);
+    // SAFETY: `dark` is a live local of the size passed; DWM checks the
+    // window handle.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast::<c_void>(),
+            u32::try_from(std::mem::size_of::<BOOL>()).unwrap_or(4),
+        )
+    };
+    if let Err(e) = result {
+        tracing::debug!(error = ?e, "the title bar's dark mode was refused");
+    }
+}
+
+/// Resolve the scheme again, from the Preferences' choice and the
+/// system's appearance, and hand it to the shell, which restyles and
+/// tells the plugins when it changed. Called when Windows says its app
+/// mode changed, and when the Preferences dialog closes.
+///
+/// Where the window's state cannot be had, inside a call into a plugin
+/// that holds it say, a timer tries again shortly: dropping the change
+/// would leave the editor in the old scheme until the next one.
+///
+/// # Safety
+///
+/// Called on the UI thread that owns `hwnd`, with no `WindowState`
+/// borrow held: the plugins are told of a change from here, and may call
+/// back into the host.
+pub(crate) unsafe fn check(hwnd: HWND) {
+    // Once the quit has begun the session to save is the one on screen,
+    // and no plugin may be told anything more.
+    if crate::quitting() {
+        return;
+    }
+    // SAFETY: the caller's contract.
+    let changed = unsafe {
+        let Some(state) = state_from_hwnd(hwnd) else {
+            check_again_soon(hwnd);
+            return;
+        };
+        let scheme = scheme_for(
+            state.shell.preferences.dark_mode.appearance,
+            system_is_dark(),
+        );
+        let (shell, mut ui) = state.split();
+        // Restyling a User Defined Language buffer sends
+        // `SCN_STYLENEEDED` back into the window procedure while the split
+        // above is live, and its arm would take a second `&mut
+        // WindowState`: the guard makes it decline, as `convert_doc_eols`
+        // has it decline. It drops at the end of this block, before any
+        // plugin is told.
+        let _call_guard =
+            (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter);
+        shell.set_colour_scheme(&mut ui, scheme)
+    };
+    if changed {
+        // SAFETY: the caller's contract; no borrow is held here.
+        unsafe { crate::fire_queued_notifications(hwnd) };
+    }
+}
+
+/// Check again in [`RETRY_AFTER_MS`], once: the timer is stopped when it
+/// fires, and set again only by a check that still cannot reach the
+/// window's state. Setting it while it is set restarts it, so retries
+/// never stack, and they last only as long as whatever holds the state.
+///
+/// # Safety
+///
+/// Called on the UI thread that owns `hwnd`.
+pub(crate) unsafe fn check_again_soon(hwnd: HWND) {
+    // SAFETY: the caller's contract.
+    if unsafe { SetTimer(Some(hwnd), RETRY_TIMER_ID, RETRY_AFTER_MS, None) } == 0 {
+        tracing::debug!("the colour scheme's retry timer could not be set");
+    }
+}
+
+/// The retry timer fired: stop it, and check again.
+///
+/// # Safety
+///
+/// As [`check`].
+pub(crate) unsafe fn on_retry_timer(hwnd: HWND) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), RETRY_TIMER_ID);
+        check(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_choice_resolves_as_it_says() {
+        for system_dark in [false, true] {
+            assert_eq!(
+                scheme_for(Appearance::Light, system_dark),
+                ColourScheme::Light
+            );
+            assert_eq!(
+                scheme_for(Appearance::Dark, system_dark),
+                ColourScheme::Dark
+            );
+        }
+        assert_eq!(
+            scheme_for(Appearance::FollowSystem, false),
+            ColourScheme::Light
+        );
+        assert_eq!(
+            scheme_for(Appearance::FollowSystem, true),
+            ColourScheme::Dark
+        );
+    }
+
+    #[test]
+    fn the_current_scheme_is_what_was_last_recorded() {
+        set_current(ColourScheme::Dark);
+        assert_eq!(current(), ColourScheme::Dark);
+        set_current(ColourScheme::Light);
+        assert_eq!(current(), ColourScheme::Light);
+    }
+
+    #[test]
+    fn the_system_setting_can_be_read() {
+        // Whatever the machine is set to, the read answers without
+        // panicking; a missing value is light.
+        let _ = system_is_dark();
+    }
+}
+
+/// Source guards for what no unit test can see: where the scheme is
+/// resolved, and that nothing in the backend's styling keeps the light
+/// palette.
+#[cfg(test)]
+mod guards {
+    /// `text` with all whitespace removed, so `cargo fmt` cannot fail a
+    /// needle.
+    fn squashed(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// `lib.rs` up to its first test module, squashed.
+    fn production() -> String {
+        let lib = include_str!("lib.rs");
+        squashed(lib.split("#[cfg(test)]").next().unwrap_or(lib))
+    }
+
+    /// The body of the item that begins at `start`: from its first `{` to
+    /// the brace that closes it.
+    fn body_from(src: &str, start: &str) -> String {
+        let at = src
+            .find(start)
+            .unwrap_or_else(|| panic!("`{start}` is not in lib.rs"));
+        let open = at + src[at..].find('{').expect("a body");
+        let mut depth = 0usize;
+        for (i, c) in src[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return src[open..=open + i].to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("`{start}`'s body does not close");
+    }
+
+    /// The scheme is resolved and recorded before the first styling, so
+    /// the first paint is in it and no plugin is told of a change.
+    #[test]
+    fn the_scheme_is_resolved_before_anything_is_styled() {
+        let src = production();
+        let run = body_from(&src, "pubfnrun(");
+        let resolved = run
+            .find("scheme::initial(shell.preferences.dark_mode.appearance)")
+            .expect("run resolves the scheme");
+        let recorded = run
+            .find("shell.set_initial_colour_scheme(initial_scheme)")
+            .expect("run records it with the shell");
+        let styled = run
+            .find("ui.apply_default_style(&shell.styles)")
+            .expect("run styles the editor");
+        assert!(resolved < recorded && recorded < styled);
+    }
+
+    /// Windows' app-mode change resolves the scheme again, through the
+    /// shell, rather than telling the plugins of every system flip under
+    /// a guard that declines their questions.
+    #[test]
+    fn a_system_change_goes_through_the_check() {
+        let src = production();
+        let arm = body_from(&src, "WM_SETTINGCHANGE=>");
+        assert!(arm.contains("scheme::check(hwnd)"), "{arm}");
+        assert!(!arm.contains("Notification::DarkModeChanged"), "{arm}");
+        assert!(!arm.contains("PluginCallGuard"), "{arm}");
+    }
+
+    /// The editor's styling takes the scheme in effect: no method of
+    /// `Win32Ui`'s `UiPlatform` impl names the light palette.
+    #[test]
+    fn the_editor_is_styled_in_the_scheme_in_effect() {
+        let src = production();
+        let ui = body_from(&src, "implUiPlatformforWin32Ui");
+        assert!(
+            !ui.contains("&LIGHT"),
+            "Win32Ui styles with the light palette"
+        );
+        assert!(
+            !ui.contains("ColourScheme::Light,"),
+            "Win32Ui pins the light scheme"
+        );
+        assert!(ui.contains("scheme::set_current(scheme)"));
+        let style = body_from(&ui, "fnapply_default_style(");
+        for needle in [
+            "entry.colours(scheme)",
+            "apply_caret_and_selection(&self.editor,palette)",
+            "apply_view_colours(&self.editor,view_colours(scheme))",
+            "self.docmap_editor.style_set_back(STYLE_DEFAULT,bg_cref)",
+        ] {
+            assert!(
+                style.contains(needle),
+                "apply_default_style lacks `{needle}`"
+            );
+        }
+    }
+
+    /// The restyle runs under `PluginCallGuard`, so a notification it sends
+    /// back into the window procedure cannot take a second `&mut
+    /// WindowState`; and the guard is gone before the plugins are told.
+    #[test]
+    fn the_restyle_runs_under_the_guard() {
+        let src = squashed(include_str!("scheme.rs"));
+        let src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        let check = body_from(src, "pub(crate)unsafefncheck(");
+        let guard = check
+            .find("then(PluginCallGuard::enter)")
+            .expect("check arms the guard");
+        let restyle = check
+            .find("shell.set_colour_scheme(&mutui,scheme)")
+            .expect("check restyles through the shell");
+        let tell = check
+            .find("crate::fire_queued_notifications(hwnd)")
+            .expect("check tells the plugins");
+        let block_end = check[restyle..]
+            .find('}')
+            .map(|i| restyle + i)
+            .expect("block");
+        assert!(guard < restyle && block_end < tell, "{check}");
+    }
+
+    /// The retry timer is answered: without its arm in `WM_TIMER` a check
+    /// that could not reach the state would set a timer nobody stops and
+    /// never be made again. And Windows' app-mode change is checked again
+    /// a moment later.
+    #[test]
+    fn the_retry_timer_is_answered() {
+        let src = production();
+        let timer = body_from(&src, "WM_TIMER=>");
+        let arm = body_from(&timer, "ifwparam.0==scheme::RETRY_TIMER_ID");
+        assert!(arm.contains("scheme::on_retry_timer(hwnd)"), "{arm}");
+        assert!(arm.contains("catch_unwind"), "{arm}");
+        let change = body_from(&src, "WM_SETTINGCHANGE=>");
+        let check = change.find("scheme::check(hwnd);").expect("checked");
+        let again = change
+            .find("scheme::check_again_soon(hwnd);")
+            .expect("checked again");
+        assert!(check < again, "{change}");
+    }
+
+    /// A changed choice in Preferences is applied once the dialog's borrow
+    /// has ended.
+    #[test]
+    fn a_new_choice_in_preferences_is_checked() {
+        let src = production();
+        let handler = body_from(&src, "fnhandle_preferences_menu(");
+        let set = handler
+            .find("state.shell.set_preferences(new)")
+            .expect("the preferences are stored");
+        let check = handler
+            .find("scheme::check(hwnd)")
+            .expect("the scheme is checked");
+        assert!(set < check);
+    }
+}

@@ -1046,16 +1046,20 @@ typedef struct toolbarIconsWithDarkMode_ {
  * via `NPPN_DARKMODECHANGED` then re-read the live host state
  * via these two queries. On Linux (GTK) Code++ follows the GTK
  * theme: dark when the theme's text is lighter than its window
- * background. On Windows and macOS it draws the light scheme
- * only, so far (DESIGN.md §7.4, the dark-mode entry). */
+ * background. On Windows and macOS it follows Preferences → Dark
+ * Mode: light, dark, or the system's appearance. On Windows the
+ * editor and the title bar follow it, and the rest of the chrome
+ * is still drawn light (DESIGN.md §7.4, the dark-mode entry). */
 
 /* v3: returns BOOL — TRUE iff the host is currently rendering
  *     its own chrome in dark mode. The user can override the
  *     system theme independently of the system setting, so
  *     plugins should re-read this on every NPPN_DARKMODECHANGED
  *     rather than caching from the system signal alone.
- *     Code++: TRUE on Linux while the GTK theme is dark; FALSE on
- *     Windows and macOS. */
+ *     Code++: TRUE while its editor is drawn dark: on Linux while
+ *     the GTK theme is dark, on Windows and macOS while
+ *     Preferences → Dark Mode, or the system's appearance it
+ *     follows, says dark. */
 #define NPPM_ISDARKMODEENABLED            (NPPMSG + 107)
 
 /* Plugin-side payload struct for NPPM_GETDARKMODECOLORS — 12 ×
@@ -1458,13 +1462,14 @@ typedef enum LangType_ {
  *     `"ImmersiveColorSet"`. Plugins that paint their own
  *     chrome (a docked panel, a custom dialog, themed
  *     tooltips) re-read the system colour state and repaint
- *     when they observe this notification. Windows draws no
- *     dark scheme of its own yet, so there the notification
- *     is informational. On Linux (GTK) it is sent when the
- *     GTK theme turns dark or light, once the host has
- *     restyled the editor, so NPPM_ISDARKMODEENABLED and
- *     NPPM_GETDARKMODECOLORS already answer for the new
- *     scheme. macOS does not send it yet. Carries no
+ *     when they observe this notification. Code++ sends it when
+ *     its own scheme turns dark or light, once it has restyled
+ *     the editor, so NPPM_ISDARKMODEENABLED and
+ *     NPPM_GETDARKMODECOLORS already answer for the new scheme:
+ *     on Linux (GTK) when the GTK theme does, on Windows and
+ *     macOS when Preferences → Dark Mode or the system's
+ *     appearance it follows does. A system change that leaves
+ *     Code++'s scheme as it was sends nothing. Carries no
  *     payload; `nmhdr.idFrom` is 0. */
 #define NPPN_DARKMODECHANGED       (NPPN_FIRST + 27)
 #define NPPN_CMDLINEPLUGINMSG      (NPPN_FIRST + 28)

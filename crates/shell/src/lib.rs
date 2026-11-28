@@ -614,9 +614,7 @@ pub trait UiPlatform {
     /// from here on, repaints what it draws in the scheme's colours (the
     /// tab strip's tints), and swaps plugin toolbar images. Required
     /// rather than defaulted: a no-op default would leave a backend that
-    /// draws a dark scheme half-switched while looking implemented. A
-    /// backend that never reports a dark scheme (Win32, until it detects
-    /// one) implements it as nothing to do, and says so.
+    /// draws a dark scheme half-switched while looking implemented.
     fn set_colour_scheme(&mut self, scheme: ColourScheme);
 
     /// Write the colours the host draws its own chrome with in the dark
@@ -2793,9 +2791,7 @@ pub struct Shell {
     /// Whether the editor is drawn light or dark. A backend detects it
     /// and reports it ([`Self::set_initial_colour_scheme`] at startup,
     /// [`Self::set_colour_scheme`] on a change); until one does it is
-    /// [`ColourScheme::Light`], which is what Win32 keeps until it can draw
-    /// its chrome dark (DESIGN.md §7.4, the dark-mode entry). Answers
-    /// `NPPM_ISDARKMODEENABLED`.
+    /// [`ColourScheme::Light`]. Answers `NPPM_ISDARKMODEENABLED`.
     colour_scheme: ColourScheme,
     /// Runtime registry of User Defined Languages loaded from
     /// `<config_dir>/userDefineLangs/` at startup (Phase 4.6 m1b).

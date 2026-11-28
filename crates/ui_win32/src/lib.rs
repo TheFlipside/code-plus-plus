@@ -100,6 +100,7 @@ mod menu_bar_plus;
 mod preferences;
 mod print;
 mod print_preview;
+mod scheme;
 mod tab_menu;
 mod toolbar;
 mod udl_editor;
@@ -2555,11 +2556,26 @@ impl UiPlatform for Win32Ui {
         self.editor.send(SCI_SETSAVEPOINT, 0, 0);
     }
 
-    fn set_colour_scheme(&mut self, _scheme: codepp_core::colour::ColourScheme) {
-        // Nothing to do: Win32 reports no scheme but the light one, so the
-        // shell never changes it here. Its chrome cannot be drawn dark yet
-        // (DESIGN.md §7.4, the dark-mode entry); this is where taking the
-        // dark palette and swapping plugin toolbar images will go.
+    fn set_colour_scheme(&mut self, scheme: codepp_core::colour::ColourScheme) {
+        // The palette `apply_default_style` and `apply_lang` use next,
+        // which the shell calls straight after this, and the one printing
+        // reads. The main window's title bar follows at once. The rest of
+        // the chrome is still drawn light (DESIGN.md §7.4, the dark-mode
+        // entry), so the toolbar keeps the plugins' light images.
+        scheme::set_current(scheme);
+        // SAFETY: `GetParent` on a live child HWND; a failure leaves the
+        // title bar as it was.
+        let main_hwnd = unsafe { GetParent(self.tab_hwnd).unwrap_or_default() };
+        if !main_hwnd.is_invalid() {
+            scheme::apply_title_bar(main_hwnd, scheme);
+            // DWM draws the new caption at the next non-client paint.
+            // SAFETY: live window; repainting its frame changes nothing
+            // else.
+            unsafe {
+                use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_FRAME, RDW_INVALIDATE};
+                let _ = RedrawWindow(Some(main_hwnd), None, None, RDW_FRAME | RDW_INVALIDATE);
+            }
+        }
     }
 
     fn apply_lang(&mut self, lang: LangType) {
@@ -2581,24 +2597,26 @@ impl UiPlatform for Win32Ui {
         // with the GTK backend — see `codepp_editor::theme` for the
         // ordering contract between lexer swap, style-clear and the
         // per-slot colours.
-        // Win32 draws the light scheme only, until it can draw its chrome
-        // dark (DESIGN.md §7.4, the dark-mode entry).
-        codepp_editor::theme::apply_lang_theme(&self.editor, lang, &LIGHT);
+        codepp_editor::theme::apply_lang_theme(
+            &self.editor,
+            lang,
+            codepp_editor::theme::palette(scheme::current()),
+        );
     }
 
     fn apply_default_style(&mut self, styles: &codepp_core::styles::Styles) {
         let entry = styles.effective_default();
         let transparency = styles.effective_transparency();
 
-        // Resolve fg / bg. Malformed hex (impossible from a
-        // round-tripped doc but possible if a user hand-edits
-        // styles.xml) falls back to the built-in default so the
-        // editor stays readable rather than rendering invisible
-        // text on the user's mistake.
-        let fg_rgb = codepp_core::styles::parse_rgb_hex(&entry.fg).unwrap_or((0, 0, 0));
-        let bg_rgb = codepp_core::styles::parse_rgb_hex(&entry.bg).unwrap_or((0xFF, 0xFF, 0xFF));
-        let fg_cref = rgb_to_colorref(fg_rgb);
-        let bg_cref = rgb_to_colorref(bg_rgb);
+        // The scheme's own pair from styles.xml, each colour falling back
+        // to the scheme's default where it does not parse
+        // (`StyleEntry::colours`), so a hand-edited styles.xml leaves the
+        // editor readable rather than rendering invisible text.
+        let scheme = scheme::current();
+        let (fg_rgb, bg_rgb) = entry.colours(scheme);
+        let fg_cref = codepp_core::colour::to_colorref(fg_rgb);
+        let bg_cref = codepp_core::colour::to_colorref(bg_rgb);
+        let palette = codepp_editor::theme::palette(scheme);
 
         // Configure STYLE_DEFAULT first — `SCI_STYLECLEARALL`
         // copies STYLE_DEFAULT to every other style index, so
@@ -2620,9 +2638,21 @@ impl UiPlatform for Win32Ui {
         // style range that `SCI_STYLECLEARALL` resets to
         // `STYLE_DEFAULT`, losing their per-slot colour pairs).
         self.editor.style_clear_all();
-        apply_line_number_margin(&self.editor, &LIGHT);
-        apply_brace_styles(&self.editor, &LIGHT);
-        apply_indent_guide_style(&self.editor, &LIGHT);
+        apply_line_number_margin(&self.editor, palette);
+        apply_brace_styles(&self.editor, palette);
+        apply_indent_guide_style(&self.editor, palette);
+        // The caret, the selection, the caret line and the fold margin:
+        // view state, which `SCI_STYLECLEARALL` leaves, set here so the
+        // startup styling and every change of scheme both reach them.
+        codepp_editor::theme::apply_caret_and_selection(&self.editor, palette);
+        apply_view_colours(&self.editor, view_colours(scheme));
+
+        // The Document Map's miniature takes the same pair, so in the dark
+        // scheme it is not a white strip beside a dark editor. Its margins
+        // are collapsed and its caret hidden, so the pair is all it shows.
+        self.docmap_editor.style_set_fore(STYLE_DEFAULT, fg_cref);
+        self.docmap_editor.style_set_back(STYLE_DEFAULT, bg_cref);
+        self.docmap_editor.style_clear_all();
 
         // Transparency. WS_EX_LAYERED is required for
         // `SetLayeredWindowAttributes` to take effect; when
@@ -3309,11 +3339,10 @@ impl UiPlatform for Win32Ui {
         true
     }
 
-    // `is_dark_mode_enabled` / `dark_mode_colors` deliberately
-    // use the `UiPlatform` trait defaults (`false`), like every
-    // other backend — no backend has host-side dark-mode
-    // rendering yet (tracked in DESIGN.md §7.4). A backend
-    // overrides them only once it actually renders dark chrome.
+    // `dark_mode_colors` keeps the `UiPlatform` default (`false`), so
+    // `NPPM_GETDARKMODECOLORS` answers with Code++'s own dark colours:
+    // this backend takes no colours from the platform (DESIGN.md §7.4,
+    // the dark-mode entry).
 
     fn create_plugin_scintilla(
         &mut self,
@@ -4241,7 +4270,10 @@ impl Win32Ui {
                 "UDL LangType not in registry; falling back to plain text"
             );
             self.editor.clear_lexer();
-            apply_default_styles(&self.editor, &LIGHT);
+            apply_default_styles(
+                &self.editor,
+                codepp_editor::theme::palette(scheme::current()),
+            );
             self.editor.send(SCI_COLOURISE, 0, -1);
             return;
         };
@@ -4252,13 +4284,14 @@ impl Win32Ui {
         // helper puts Scintilla in container mode, installs the
         // palette, and does the bounded initial paint (see its
         // docstring for the `endStyled` / §8 rationale).
-        // A UDL made for a dark editor is shown in its light variant here.
+        // A UDL made for the other scheme is shown in its variant for this
+        // one (`udl_paint::adapt_udl_styles`).
         udl_paint::apply_udl_lang(
             &self.editor,
             &styles,
             &compiled_rules,
             made_for_dark,
-            codepp_core::colour::ColourScheme::Light,
+            scheme::current(),
         );
     }
 }
@@ -4280,22 +4313,96 @@ impl Win32Ui {
 /// must repeat at every doc creation for the same reason.
 const TAB_WIDTH_DEFAULT: usize = 4;
 
-/// Background tint Scintilla paints behind the caret's line so the
-/// user always sees which line is active. `0x00FAE8D6` is BGR for
-/// RGB(214, 232, 250) — a soft pale blue that's clearly distinct
-/// from the default white background without compromising the contrast of
-/// black foreground text.
-const BG_CARET_LINE: u32 = 0x00_FA_E8_D6;
-
-/// Enable caret-line background highlighting and paint the active
-/// line with [`BG_CARET_LINE`]. The visibility flag and back colour
-/// are view state (not a style index), so unlike
-/// [`apply_line_number_margin`] this does not need to be re-applied
-/// after `SCI_STYLECLEARALL` — one call at editor creation is
-/// enough.
+/// Enable caret-line background highlighting. Its colour is the
+/// scheme's ([`ViewColours::caret_line`], set by
+/// [`apply_view_colours`]). The visibility flag is view state (not a
+/// style index), so unlike [`apply_line_number_margin`] this does not
+/// need to be re-applied after `SCI_STYLECLEARALL` — one call at editor
+/// creation is enough.
 fn apply_caret_line_highlight(editor: &EditorHandle) {
-    editor.set_caret_line_back(BG_CARET_LINE);
     editor.set_caret_line_visible(true);
+}
+
+/// The colours of the main view that are this backend's own rather than
+/// the shared palette's: the caret line and the fold margin, which the
+/// other two backends do not draw. View state, so `SCI_STYLECLEARALL`
+/// leaves them; set at editor creation and on every change of scheme
+/// ([`apply_view_colours`]). COLORREF values (`0x00BBGGRR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewColours {
+    /// Behind the caret's line, so the user always sees which line is
+    /// active.
+    caret_line: u32,
+    /// The fold markers' outline, fill and hover fill.
+    fold_marker_fg: u32,
+    fold_marker_bg: u32,
+    fold_marker_active: u32,
+    /// The fold margin's checkerboard, base and highlight.
+    fold_margin_bg: u32,
+    fold_margin_hi: u32,
+}
+
+// N++'s "Fold" and "Fold margin" entries in stylers.model.xml (verified
+// against ScintillaEditView.cpp:3236-3245 and :4624-4640) apply the
+// XML `bgColor` to the marker foreground and `fgColor` to the marker
+// background — a deliberate swap. The effective palette:
+//   - marker outline (fore): #F3F3F3 light grey
+//   - marker fill (back):    #808080 mid grey
+//   - marker active (hover): #FF0000 red (matches STYLE_BRACELIGHT)
+//   - margin strip base:     #E9E9E9 near-white
+//   - margin strip hover:    #FFFFFF pure white
+// Greys and white are palindromic in BBGGRR.
+/// The light scheme's: a soft pale blue caret line, RGB(214, 232, 250),
+/// clearly distinct from the white background without compromising the
+/// contrast of black text, and Notepad++'s fold colours.
+const LIGHT_VIEW: ViewColours = ViewColours {
+    caret_line: 0x00_FA_E8_D6,
+    fold_marker_fg: 0x00_F3_F3_F3,
+    fold_marker_bg: 0x00_80_80_80,
+    fold_marker_active: 0x00_00_00_FF,
+    fold_margin_bg: 0x00_E9_E9_E9,
+    fold_margin_hi: 0x00_FF_FF_FF,
+};
+
+/// The dark scheme's, on the dark palette's `#1E1E1E`: a caret line a
+/// step lighter, `#2A2D2E`, and a fold margin of the line numbers'
+/// `#252526` with grey markers and the dark palette's red for the one
+/// under the mouse.
+const DARK_VIEW: ViewColours = ViewColours {
+    caret_line: 0x00_2E_2D_2A,
+    fold_marker_fg: 0x00_26_25_25,
+    fold_marker_bg: 0x00_85_85_85,
+    fold_marker_active: 0x00_47_47_F4,
+    fold_margin_bg: 0x00_26_25_25,
+    fold_margin_hi: 0x00_2D_2D_2D,
+};
+
+/// The view colours of `scheme`.
+const fn view_colours(scheme: codepp_core::colour::ColourScheme) -> &'static ViewColours {
+    match scheme {
+        codepp_core::colour::ColourScheme::Light => &LIGHT_VIEW,
+        codepp_core::colour::ColourScheme::Dark => &DARK_VIEW,
+    }
+}
+
+/// Set the caret line's and the fold margin's colours from `colours`.
+fn apply_view_colours(editor: &EditorHandle, colours: &ViewColours) {
+    editor.set_caret_line_back(colours.caret_line);
+    for marker in [
+        SC_MARKNUM_FOLDEROPEN,
+        SC_MARKNUM_FOLDER,
+        SC_MARKNUM_FOLDERSUB,
+        SC_MARKNUM_FOLDERTAIL,
+        SC_MARKNUM_FOLDEREND,
+        SC_MARKNUM_FOLDEROPENMID,
+        SC_MARKNUM_FOLDERMIDTAIL,
+    ] {
+        editor.marker_set_fore(marker, colours.fold_marker_fg);
+        editor.marker_set_back(marker, colours.fold_marker_bg);
+        editor.marker_set_back_selected(marker, colours.fold_marker_active);
+    }
+    editor.set_fold_margin_colour(true, colours.fold_margin_bg);
+    editor.set_fold_margin_hi_colour(true, colours.fold_margin_hi);
 }
 
 /// Margin index for the change-history strip — the narrow vertical
@@ -4319,23 +4426,7 @@ const CHANGE_HISTORY_MARGIN_PX: i32 = 4;
 // platforms. Only the placement constants (`CHANGE_HISTORY_MARGIN`,
 // `_PX`) stay here as the Win32 call's arguments.
 
-// --- Fold margin colours + geometry ---------------------------------
-//
-// N++'s "Fold" and "Fold margin" entries in stylers.model.xml (verified
-// against ScintillaEditView.cpp:3236-3245 and :4624-4640) apply the
-// XML `bgColor` to the marker foreground and `fgColor` to the marker
-// background — a deliberate swap. The effective palette:
-//   - marker outline (fore): #F3F3F3 light grey
-//   - marker fill (back):    #808080 mid grey
-//   - marker active (hover): #FF0000 red (matches STYLE_BRACELIGHT)
-//   - margin strip base:     #E9E9E9 near-white
-//   - margin strip hover:    #FFFFFF pure white
-// Encoded here as COLORREF (BBGGRR). Greys and white are palindromic.
-const FOLD_MARKER_FG: u32 = 0x00_F3_F3_F3;
-const FOLD_MARKER_BG: u32 = 0x00_80_80_80;
-const FOLD_MARKER_ACTIVE: u32 = 0x00_00_00_FF;
-const FOLD_MARGIN_BG: u32 = 0x00_E9_E9_E9;
-const FOLD_MARGIN_HI: u32 = 0x00_FF_FF_FF;
+// --- Fold margin geometry (its colours are `ViewColours`') ----------
 
 /// Margin index for the fold column. Sits between the line-number
 /// margin (index 0) and the change-history strip (index 4). N++
@@ -4473,14 +4564,11 @@ fn apply_fold_margin(editor: &EditorHandle) {
         (SC_MARKNUM_FOLDERMIDTAIL, SC_MARK_TCORNER),
     ] {
         editor.marker_define(marker, shape);
-        editor.marker_set_fore(marker, FOLD_MARKER_FG);
-        editor.marker_set_back(marker, FOLD_MARKER_BG);
-        editor.marker_set_back_selected(marker, FOLD_MARKER_ACTIVE);
     }
     editor.marker_enable_highlight(true);
-
-    editor.set_fold_margin_colour(true, FOLD_MARGIN_BG);
-    editor.set_fold_margin_hi_colour(true, FOLD_MARGIN_HI);
+    // The markers' and the margin's colours: the light scheme's until
+    // the first `apply_default_style` puts the scheme's on.
+    apply_view_colours(editor, &LIGHT_VIEW);
 
     // 0x10 = SC_FOLDFLAG_LINEAFTER_CONTRACTED — draws the horizontal
     // rule below a collapsed region so the user always sees a
@@ -9503,10 +9591,19 @@ fn handle_preferences_menu(hwnd: HWND) {
     };
     let updated = preferences::show_preferences_dialog(hwnd, current, can_self_update);
     if let Some(new) = updated {
-        unsafe {
-            if let Some(state) = state_from_hwnd(hwnd) {
-                state.shell.set_preferences(new);
-            }
+        let appearance = new.dark_mode.appearance;
+        let appearance_changed = unsafe {
+            let Some(state) = state_from_hwnd(hwnd) else {
+                return;
+            };
+            let changed = state.shell.preferences.dark_mode.appearance != appearance;
+            state.shell.set_preferences(new);
+            changed
+        };
+        if appearance_changed {
+            // With the borrow ended: a change of scheme tells the plugins,
+            // which may call back into the host.
+            unsafe { scheme::check(hwnd) };
         }
     }
 }
@@ -10472,6 +10569,10 @@ struct StyleConfigDialogState {
     /// Save & Close this becomes `result`.
     working: codepp_core::styles::StyleEntry,
     working_transparency: codepp_core::styles::Transparency,
+    /// The scheme in effect when the dialog opened: the colour squares
+    /// show and edit that scheme's pair of `working`, and leave the other
+    /// as it is, as on GTK and macOS.
+    scheme: codepp_core::colour::ColourScheme,
     /// Control HWNDs. Owned by the dialog window; child
     /// windows are destroyed automatically when the parent
     /// dies, so no explicit cleanup is required.
@@ -10484,6 +10585,16 @@ struct StyleConfigDialogState {
     underline_check: HWND,
     transparency_check: HWND,
     transparency_slider: HWND,
+}
+
+/// A colour square's label in the Style Configurator: `base`, and in the
+/// dark scheme `(dark)` after it, since the square then edits the dark
+/// pair of `styles.xml` (GTK's and macOS's labels say the same).
+fn style_colour_label(base: &str, scheme: codepp_core::colour::ColourScheme) -> String {
+    match scheme {
+        codepp_core::colour::ColourScheme::Light => base.to_owned(),
+        codepp_core::colour::ColourScheme::Dark => format!("{base} (dark)"),
+    }
 }
 
 /// Trackbar messages — `msctls_trackbar32` doesn't have a
@@ -10753,7 +10864,7 @@ unsafe fn build_style_config_controls(
         let fg_label = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
-            w!("Foreground colour"),
+            &HSTRING::from(style_colour_label("Foreground colour", state.scheme)),
             WS_CHILD | WS_VISIBLE,
             260,
             80,
@@ -10783,7 +10894,7 @@ unsafe fn build_style_config_controls(
         let bg_label = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
-            w!("Background colour"),
+            &HSTRING::from(style_colour_label("Background colour", state.scheme)),
             WS_CHILD | WS_VISIBLE,
             260,
             124,
@@ -11182,6 +11293,7 @@ fn show_style_config_dialog(
             result: None,
             working: initial.effective_default(),
             working_transparency: initial.effective_transparency(),
+            scheme: scheme::current(),
             fg_button: HWND::default(),
             bg_button: HWND::default(),
             font_combo: HWND::default(),
@@ -11283,15 +11395,15 @@ unsafe fn paint_color_square(state: &StyleConfigDialogState, dis: *const DRAWITE
     unsafe {
         let dis_ref = &*dis;
         let cid = dis_ref.CtlID as u16;
-        let rgb_hex = if cid == IDC_STYLE_FG_BUTTON {
-            &state.working.fg
+        let (fg, bg) = state.working.colours(state.scheme);
+        let rgb = if cid == IDC_STYLE_FG_BUTTON {
+            fg
         } else if cid == IDC_STYLE_BG_BUTTON {
-            &state.working.bg
+            bg
         } else {
             return;
         };
-        let rgb = codepp_core::styles::parse_rgb_hex(rgb_hex).unwrap_or((0, 0, 0));
-        let cref = COLORREF(rgb_to_colorref(rgb));
+        let cref = COLORREF(codepp_core::colour::to_colorref(rgb));
         let brush = CreateSolidBrush(cref);
         if !brush.is_invalid() {
             FillRect(dis_ref.hDC, &raw const dis_ref.rcItem, brush);
@@ -11420,12 +11532,14 @@ unsafe fn style_config_dlg_proc_inner(
             match cid {
                 IDC_STYLE_FG_BUTTON | IDC_STYLE_BG_BUTTON if notif == BN_CLICKED as u16 => {
                     // Resolve current colour for the picker's seeding.
-                    let initial = if cid == IDC_STYLE_FG_BUTTON {
-                        codepp_core::styles::parse_rgb_hex(&state.working.fg).unwrap_or((0, 0, 0))
+                    // The scheme's pair, each colour falling back to the
+                    // scheme's default where it does not parse.
+                    let (fg, bg) = state.working.colours(state.scheme);
+                    let initial = codepp_core::colour::unpack(if cid == IDC_STYLE_FG_BUTTON {
+                        fg
                     } else {
-                        codepp_core::styles::parse_rgb_hex(&state.working.bg)
-                            .unwrap_or((0xFF, 0xFF, 0xFF))
-                    };
+                        bg
+                    });
                     // Position the popup just below the button.
                     let button_hwnd = if cid == IDC_STYLE_FG_BUTTON {
                         state.fg_button
@@ -11436,12 +11550,16 @@ unsafe fn style_config_dlg_proc_inner(
                     let _ = GetWindowRect(button_hwnd, &raw mut rect);
                     let picked = show_color_picker_popup(hwnd, rect.left, rect.bottom, initial);
                     if let Some(rgb) = picked {
-                        let hex = codepp_core::styles::format_rgb_hex(rgb.0, rgb.1, rgb.2);
-                        if cid == IDC_STYLE_FG_BUTTON {
-                            state.working.fg = hex;
+                        let picked = codepp_core::colour::pack(rgb.0, rgb.1, rgb.2);
+                        // The other colour of the pair is kept as it is
+                        // shown, so a colour that did not parse is written
+                        // as the default that stood in for it.
+                        let (fg, bg) = if cid == IDC_STYLE_FG_BUTTON {
+                            (picked, bg)
                         } else {
-                            state.working.bg = hex;
-                        }
+                            (fg, picked)
+                        };
+                        state.working.set_colours(state.scheme, fg, bg);
                         // Trigger a repaint of the now-changed
                         // square so the user sees the new colour
                         // immediately.
@@ -14785,7 +14903,7 @@ fn editor_border_brush() -> HBRUSH {
 /// missing terminator can't run off the end of an arbitrary
 /// pointer the OS hands us via `WM_SETTINGCHANGE.lparam`.
 ///
-/// Used for the `WM_SETTINGCHANGE` → `NPPN_DARKMODECHANGED` route:
+/// Used for the `WM_SETTINGCHANGE` → colour-scheme check route:
 /// Windows posts the message with `lparam` pointing at a wide
 /// setting key (e.g. `"ImmersiveColorSet"`) and we need to
 /// match exactly without paying the cost of an allocation per
@@ -18718,7 +18836,8 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         apply_line_number_margin(&editor, &LIGHT);
 
         // Caret-line highlight: paints the line containing the
-        // caret in `BG_CARET_LINE`. Lives on view state, not on
+        // caret in the scheme's colour (`ViewColours::caret_line`,
+        // the light scheme's until `apply_default_style`). Lives on view state, not on
         // a style index, so one call here is enough — survives
         // `SCI_STYLECLEARALL` and the per-language re-styling
         // that `apply_default_styles` triggers.
@@ -18804,6 +18923,14 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
 
         let mut shell = Shell::new(wake)
             .map_err(|e| windows::core::Error::new(E_FAIL, format!("shell init: {e}")))?;
+
+        // The colour scheme, from Preferences → Dark Mode and Windows' app
+        // mode, before anything is styled or any plugin is loaded, so the
+        // first paint is in it and no plugin is told of a change. The
+        // title bar takes it here too, before the window is first shown.
+        let initial_scheme = scheme::initial(shell.preferences.dark_mode.appearance);
+        shell.set_initial_colour_scheme(initial_scheme);
+        scheme::apply_title_bar(main_hwnd, initial_scheme);
 
         // What signs plugin panels' startup commands, for Preferences →
         // Security's guard. Installed before the startup restore, which
@@ -24162,7 +24289,7 @@ thread_local! {
 /// Whether [`quit`] has begun — for the paths that must tell plugins
 /// nothing more once it has: a plugin command, a drain, an announced
 /// close, a `DMN_*` notification.
-fn quitting() -> bool {
+pub(crate) fn quitting() -> bool {
     QUITTING.with(std::cell::Cell::get)
 }
 
@@ -28409,9 +28536,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 // setting changes. The dark/light theme flip is
                 // identified by `lparam` pointing at the wide
                 // string "ImmersiveColorSet" — match that and
-                // re-broadcast as NPPN_DARKMODECHANGED so plugins
-                // that paint their own chrome can re-read the
-                // system colour state. Other settings (fonts,
+                // resolve the colour scheme again (`scheme::check`),
+                // which restyles and tells the plugins when Code++'s
+                // own scheme changed. Other settings (fonts,
                 // accessibility, regional) reach DefWindowProcW
                 // unchanged.
                 //
@@ -28445,14 +28572,22 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     && lp % 2 == 0
                     && wide_string_equals(lp as *const u16, "ImmersiveColorSet")
                 {
-                    if let Some(state) = state_from_hwnd(hwnd) {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let _guard = PluginCallGuard::enter();
-                            state
-                                .shell
-                                .notify_plugins(Notification::DarkModeChanged, hwnd.0);
-                        }));
-                    }
+                    // Windows' app mode may have changed. Resolve the
+                    // scheme again: when it changed, the shell restyles
+                    // and queues `NPPN_DARKMODECHANGED`, which `check`
+                    // delivers with no borrow held. A flip that leaves
+                    // Code++'s own scheme as it was, because Preferences
+                    // chose light or dark, tells the plugins nothing.
+                    //
+                    // The registry value is read at once, and whether
+                    // Windows has written it by the time this message
+                    // arrives is not established, so the check is made
+                    // again a moment later; a second check that finds
+                    // nothing new does nothing.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        scheme::check(hwnd);
+                        scheme::check_again_soon(hwnd);
+                    }));
                 }
                 // The menu font may have changed: the menu bar's `+` is
                 // drawn in it, at 120%, and was measured in the old one.
@@ -28494,6 +28629,14 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // somewhere new, and nothing if none did, so a
                     // stray tick costs a look and nothing else.
                     dock_panels::check_plugin_panel_placements(hwnd);
+                    return LRESULT(0);
+                }
+                if wparam.0 == scheme::RETRY_TIMER_ID {
+                    // A scheme check that could not reach the window's
+                    // state tries again.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        scheme::on_retry_timer(hwnd);
+                    }));
                     return LRESULT(0);
                 }
                 if wparam.0 == instance::FORWARDED_TIMER_ID {
@@ -29534,7 +29677,7 @@ fn remeasure_menu_bar_plus(hwnd: HWND) {
 /// Win32 dispatches messages serially on the owning thread, so a
 /// process-wide static is sufficient — there's no second thread that
 /// could reasonably observe a different value.
-static PLUGIN_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub(crate) static PLUGIN_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Shadow of Scintilla's font-quality state. Scintilla's public
 /// message set lacks a `SCI_GETFONTQUALITY` peer, so the previous
@@ -29554,10 +29697,10 @@ static SMOOTH_FONT_STATE: AtomicBool = AtomicBool::new(true);
 /// of a plugin call. Drop unconditionally clears the flag, including
 /// on panic — so a Rust-authored plugin that panics doesn't leave
 /// the host wedged with a permanently-set guard.
-struct PluginCallGuard;
+pub(crate) struct PluginCallGuard;
 
 impl PluginCallGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         // Reject nested guards. The current call sites never nest
         // (each is a leaf of the wnd_proc that holds no borrow
         // above it), but a future change that adds a second `enter`
@@ -32068,8 +32211,7 @@ mod brace_match_tests {
     // crate's; the brace *colours* and the fold *properties* moved to
     // `editor` with the lexer theme table.
     use super::{
-        is_brace, FOLD_MARGIN, FOLD_MARGIN_BG, FOLD_MARGIN_HI, FOLD_MARGIN_PX, FOLD_MARKER_ACTIVE,
-        FOLD_MARKER_BG, FOLD_MARKER_FG,
+        is_brace, view_colours, ViewColours, DARK_VIEW, FOLD_MARGIN, FOLD_MARGIN_PX, LIGHT_VIEW,
     };
     use codepp_core::lang::{
         L_BASH, L_BATCH, L_C, L_CPP, L_CS, L_JAVA, L_JAVASCRIPT, L_LISP, L_LUA, L_MAKEFILE, L_OBJC,
@@ -32150,16 +32292,38 @@ mod brace_match_tests {
         // Fold marker + margin: greys and white are palindromic in
         // COLORREF, so these values match N++'s RGB #F3F3F3 /
         // #808080 / #FF0000 / #E9E9E9 / #FFFFFF verbatim.
-        assert_eq!(FOLD_MARKER_FG, 0x00_F3_F3_F3);
-        assert_eq!(FOLD_MARKER_BG, 0x00_80_80_80);
-        assert_eq!(FOLD_MARKER_ACTIVE, 0x00_00_00_FF);
-        assert_eq!(FOLD_MARGIN_BG, 0x00_E9_E9_E9);
-        assert_eq!(FOLD_MARGIN_HI, 0x00_FF_FF_FF);
+        assert_eq!(
+            LIGHT_VIEW,
+            ViewColours {
+                caret_line: 0x00_FA_E8_D6,
+                fold_marker_fg: 0x00_F3_F3_F3,
+                fold_marker_bg: 0x00_80_80_80,
+                fold_marker_active: 0x00_00_00_FF,
+                fold_margin_bg: 0x00_E9_E9_E9,
+                fold_margin_hi: 0x00_FF_FF_FF,
+            }
+        );
         // Margin index + width match N++'s ScintillaEditView.cpp
         // defaults (index 3 in N++, index 2 here per Code++'s
         // change-history at index 4 layout).
         assert_eq!(FOLD_MARGIN, 2);
         assert_eq!(FOLD_MARGIN_PX, 14);
+    }
+
+    /// Each scheme's view colours are its own, and the dark caret line
+    /// keeps the dark default text readable, as the light one keeps black
+    /// text readable on it.
+    #[test]
+    fn each_scheme_has_its_view_colours() {
+        use codepp_core::colour::{contrast_ratio as contrast, ColourScheme, MIN_TEXT_CONTRAST};
+        assert_eq!(view_colours(ColourScheme::Light), &LIGHT_VIEW);
+        assert_eq!(view_colours(ColourScheme::Dark), &DARK_VIEW);
+        // COLORREF to 0xRRGGBB.
+        let rgb = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+        let (light_fg, _) = codepp_core::styles::StyleEntry::default().colours(ColourScheme::Light);
+        let (dark_fg, _) = codepp_core::styles::StyleEntry::default().colours(ColourScheme::Dark);
+        assert!(contrast(light_fg, rgb(LIGHT_VIEW.caret_line)) >= MIN_TEXT_CONTRAST);
+        assert!(contrast(dark_fg, rgb(DARK_VIEW.caret_line)) >= MIN_TEXT_CONTRAST);
     }
 }
 

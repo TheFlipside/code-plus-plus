@@ -509,6 +509,23 @@ pub const DARK: Palette = Palette {
     selection_back: Some(0x00_78_4F_26), // #264F78
 };
 
+/// How Scintilla renders colour on paper in `scheme`, for
+/// `SCI_SETPRINTCOLOURMODE`, on every backend. The light scheme prints
+/// each style in its own colour on white
+/// (`SC_PRINT_COLOURONWHITEDEFAULTBG`). The dark scheme's light text would
+/// be faint on white, so it prints with every colour's lightness turned
+/// over, on white (`SC_PRINT_INVERTLIGHT`): dark text of the same hues,
+/// which is what Scintilla offers for a dark screen.
+#[must_use]
+pub const fn print_colour_mode(scheme: ColourScheme) -> usize {
+    let mode = match scheme {
+        ColourScheme::Light => codepp_scintilla_sys::SC_PRINT_COLOURONWHITEDEFAULTBG,
+        ColourScheme::Dark => codepp_scintilla_sys::SC_PRINT_INVERTLIGHT,
+    };
+    // Both are small positive constants.
+    mode.unsigned_abs() as usize
+}
+
 /// The palette of `scheme`.
 #[must_use]
 pub const fn palette(scheme: ColourScheme) -> &'static Palette {
@@ -31810,6 +31827,20 @@ mod palette_tests {
             }
             assert!(ratio >= MIN_TEXT_CONTRAST, "{slot:?}: {ratio:.2}");
         }
+    }
+
+    /// The light scheme prints its colours on white; the dark one turns
+    /// every colour's lightness over first, so light text prints dark.
+    #[test]
+    fn the_dark_scheme_prints_with_its_lightness_turned_over() {
+        assert_eq!(
+            super::print_colour_mode(super::ColourScheme::Light),
+            codepp_scintilla_sys::SC_PRINT_COLOURONWHITEDEFAULTBG as usize
+        );
+        assert_eq!(
+            super::print_colour_mode(super::ColourScheme::Dark),
+            codepp_scintilla_sys::SC_PRINT_INVERTLIGHT as usize
+        );
     }
 
     /// The dark palette sets its own caret and selection; the light one

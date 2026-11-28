@@ -5,12 +5,14 @@
 //! N++'s Preferences box: left-side category listbox + right-side
 //! per-category panel + bottom Close button.
 //!
-//! Three categories today: **Recent Files History**; **Security**,
+//! Four categories today: **Recent Files History**; **Security**,
 //! which Notepad++ does not have — it holds the switch for the check
 //! on plugin panels' startup commands (`codepp_core::dock::CommandSeal`);
-//! and **MISC.**, which holds the "Auto-updater" drop-down
-//! (DESIGN.md §11.5). Every other N++ Preferences pane (General,
-//! Toolbar, Tab Bar, Editing 1/2, Dark Mode, Margins/Border/Edge, New
+//! **MISC.**, which holds the "Auto-updater" drop-down
+//! (DESIGN.md §11.5); and **Dark Mode**, which holds the "Appearance"
+//! drop-down: light, dark, or the system's (DESIGN.md §7.4, the
+//! dark-mode entry). Every other N++ Preferences pane (General,
+//! Toolbar, Tab Bar, Editing 1/2, Margins/Border/Edge, New
 //! Document, Default Directory, File Association, Language,
 //! Indentation, Highlighting, Print, Searching, Backup,
 //! Auto-Completion, Multi-Instance & Date, Delimiter, Performance,
@@ -47,8 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use codepp_core::preferences::{
-    Preferences, RecentFileDisplayMode, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
-    AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, MAX_ENTRIES_LIMIT,
+    Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES,
+    AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, MAX_ENTRIES_LIMIT,
 };
 
 use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
@@ -73,10 +75,11 @@ const IDC_PREFS_CUSTOM_LEN_EDIT: u16 = 907;
 const IDC_PREFS_CLOSE: u16 = 908;
 const IDC_PREFS_VERIFY_PANEL_COMMANDS: u16 = 909;
 const IDC_PREFS_AUTO_UPDATER: u16 = 910;
+const IDC_PREFS_APPEARANCE: u16 = 911;
 
 /// The category list's rows, in order. A row's index is its page's
 /// index in [`PrefsState::pages`].
-const CATEGORIES: [&str; 3] = ["Recent Files History", "Security", "MISC."];
+const CATEGORIES: [&str; 4] = ["Recent Files History", "Security", "MISC.", "Dark Mode"];
 
 /// The Security page's checkbox label: what the switch does, in the
 /// fewest words that still say it.
@@ -127,11 +130,13 @@ struct PrefsState {
     /// (`Shell::can_self_update`). While it cannot, the drop-down is
     /// greyed: it shows the stored choice and cannot change it.
     can_self_update: bool,
+    /// The Dark Mode page's "Appearance" drop-down.
+    hwnd_appearance: HWND,
     /// Every control of each category's page, indexed like
     /// [`CATEGORIES`]. Only the selected page's are shown; the dialog
     /// manager skips hidden controls when tabbing, so the others are
     /// out of the way entirely.
-    pages: [Vec<HWND>; 3],
+    pages: [Vec<HWND>; 4],
 }
 
 /// Show the Preferences dialog modally. On close returns the
@@ -171,7 +176,8 @@ pub fn show_preferences_dialog(
             hwnd_verify_panel_commands: HWND(std::ptr::null_mut()),
             hwnd_auto_updater: HWND(std::ptr::null_mut()),
             can_self_update,
-            pages: [Vec::new(), Vec::new(), Vec::new()],
+            hwnd_appearance: HWND(std::ptr::null_mut()),
+            pages: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         });
         let state_ptr = Box::into_raw(state);
 
@@ -434,6 +440,13 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
             let row = SendMessageW(state.hwnd_auto_updater, CB_GETCURSEL, None, None).0;
             if let Ok(row) = usize::try_from(row) {
                 state.prefs.misc.set_auto_updater_row(row);
+            }
+        }
+        // As the auto-updater's: no row selected changes nothing.
+        if !state.hwnd_appearance.0.is_null() {
+            let row = SendMessageW(state.hwnd_appearance, CB_GETCURSEL, None, None).0;
+            if let Ok(row) = usize::try_from(row) {
+                state.prefs.dark_mode.set_appearance_row(row);
             }
         }
     }
@@ -920,6 +933,85 @@ unsafe fn populate_controls(hwnd: HWND) {
             lbl_updater,
             updater,
             updater_help,
+        ];
+
+        // Dark Mode page, created hidden like the others.
+        let group_dark = create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            None,
+            WS_CHILD | WINDOW_STYLE(SS_ETCHEDFRAME),
+            PANEL_X,
+            PANEL_Y,
+            420,
+            MISC_H,
+            0,
+        );
+        set_font(group_dark, font);
+        let group_dark_title = create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            Some(" Dark Mode "),
+            WS_CHILD | WINDOW_STYLE(SS_CENTERIMAGE),
+            PANEL_X + 12,
+            PANEL_Y - CAPTION_TEXT_H / 2,
+            72,
+            CAPTION_TEXT_H,
+            0,
+        );
+        set_font(group_dark_title, font);
+        let lbl_appearance = create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            Some("Appearance:"),
+            WS_CHILD,
+            PANEL_X + 16,
+            PANEL_Y + 28,
+            100,
+            18,
+            0,
+        );
+        set_font(lbl_appearance, font);
+        let appearance = create_child(
+            hwnd,
+            windows::core::w!("COMBOBOX"),
+            None,
+            WS_CHILD | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            PANEL_X + 120,
+            PANEL_Y + 24,
+            140,
+            120,
+            IDC_PREFS_APPEARANCE,
+        );
+        state.hwnd_appearance = appearance;
+        set_font(appearance, font);
+        for (label, _) in APPEARANCE_CHOICES {
+            add_combo_string(appearance, label);
+        }
+        SendMessageW(
+            appearance,
+            CB_SETCURSEL,
+            Some(WPARAM(state.prefs.dark_mode.appearance_row())),
+            None,
+        );
+        let appearance_help = create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            Some(APPEARANCE_HELP),
+            WS_CHILD,
+            PANEL_X + 16,
+            PANEL_Y + 58,
+            388,
+            MISC_H - 66,
+            0,
+        );
+        set_font(appearance_help, font);
+        state.pages[3] = vec![
+            group_dark,
+            group_dark_title,
+            lbl_appearance,
+            appearance,
+            appearance_help,
         ];
 
         // 4. Bottom-centred Close button.
