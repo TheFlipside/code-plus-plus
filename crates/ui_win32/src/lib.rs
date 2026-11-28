@@ -92,6 +92,7 @@
     clippy::trivially_copy_pass_by_ref
 )]
 
+mod dark_menus;
 mod dialog_text;
 mod dlgtemplate;
 mod dock_panels;
@@ -268,14 +269,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_YESNO, MB_YESNOCANCEL, MENUITEMINFOW, MENU_ITEM_FLAGS,
     MFS_CHECKED, MFS_UNCHECKED, MFT_RADIOCHECK, MFT_SEPARATOR, MF_BYCOMMAND, MF_BYPOSITION,
     MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MIIM_FTYPE,
-    MIIM_STATE, MSG, PRF_CLIENT, PRF_ERASEBKGND, SHOW_WINDOW_CMD, SPI_SETNONCLIENTMETRICS,
-    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE,
-    WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_COPYDATA, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED,
-    WM_DRAWITEM, WM_DROPFILES, WM_ERASEBKGND, WM_HSCROLL, WM_INITDIALOG, WM_INITMENUPOPUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    MIIM_STATE, MSG, PRF_CLIENT, PRF_ERASEBKGND, SHOW_WINDOW_CMD, SPI_SETHIGHCONTRAST,
+    SPI_SETNONCLIENTMETRICS, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_APP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
+    WM_ERASEBKGND, WM_HSCROLL, WM_INITDIALOG, WM_INITMENUPOPUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
     WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
     WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_STATICEDGE,
@@ -2559,15 +2561,19 @@ impl UiPlatform for Win32Ui {
     fn set_colour_scheme(&mut self, scheme: codepp_core::colour::ColourScheme) {
         // The palette `apply_default_style` and `apply_lang` use next,
         // which the shell calls straight after this, and the one printing
-        // reads. The main window's title bar follows at once. The rest of
-        // the chrome is still drawn light (DESIGN.md §7.4, the dark-mode
-        // entry), so the toolbar keeps the plugins' light images.
+        // reads. The main window's title bar and the menus follow at once.
+        // The rest of the chrome is still drawn light (DESIGN.md §7.4, the
+        // dark-mode entry), so the toolbar keeps the plugins' light images.
         scheme::set_current(scheme);
         // SAFETY: `GetParent` on a live child HWND; a failure leaves the
         // title bar as it was.
         let main_hwnd = unsafe { GetParent(self.tab_hwnd).unwrap_or_default() };
         if !main_hwnd.is_invalid() {
             scheme::apply_title_bar(main_hwnd, scheme);
+            // The menus: popups through the app mode, the bar by hand.
+            // Its messages need no state, so this is safe under the split.
+            // SAFETY: on the UI thread; `main_hwnd` is the main window.
+            unsafe { dark_menus::apply(main_hwnd, scheme) };
             // DWM draws the new caption at the next non-client paint.
             // SAFETY: live window; repainting its frame changes nothing
             // else.
@@ -18931,6 +18937,10 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         let initial_scheme = scheme::initial(shell.preferences.dark_mode.appearance);
         shell.set_initial_colour_scheme(initial_scheme);
         scheme::apply_title_bar(main_hwnd, initial_scheme);
+        // The menus too, before they are first drawn. A light start
+        // calls nothing (`dark_menus::apply`).
+        // SAFETY: on the UI thread; `main_hwnd` is the main window.
+        dark_menus::apply(main_hwnd, initial_scheme);
 
         // What signs plugin panels' startup commands, for Preferences →
         // Security's guard. Installed before the startup restore, which
@@ -28594,6 +28604,13 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 if wparam.0 == SPI_SETNONCLIENTMETRICS.0 as usize {
                     remeasure_menu_bar_plus(hwnd);
                 }
+                // High contrast switched: the menus are left to Windows
+                // while it is on, and drawn dark again when it goes.
+                if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        dark_menus::apply(hwnd, scheme::current());
+                    }));
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TIMER => {
@@ -29581,7 +29598,8 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 let dis_ptr = lparam.0 as *const DRAWITEMSTRUCT;
                 if !dis_ptr.is_null() {
                     let dis = &*dis_ptr;
-                    // The menu bar's `+`, the one owner-drawn menu item.
+                    // The menu bar's `+`, the one owner-drawn menu item (a text item in
+                    // the dark scheme, which `dark_menus` draws).
                     // It needs no state, so it is drawn under any borrow.
                     if dis.CtlType == ODT_MENU && menu_bar_plus::is_menu_message(wparam.0) {
                         let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -29623,6 +29641,42 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            dark_menus::WM_UAHDRAWMENU => {
+                // The menu bar's background, drawn dark in the dark scheme
+                // (`dark_menus`). Needs no state, so it runs under any
+                // borrow.
+                let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dark_menus::draw_bar(hwnd, lparam)
+                }))
+                .unwrap_or(false);
+                if drawn {
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            dark_menus::WM_UAHDRAWMENUITEM => {
+                // One item of the menu bar, as above.
+                let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dark_menus::draw_bar_item(hwnd, lparam)
+                }))
+                .unwrap_or(false);
+                if drawn {
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_NCPAINT | WM_NCACTIVATE => {
+                // Windows draws a light line between the menu bar and the
+                // client area, which the dark scheme paints over once it
+                // has drawn the frame.
+                let answer = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dark_menus::paint_bar_bottom_line(hwnd);
+                }));
+                answer
             }
             WM_DPICHANGED => {
                 // The `+` is measured in the window's DPI, and Windows

@@ -1048,8 +1048,9 @@ typedef struct toolbarIconsWithDarkMode_ {
  * theme: dark when the theme's text is lighter than its window
  * background. On Windows and macOS it follows Preferences → Dark
  * Mode: light, dark, or the system's appearance. On Windows the
- * editor and the title bar follow it, and the rest of the chrome
- * is still drawn light (DESIGN.md §7.4, the dark-mode entry). */
+ * editor, the title bar and the menus follow it, and the rest of
+ * the chrome is still drawn light (DESIGN.md §7.4, the dark-mode
+ * entry). */
 
 /* v3: returns BOOL — TRUE iff the host is currently rendering
  *     its own chrome in dark mode. The user can override the

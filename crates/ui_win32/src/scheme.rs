@@ -10,11 +10,11 @@
 //! when the Preferences dialog closes with a new choice ([`check`]).
 //!
 //! The editor, the Document Map's miniature, the caret line and the fold
-//! margin, printing and the main window's title bar follow the scheme.
-//! The rest of the chrome (menus, toolbar, tab strip, status bar,
-//! dialogs) is still drawn light: Windows has no supported dark mode
-//! for classic controls, and drawing them dark is the next slices of
-//! the entry.
+//! margin, printing and the main window's title bar follow the scheme,
+//! and so do the menus (`dark_menus`). The rest of the chrome (toolbar,
+//! tab strip, status bar, dialogs) is still drawn light: Windows has no
+//! supported dark mode for classic controls, and drawing them dark is
+//! left to the next slices of the entry.
 //!
 //! The scheme in effect is kept here as well as in the shell, for code
 //! that runs with no state borrow (printing) and for `Win32Ui`, which is
@@ -394,6 +394,96 @@ mod guards {
             .find("scheme::check_again_soon(hwnd);")
             .expect("checked again");
         assert!(check < again, "{change}");
+    }
+
+    /// The menus follow the scheme at startup, before the window is first
+    /// shown, and at every change; and a high-contrast switch applies them
+    /// again.
+    #[test]
+    fn the_menus_follow_the_scheme() {
+        let src = production();
+        let run = body_from(&src, "pubfnrun(");
+        let recorded = run
+            .find("shell.set_initial_colour_scheme(initial_scheme)")
+            .expect("run records the scheme");
+        let menus = run
+            .find("dark_menus::apply(main_hwnd,initial_scheme)")
+            .expect("run applies it to the menus");
+        let shown = run
+            .find("ShowWindow(main_hwnd,show_cmd)")
+            .expect("run shows the window");
+        assert!(recorded < menus && menus < shown);
+        let ui = body_from(&src, "implUiPlatformforWin32Ui");
+        let change = body_from(&ui, "fnset_colour_scheme(");
+        assert!(
+            change.contains("dark_menus::apply(main_hwnd,scheme)"),
+            "{change}"
+        );
+        let setting = body_from(&src, "WM_SETTINGCHANGE=>");
+        let hc = body_from(&setting, "ifwparam.0==SPI_SETHIGHCONTRAST.0asusize");
+        assert!(
+            hc.contains("dark_menus::apply(hwnd,scheme::current())"),
+            "{hc}"
+        );
+    }
+
+    /// The menu bar's messages are answered only when drawn, and otherwise
+    /// left to Windows; the line under the bar is painted after Windows has
+    /// drawn the frame, whose answer is returned.
+    #[test]
+    fn the_menu_bar_messages_fall_back_to_windows() {
+        let src = production();
+        for (arm, call) in [
+            (
+                "dark_menus::WM_UAHDRAWMENU=>",
+                "dark_menus::draw_bar(hwnd,lparam)",
+            ),
+            (
+                "dark_menus::WM_UAHDRAWMENUITEM=>",
+                "dark_menus::draw_bar_item(hwnd,lparam)",
+            ),
+        ] {
+            let body = body_from(&src, arm);
+            let drawn = body.find(call).expect("the arm draws");
+            let answer = body
+                .find("ifdrawn{LRESULT(1)}else{DefWindowProcW(hwnd,msg,wparam,lparam)}")
+                .expect("and answers by whether it drew");
+            assert!(body.contains("catch_unwind"), "{body}");
+            assert!(!body.contains("state_from_hwnd"), "{body}");
+            assert!(drawn < answer, "{body}");
+        }
+        let nc = body_from(&src, "WM_NCPAINT|WM_NCACTIVATE=>");
+        let framed = nc
+            .find("letanswer=DefWindowProcW(hwnd,msg,wparam,lparam);")
+            .expect("Windows draws the frame");
+        let line = nc
+            .find("dark_menus::paint_bar_bottom_line(hwnd)")
+            .expect("the line is painted over");
+        assert!(framed < line && nc.ends_with("answer}"), "{nc}");
+        assert!(!nc.contains("state_from_hwnd"), "{nc}");
+        // The handlers themselves read no window state either.
+        let menus = squashed(include_str!("dark_menus.rs"));
+        let menus = menus.split("#[cfg(test)]").next().unwrap_or(&menus);
+        assert!(!menus.contains("state_from_hwnd"));
+        assert!(!menus.contains("WindowState"));
+    }
+
+    /// `apply` makes the `+` the kind of item the bar's drawing needs before
+    /// the bar is redrawn: an owner-drawn item keeps Windows from asking
+    /// the window to draw the bar at all.
+    #[test]
+    fn the_plus_is_swapped_before_the_bar_is_redrawn() {
+        let src = squashed(include_str!("dark_menus.rs"));
+        let src = src.split("#[cfg(test)]").next().unwrap_or(&src);
+        let apply = body_from(src, "pub(crate)unsafefnapply(");
+        let swap = apply
+            .find("letswapped=crate::menu_bar_plus::set_owner_drawn_recorded(!dark);")
+            .expect("apply swaps the +");
+        let active = apply
+            .find("ACTIVE.with(|a|a.set(dark&&swapped));")
+            .expect("the bar is drawn by hand only once the swap worked");
+        let redraw = apply.find("DrawMenuBar(hwnd)").expect("apply redraws");
+        assert!(swap < active && active < redraw, "{apply}");
     }
 
     /// A changed choice in Preferences is applied once the dialog's borrow
