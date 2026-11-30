@@ -11,10 +11,10 @@
 //!
 //! The editor, the Document Map's miniature, the caret line and the fold
 //! margin, printing and the main window's title bar follow the scheme,
-//! and so do the menus (`dark_menus`). The rest of the chrome (toolbar,
-//! tab strip, status bar, dialogs) is still drawn light: Windows has no
+//! and so do the menus (`dark_menus`) and the main window's chrome
+//! (`dark_chrome`). The dialogs are still drawn light: Windows has no
 //! supported dark mode for classic controls, and drawing them dark is
-//! left to the next slices of the entry.
+//! left to the next slice of the entry.
 //!
 //! The scheme in effect is kept here as well as in the shell, for code
 //! that runs with no state borrow (printing) and for `Win32Ui`, which is
@@ -466,6 +466,119 @@ mod guards {
         let menus = menus.split("#[cfg(test)]").next().unwrap_or(&menus);
         assert!(!menus.contains("state_from_hwnd"));
         assert!(!menus.contains("WindowState"));
+    }
+
+    /// The chrome follows the scheme at startup, once its controls are
+    /// registered, at every change and on a high-contrast switch; and the
+    /// host's own controls are the only ones registered, so no plugin
+    /// window is restyled.
+    #[test]
+    fn the_chrome_follows_the_scheme() {
+        let src = production();
+        let run = body_from(&src, "pubfnrun(");
+        for control in [
+            "(scintilla_hwnd,dark_chrome::Kind::Themed)",
+            "(docmap_scintilla_hwnd,dark_chrome::Kind::Themed)",
+            "(workspace_action_unfold,dark_chrome::Kind::Themed)",
+            "(workspace_action_fold,dark_chrome::Kind::Themed)",
+            "(workspace_action_locate,dark_chrome::Kind::Themed)",
+            "(fif_dock_close,dark_chrome::Kind::Themed)",
+            "(workspace_tree_hwnd,dark_chrome::Kind::Tree)",
+            "(fif_listview_hwnd,dark_chrome::Kind::List)",
+        ] {
+            assert!(run.contains(control), "run does not register `{control}`");
+        }
+        let registered = run
+            .find("dark_chrome::register(hwnd,kind);")
+            .expect("registers");
+        let applied = run
+            .find("dark_chrome::apply(main_hwnd,initial_scheme);")
+            .expect("run applies the scheme to the chrome");
+        let shown = run.find("ShowWindow(main_hwnd,show_cmd)").expect("shows");
+        assert!(registered < applied && applied < shown);
+        let ui = body_from(&src, "implUiPlatformforWin32Ui");
+        let change = body_from(&ui, "fnset_colour_scheme(");
+        assert!(
+            change.contains("dark_chrome::apply(main_hwnd,scheme);"),
+            "{change}"
+        );
+        let setting = body_from(&src, "WM_SETTINGCHANGE=>");
+        let hc = body_from(&setting, "ifwparam.0==SPI_SETHIGHCONTRAST.0asusize");
+        assert!(
+            hc.contains("dark_chrome::apply(hwnd,scheme::current());"),
+            "{hc}"
+        );
+        // The only callers of `register`: `run`'s list, and the dock
+        // groups, which are the host's own windows.
+        let docks = squashed(include_str!("dock_panels.rs"));
+        let docks = docks.split("#[cfg(test)]").next().unwrap_or(&docks);
+        assert_eq!(src.matches("dark_chrome::register(").count(), 1);
+        assert_eq!(
+            docks
+                .matches("crate::dark_chrome::register(hwnd,crate::dark_chrome::Kind::Redraw);")
+                .count(),
+            1
+        );
+    }
+
+    /// Every chrome window erases through `dark_chrome`, the panels' static
+    /// text and buttons take its colours, the toolbar's buttons its
+    /// per-button hook, and the status bar and the tab strip are painted
+    /// whole only while the chrome is dark.
+    #[test]
+    fn the_chrome_is_painted_dark() {
+        let src = production();
+        for proc in [
+            "fnfif_dock_wnd_proc(",
+            "fnsplitter_wnd_proc(",
+            "fnworkspace_panel_wnd_proc(",
+            "fndocmap_panel_wnd_proc(",
+        ] {
+            let body = body_from(&src, proc);
+            assert!(
+                body.contains("WM_ERASEBKGND=>dark_chrome::erase(hwnd,wparam),"),
+                "{proc} does not erase through dark_chrome"
+            );
+        }
+        for proc in ["fnfif_dock_wnd_proc(", "fnworkspace_panel_wnd_proc("] {
+            let body = body_from(&src, proc);
+            assert!(
+                body.contains("WM_CTLCOLORSTATIC=>{dark_chrome::ctl_color(wparam)"),
+                "{proc}"
+            );
+            assert!(
+                body.contains("WM_CTLCOLORBTN=>matchdark_chrome::ctl_color(wparam)"),
+                "{proc}"
+            );
+        }
+        let docks = squashed(include_str!("dock_panels.rs"));
+        let docks = docks.split("#[cfg(test)]").next().unwrap_or(&docks);
+        for proc in ["fndock_group_wnd_proc(", "fndock_side_splitter_wnd_proc("] {
+            let body = body_from(docks, proc);
+            assert!(
+                body.contains("WM_ERASEBKGND=>crate::dark_chrome::erase(hwnd,wparam),"),
+                "{proc} does not erase through dark_chrome"
+            );
+        }
+        let status = body_from(&src, "extern\"system\"fnstatus_bar_subclass_proc(");
+        assert!(
+            status.contains("WM_PAINTifdark_chrome::is_dark()=>{dark_chrome::paint_status_bar(hwnd);LRESULT(0)}"),
+            "{status}"
+        );
+        let tabs = body_from(&src, "extern\"system\"fntab_subclass_proc(");
+        assert!(
+            tabs.contains(
+                "WM_PAINTifdark_chrome::is_dark()&&paint_tab_strip_dark(hwnd)=>LRESULT(0),"
+            ),
+            "{tabs}"
+        );
+        let prepaint = src
+            .find("FillRect(nmcd.hdc,&rawconstnmcd.rc,dark_chrome::face_brush());")
+            .expect("the toolbar's back is the chrome's");
+        let item = src
+            .find("ifletSome(answer)=dark_chrome::toolbar_item(nmcd){returnanswer;}")
+            .expect("the toolbar's buttons take the dark hook");
+        assert!(prepaint < item);
     }
 
     /// `apply` makes the `+` the kind of item the bar's drawing needs before

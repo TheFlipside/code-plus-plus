@@ -48,13 +48,14 @@ use codepp_core::dock::{
 };
 use std::ffi::c_void;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AlphaBlend, BeginPaint, ClientToScreen, CreateCompatibleDC, DeleteDC, DeleteObject, DrawTextW,
     EndPaint, FillRect, GetDC, GetObjectW, GetStockObject, GetSysColorBrush, GetTextExtentPoint32W,
-    InvalidateRect, ReleaseDC, SelectObject, SetBkMode, AC_SRC_ALPHA, AC_SRC_OVER, BITMAP,
-    BLENDFUNCTION, COLOR_3DFACE, COLOR_WINDOW, DEFAULT_GUI_FONT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+    InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAP, BLENDFUNCTION, COLOR_3DFACE, COLOR_WINDOW, DEFAULT_GUI_FONT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT, HGDIOBJ,
+    PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::NMHDR;
@@ -67,9 +68,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE,
     LWA_ALPHA, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    SW_SHOW, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, KillTimer, PostMessageW, SetTimer, GA_PARENT, WM_DESTROY, WM_EXITSIZEMOVE,
@@ -1127,6 +1128,7 @@ unsafe fn reconcile_tree(main_hwnd: HWND) {
                         }
                     }
                 }
+                crate::dark_chrome::unregister(gw.hwnd);
                 let _ = DestroyWindow(gw.hwnd);
             }
         }
@@ -1176,6 +1178,9 @@ unsafe fn reconcile_tree(main_hwnd: HWND) {
                 }
             };
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, group.id as isize);
+            // Redrawn at a scheme change; a floating group's frame follows
+            // the scheme too (`dark_chrome`).
+            crate::dark_chrome::register(hwnd, crate::dark_chrome::Kind::Redraw);
             survivors.push(DockGroupWindow {
                 id: group.id,
                 hwnd,
@@ -2116,6 +2121,9 @@ extern "system" fn dock_group_wnd_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            // The chrome's background, dark in the dark scheme
+            // (`dark_chrome`).
+            WM_ERASEBKGND => crate::dark_chrome::erase(hwnd, wparam),
             WM_SIZE => {
                 on_group_size(hwnd);
                 LRESULT(0)
@@ -2366,6 +2374,22 @@ unsafe fn draw_group_chrome(
         let font = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
         let old_font = SelectObject(hdc, HGDIOBJ(font.0));
         SetBkMode(hdc, TRANSPARENT);
+        // The dark scheme's colours (`dark_chrome`), or the system's.
+        let dark = crate::dark_chrome::is_dark();
+        let chrome = crate::dark_chrome::colours();
+        let face = if dark {
+            crate::dark_chrome::brush(chrome.face)
+        } else {
+            GetSysColorBrush(COLOR_3DFACE)
+        };
+        let active_tab = if dark {
+            crate::dark_chrome::brush(chrome.raised)
+        } else {
+            GetSysColorBrush(COLOR_WINDOW)
+        };
+        if dark {
+            SetTextColor(hdc, COLORREF(chrome.text));
+        }
 
         // Caption band.
         let cap = RECT {
@@ -2374,7 +2398,7 @@ unsafe fn draw_group_chrome(
             right: w,
             bottom: DOCK_CAPTION_H,
         };
-        FillRect(hdc, &raw const cap, GetSysColorBrush(COLOR_3DFACE));
+        FillRect(hdc, &raw const cap, face);
         let title = snap.panels.get(snap.active).map_or("", |p| p.title());
         let mut wide: Vec<u16> = title.encode_utf16().collect();
         let mut title_rc = RECT {
@@ -2413,7 +2437,7 @@ unsafe fn draw_group_chrome(
                 right: w,
                 bottom: h,
             };
-            FillRect(hdc, &raw const bar, GetSysColorBrush(COLOR_3DFACE));
+            FillRect(hdc, &raw const bar, face);
             let labels = measure_tab_labels(ghwnd, &snap.panels);
             let extents = tab_extents(&labels, snap.active);
             for (i, (panel, (tx, tw))) in snap.panels.iter().zip(&extents).enumerate() {
@@ -2424,7 +2448,7 @@ unsafe fn draw_group_chrome(
                     bottom: h,
                 };
                 if i == snap.active {
-                    FillRect(hdc, &raw const tab_rc, GetSysColorBrush(COLOR_WINDOW));
+                    FillRect(hdc, &raw const tab_rc, active_tab);
                 }
                 let icon_y = bar_top + (DOCK_TAB_BAR_H - DOCK_TAB_ICON_PX) / 2;
                 // A plugin's own icon wins over the built-in glyph.
@@ -2878,6 +2902,9 @@ extern "system" fn dock_side_splitter_wnd_proc(
     unsafe {
         let side = side_from_index(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize);
         match msg {
+            // The chrome's background, dark in the dark scheme
+            // (`dark_chrome`).
+            WM_ERASEBKGND => crate::dark_chrome::erase(hwnd, wparam),
             WM_SETCURSOR => {
                 let cursor_id = match side {
                     DockSide::Left | DockSide::Right => IDC_SIZEWE,

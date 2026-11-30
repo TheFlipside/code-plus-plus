@@ -92,6 +92,7 @@
     clippy::trivially_copy_pass_by_ref
 )]
 
+mod dark_chrome;
 mod dark_menus;
 mod dialog_text;
 mod dlgtemplate;
@@ -273,7 +274,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETNONCLIENTMETRICS, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLOREDIT,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
     WM_ERASEBKGND, WM_HSCROLL, WM_INITDIALOG, WM_INITMENUPOPUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY,
@@ -2561,9 +2562,9 @@ impl UiPlatform for Win32Ui {
     fn set_colour_scheme(&mut self, scheme: codepp_core::colour::ColourScheme) {
         // The palette `apply_default_style` and `apply_lang` use next,
         // which the shell calls straight after this, and the one printing
-        // reads. The main window's title bar and the menus follow at once.
-        // The rest of the chrome is still drawn light (DESIGN.md §7.4, the
-        // dark-mode entry), so the toolbar keeps the plugins' light images.
+        // reads. The main window's title bar, the menus and the chrome
+        // follow at once, plugin toolbar images included; the dialogs are
+        // still drawn light (DESIGN.md §7.4, the dark-mode entry).
         scheme::set_current(scheme);
         // SAFETY: `GetParent` on a live child HWND; a failure leaves the
         // title bar as it was.
@@ -2573,7 +2574,10 @@ impl UiPlatform for Win32Ui {
             // The menus: popups through the app mode, the bar by hand.
             // Its messages need no state, so this is safe under the split.
             // SAFETY: on the UI thread; `main_hwnd` is the main window.
-            unsafe { dark_menus::apply(main_hwnd, scheme) };
+            unsafe {
+                dark_menus::apply(main_hwnd, scheme);
+                dark_chrome::apply(main_hwnd, scheme);
+            }
             // DWM draws the new caption at the next non-client paint.
             // SAFETY: live window; repainting its frame changes nothing
             // else.
@@ -3253,12 +3257,12 @@ impl UiPlatform for Win32Ui {
         &mut self,
         cmd_id: i32,
         hicon: codepp_plugin_host::Hwnd,
-        _dark_hicon: codepp_plugin_host::Hwnd,
+        dark_hicon: codepp_plugin_host::Hwnd,
     ) -> bool {
-        // The dark image (`NPPM_ADDTOOLBARICON_FORDARKMODE`) is not kept:
-        // Win32 draws the light scheme only, so the light image is the
-        // one it shows. Keeping both, and swapping them with the scheme,
-        // comes with its dark chrome (DESIGN.md §7.4, the dark-mode entry).
+        // Both images (`NPPM_ADDTOOLBARICON_FORDARKMODE`) go into the
+        // toolbar's image list, the button shows the scheme's, and
+        // `dark_chrome` swaps them at a scheme change. A NULL or unusable
+        // dark image means the light one in both schemes.
         // Add the plugin's HICON to the toolbar's HIMAGELIST,
         // then append a TBBUTTON bound to `cmd_id` so a click
         // posts `WM_COMMAND` with the plugin's id — the same
@@ -3305,6 +3309,12 @@ impl UiPlatform for Win32Ui {
                 );
                 return false;
             }
+            let dark_icon = HICON(dark_hicon);
+            let dark_idx = if dark_icon.is_invalid() {
+                None
+            } else {
+                Some(ImageList_ReplaceIcon(himl, -1, dark_icon)).filter(|&i| i >= 0)
+            };
             // Build the TBBUTTON. `iBitmap` is the imagelist
             // index just returned; `idCommand` is the plugin's
             // cmd id; `fsState` enables the button; `fsStyle` is
@@ -3313,7 +3323,7 @@ impl UiPlatform for Win32Ui {
             // (plugin-driven tooltips arrive via TBN_GETINFOTIP
             // notifications, a future polish item handles).
             let btn = TBBUTTON {
-                iBitmap: new_idx,
+                iBitmap: dark_chrome::plugin_image_for(new_idx, dark_idx),
                 idCommand: cmd_id,
                 fsState: TBSTATE_ENABLED as u8,
                 fsStyle: TBSTYLE_BUTTON as u8,
@@ -3334,6 +3344,7 @@ impl UiPlatform for Win32Ui {
                 );
                 return false;
             }
+            dark_chrome::record_plugin_image(self.toolbar_hwnd, cmd_id, new_idx, dark_idx);
             // Refresh layout so the new button is visible
             // immediately. No relayout-via-post needed: the
             // toolbar's own auto-size handles the chrome
@@ -18941,6 +18952,22 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // calls nothing (`dark_menus::apply`).
         // SAFETY: on the UI thread; `main_hwnd` is the main window.
         dark_menus::apply(main_hwnd, initial_scheme);
+        // The chrome: the host's own controls that draw dark themselves
+        // are recorded, then the scheme is applied to all of it. A light
+        // start changes nothing.
+        for (hwnd, kind) in [
+            (scintilla_hwnd, dark_chrome::Kind::Themed),
+            (docmap_scintilla_hwnd, dark_chrome::Kind::Themed),
+            (workspace_action_unfold, dark_chrome::Kind::Themed),
+            (workspace_action_fold, dark_chrome::Kind::Themed),
+            (workspace_action_locate, dark_chrome::Kind::Themed),
+            (fif_dock_close, dark_chrome::Kind::Themed),
+            (workspace_tree_hwnd, dark_chrome::Kind::Tree),
+            (fif_listview_hwnd, dark_chrome::Kind::List),
+        ] {
+            dark_chrome::register(hwnd, kind);
+        }
+        dark_chrome::apply(main_hwnd, initial_scheme);
 
         // What signs plugin panels' startup commands, for Preferences →
         // Security's guard. Installed before the startup restore, which
@@ -20138,6 +20165,9 @@ extern "system" fn workspace_panel_wnd_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            // The chrome's background, dark in the dark scheme
+            // (`dark_chrome`).
+            WM_ERASEBKGND => dark_chrome::erase(hwnd, wparam),
             WM_SIZE => {
                 let width = (lparam.0 & 0xFFFF) as i32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
@@ -20276,7 +20306,14 @@ extern "system" fn workspace_panel_wnd_proc(
                 let _ = workspace_hwnd_here;
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_CTLCOLORSTATIC => LRESULT(dialog_bg_brush().0 as isize),
+            WM_CTLCOLORSTATIC => {
+                dark_chrome::ctl_color(wparam).unwrap_or(LRESULT(dialog_bg_brush().0 as isize))
+            }
+            // A push button's surround, dark in the dark scheme.
+            WM_CTLCOLORBTN => match dark_chrome::ctl_color(wparam) {
+                Some(answer) => answer,
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -20437,6 +20474,9 @@ extern "system" fn docmap_panel_wnd_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            // The chrome's background, dark in the dark scheme
+            // (`dark_chrome`).
+            WM_ERASEBKGND => dark_chrome::erase(hwnd, wparam),
             WM_SIZE => {
                 let width = (lparam.0 & 0xFFFF) as i32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
@@ -25002,6 +25042,9 @@ extern "system" fn fif_dock_wnd_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            // The chrome's background, dark in the dark scheme
+            // (`dark_chrome`).
+            WM_ERASEBKGND => dark_chrome::erase(hwnd, wparam),
             WM_SIZE => {
                 let width = (lparam.0 & 0xFFFF) as i32;
                 let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
@@ -25057,7 +25100,14 @@ extern "system" fn fif_dock_wnd_proc(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
-            WM_CTLCOLORSTATIC => LRESULT(dialog_bg_brush().0 as isize),
+            WM_CTLCOLORSTATIC => {
+                dark_chrome::ctl_color(wparam).unwrap_or(LRESULT(dialog_bg_brush().0 as isize))
+            }
+            // A push button's surround, dark in the dark scheme.
+            WM_CTLCOLORBTN => match dark_chrome::ctl_color(wparam) {
+                Some(answer) => answer,
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
@@ -25076,6 +25126,9 @@ extern "system" fn splitter_wnd_proc(
 ) -> LRESULT {
     unsafe {
         match msg {
+            // The chrome's background, dark in the dark scheme
+            // (`dark_chrome`).
+            WM_ERASEBKGND => dark_chrome::erase(hwnd, wparam),
             WM_SETCURSOR => {
                 if let Ok(cursor) = LoadCursorW(None, IDC_SIZENS) {
                     let _ = SetCursor(Some(cursor));
@@ -25226,6 +25279,12 @@ extern "system" fn tab_subclass_proc(
     // file: unwinding across an `extern "system"` frame is UB.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         match msg {
+            // In the dark scheme the strip is painted whole here
+            // (`paint_tab_strip_dark`), the theme's own being light. It is
+            // erased dark first, for a paint that cannot have the window's
+            // state and leaves the strip to the theme.
+            WM_ERASEBKGND if dark_chrome::is_dark() => dark_chrome::erase(hwnd, wparam),
+            WM_PAINT if dark_chrome::is_dark() && paint_tab_strip_dark(hwnd) => LRESULT(0),
             WM_LBUTTONDOWN => {
                 let x = i32::from((lparam.0 & 0xFFFF) as i16);
                 let y = i32::from(((lparam.0 >> 16) & 0xFFFF) as i16);
@@ -25684,6 +25743,14 @@ extern "system" fn status_bar_subclass_proc(
 ) -> LRESULT {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         match msg {
+            // In the dark scheme the bar is painted whole here
+            // (`dark_chrome::paint_status_bar`), the theme's own being
+            // light.
+            WM_ERASEBKGND if dark_chrome::is_dark() => LRESULT(1),
+            WM_PAINT if dark_chrome::is_dark() => {
+                dark_chrome::paint_status_bar(hwnd);
+                LRESULT(0)
+            }
             WM_RBUTTONUP => {
                 // Extract client-relative x / y from the packed lparam.
                 // Same low-/high-word pattern as `tab_subclass_proc`
@@ -26276,6 +26343,77 @@ unsafe fn tab_pin_hit_test(tab_hwnd: HWND, x: i32, y: i32) -> Option<usize> {
 /// Painting order: background fill → save icon (with `AlphaBlend` if
 /// inactive) → tab text → close-X. Each piece is computed from the
 /// shared rect helpers above so click hit-testing stays in lockstep.
+/// Paints the whole tab strip in the dark scheme: the theme draws the
+/// strip's background and the frame around the tabs light, so the
+/// subclass paints it all here, the face behind the tabs and each tab
+/// through [`paint_tab_item`], as `WM_DRAWITEM` would have it.
+///
+/// Returns whether it painted: not while the window's state cannot be
+/// had, as inside a plugin call that holds it, when the theme paints.
+///
+/// # Safety
+///
+/// `tab` must be the tab control, on the UI thread, answering `WM_PAINT`.
+unsafe fn paint_tab_strip_dark(tab: HWND) -> bool {
+    use windows::Win32::UI::Controls::{ODA_DRAWENTIRE, ODS_FLAGS, ODS_SELECTED, TCM_GETITEMCOUNT};
+    use windows::Win32::UI::WindowsAndMessaging::WM_GETFONT;
+    // SAFETY: the caller's contract. Every message takes a value or a
+    // local this frame owns.
+    unsafe {
+        let Ok(parent) = GetParent(tab) else {
+            return false;
+        };
+        let Some(state) = state_from_hwnd(parent) else {
+            return false;
+        };
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(tab, &raw mut ps);
+        if hdc.is_invalid() {
+            return true;
+        }
+        let mut client = RECT::default();
+        let _ = GetClientRect(tab, &raw mut client);
+        FillRect(hdc, &raw const client, dark_chrome::face_brush());
+        let font = SendMessageW(tab, WM_GETFONT, None, None).0;
+        let old_font = (font != 0).then(|| SelectObject(hdc, HGDIOBJ(font as *mut c_void)));
+        let count = SendMessageW(tab, TCM_GETITEMCOUNT, None, None).0.max(0);
+        let selected = SendMessageW(tab, TCM_GETCURSEL, None, None).0;
+        for i in 0..count {
+            let mut rc = RECT::default();
+            let got = SendMessageW(
+                tab,
+                TCM_GETITEMRECT,
+                Some(WPARAM(i.unsigned_abs())),
+                Some(LPARAM((&raw mut rc) as isize)),
+            );
+            if got.0 == 0 {
+                continue;
+            }
+            let dis = DRAWITEMSTRUCT {
+                CtlType: ODT_TAB,
+                CtlID: 0,
+                itemID: u32::try_from(i).unwrap_or(u32::MAX),
+                itemAction: ODA_DRAWENTIRE,
+                itemState: if i == selected {
+                    ODS_SELECTED
+                } else {
+                    ODS_FLAGS(0)
+                },
+                hwndItem: tab,
+                hDC: hdc,
+                rcItem: rc,
+                itemData: 0,
+            };
+            paint_tab_item(state, &dis);
+        }
+        if let Some(old) = old_font {
+            SelectObject(hdc, old);
+        }
+        let _ = EndPaint(tab, &raw const ps);
+        true
+    }
+}
+
 unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
     let idx = dis.itemID as usize;
     let active = matches!(state.shell.active_tab, Some(a) if a == idx);
@@ -26304,14 +26442,21 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
     // Background fill: pick the right shade for active / inactive
     // (with a subtle bump for inactive-hovered). A colored inactive tab
     // takes its tint, hovered or not.
-    let bg_color = if active {
-        TAB_BG_ACTIVE
-    } else if let Some(color) = color {
-        tab_menu::colorref(color.tint_rgb())
-    } else if hovered {
-        TAB_BG_INACTIVE_HOVER
-    } else {
-        TAB_BG_INACTIVE
+    let dark = dark_chrome::is_dark();
+    let chrome = dark_chrome::colours();
+    let bg_color = match (dark, active, color, hovered) {
+        // The dark scheme: the active tab is the editor's background, so
+        // the two join; a colored tab's tint is laid over the inactive
+        // shade (`TabColor::tint_over`); the mix is an RGB value, which
+        // `tab_menu::colorref` turns into a COLORREF.
+        (true, true, _, _) => chrome.view,
+        (true, false, Some(color), _) => tab_menu::colorref(color.tint_over(chrome.raised)),
+        (true, false, None, true) => chrome.hot,
+        (true, false, None, false) => chrome.raised,
+        (false, true, _, _) => TAB_BG_ACTIVE,
+        (false, false, Some(color), _) => tab_menu::colorref(color.tint_rgb()),
+        (false, false, None, true) => TAB_BG_INACTIVE_HOVER,
+        (false, false, None, false) => TAB_BG_INACTIVE,
     };
     // SAFETY: `dis.hDC` is supplied by Windows for this message and
     // valid for the duration of the WM_DRAWITEM dispatch. The brush
@@ -26454,10 +26599,14 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
             };
             let label = tab_display_name(&state.shell.tabs[idx]);
             let mut wide: Vec<u16> = label.encode_utf16().collect();
-            let fg = if active {
-                TAB_FG_ACTIVE
-            } else {
-                TAB_FG_INACTIVE
+            let fg = match (dark, active) {
+                (true, true) => chrome.text,
+                // A tint is lighter than the inactive shade, so a colored
+                // tab keeps the full text colour.
+                (true, false) if color.is_some() => chrome.text,
+                (true, false) => chrome.dim_text,
+                (false, true) => TAB_FG_ACTIVE,
+                (false, false) => TAB_FG_INACTIVE,
             };
             // SAFETY: `dis.hDC` is the WM_DRAWITEM-supplied DC; the
             // wide buffer outlives the call (lives in the parent
@@ -28609,6 +28758,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 if wparam.0 == SPI_SETHIGHCONTRAST.0 as usize {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         dark_menus::apply(hwnd, scheme::current());
+                        dark_chrome::apply(hwnd, scheme::current());
                     }));
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -28687,7 +28837,12 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let mut rect = RECT::default();
                 let _ = GetClientRect(hwnd, &raw mut rect);
-                FillRect(hdc, &raw const rect, editor_border_brush());
+                let border = if dark_chrome::is_dark() {
+                    dark_chrome::brush(dark_chrome::colours().border)
+                } else {
+                    editor_border_brush()
+                };
+                FillRect(hdc, &raw const rect, border);
                 LRESULT(1)
             }
             WM_CLOSE => {
@@ -29205,8 +29360,13 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             // by shared reference — no mutation.
                             let nmcd = &*(lparam.0 as *const NMCUSTOMDRAW);
                             if nmcd.dwDrawStage == CDDS_PREPAINT {
-                                FillRect(nmcd.hdc, &raw const nmcd.rc, dialog_bg_brush());
+                                FillRect(nmcd.hdc, &raw const nmcd.rc, dark_chrome::face_brush());
                                 return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                            }
+                            // In the dark scheme each button's back is
+                            // Code++'s, and the theme draws only its image.
+                            if let Some(answer) = dark_chrome::toolbar_item(nmcd) {
+                                return answer;
                             }
                             return LRESULT(CDRF_DODEFAULT as isize);
                         }

@@ -258,8 +258,21 @@ fn uxtheme() -> Option<UxTheme> {
     })
 }
 
+/// Marks `hwnd` as a window that may be drawn dark, or not: what lets a
+/// control styled `DarkMode_Explorer` draw its scroll bars dark
+/// (`dark_chrome`). Does nothing where uxtheme lacks the function.
+pub(crate) fn allow_dark_mode_for_window(hwnd: HWND, allow: bool) {
+    if let Some(allow_fn) = uxtheme().and_then(|ux| ux.allow_dark_mode_for_window) {
+        // SAFETY: uxtheme's function (see `uxtheme`), on the UI thread,
+        // with a window of it.
+        unsafe {
+            allow_fn(hwnd, allow);
+        }
+    }
+}
+
 /// Whether high contrast is on.
-fn high_contrast() -> bool {
+pub(crate) fn high_contrast() -> bool {
     let mut hc = HIGHCONTRASTW {
         cbSize: u32::try_from(std::mem::size_of::<HIGHCONTRASTW>()).unwrap_or(0),
         ..Default::default()
