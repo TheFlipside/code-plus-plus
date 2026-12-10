@@ -19281,14 +19281,9 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // was opened), and against a restored session its lone-tab
         // gate declines anyway.
         if let Some(path) = initial_path {
-            let outcome = state.shell.open_file(path);
-            if matches!(outcome, OpenFileOutcome::SwitchedToExisting(_)) {
-                // The session had the file open already: the shell
-                // moved the front to its tab and no load will arrive
-                // to bind the view to it.
-                let (shell, mut ui) = state.split();
-                shell.bind_active_view(&mut ui);
-            }
+            // A file the session already had open is switched to, with
+            // no load to bind the view to it; the bind below does.
+            state.shell.open_file(path);
         }
 
         // Apply the saved window geometry (or defaults) before
@@ -19349,7 +19344,8 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             .editor
             .send(SCI_SETVIEWEOL, usize::from(saved_view.show_eol), 0);
 
-        // Seed STYLE_DEFAULT from styles.xml (font face, size,
+        // Bind the view to the tab that ended up in front, and seed
+        // STYLE_DEFAULT from styles.xml (font face, size,
         // bold / italic / underline, fg, bg) and apply transparency
         // *after* session restore has populated tabs but *before*
         // the GWLP_USERDATA install + window show. This way the
@@ -19365,17 +19361,28 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // `restore_dirty_with_text` for DirtyFromBackup tabs or
         // `restore_untitled_with_text` for UntitledFromBackup
         // tabs — both call `apply_lang` synchronously during
-        // session restore). Re-apply lang for the active tab so
-        // the lexer's theme layers back on top of the new
-        // default. For OpenFile tabs the later async load
-        // completion will call `apply_lang` again — harmless
-        // redundancy, no visible flicker since we haven't
-        // shown the window yet.
+        // session restore). The bind re-applies the active tab's
+        // language, so the lexer's theme layers back on top of the
+        // new default.
+        //
+        // **The bind is not optional.** Each buffer restored from a
+        // backup binds the one Scintilla view to its own document,
+        // so after the loop above the view shows the last of them,
+        // while `active_tab` has since gone back to the tab the
+        // session recorded. Without the bind the strip highlights
+        // one buffer and the editor shows another: what the user
+        // types lands in the wrong buffer (DESIGN.md §7.4). A tab
+        // whose file is still loading gets an empty document, as a
+        // click on it would give it, and the landing fills it.
         {
             let (shell, mut ui) = state.split();
             ui.apply_default_style(&shell.styles);
-            let active_lang = shell.active().map_or(codepp_core::lang::L_TEXT, |t| t.lang);
-            ui.apply_lang(active_lang);
+            if shell.active_tab.is_some() {
+                shell.bind_active_view(&mut ui);
+            } else {
+                // No tab yet: `ensure_one_tab` makes one below.
+                ui.apply_lang(codepp_core::lang::L_TEXT);
+            }
         }
 
         // Append the loaded UDL entries as flat top-level items
@@ -35885,6 +35892,52 @@ mod view_binding_guards {
             skip < first_edit,
             "the stale-document skip must sit in the candidate filter, before any edit"
         );
+    }
+
+    /// The startup restore ends on the tab in front, not on the last
+    /// buffer it restored. Each buffer restored from a backup binds the
+    /// view to itself, and the front then goes back to the tab the
+    /// session recorded; without a bind after that, the strip showed one
+    /// buffer and the editor another. The bind comes after the last thing
+    /// that moves the front, the file named on the command line, and
+    /// before the window is shown. What a restored plugin panel's command
+    /// does after that goes through the plugin messages, which bind for
+    /// themselves, and is out of this guard's reach.
+    #[test]
+    fn the_startup_restore_binds_the_tab_in_front() {
+        let run = code_without_strings(&fn_body(production_src(), "run"));
+        let at = |needle: &str| {
+            run.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is gone from `run`"))
+        };
+        let front = at("state.shell.active_tab = Some(idx);");
+        let named = at("state.shell.open_file(path);");
+        let bind = at("shell.bind_active_view(&mut ui);");
+        let shown = at("ShowWindow(main_hwnd, show_cmd)");
+        assert!(
+            front < named && named < bind && bind < shown,
+            "the view is bound before the front has settled, or after the window is shown"
+        );
+        let squashed: String = run.split_whitespace().collect();
+        assert!(
+            squashed.contains(
+                "ui.apply_default_style(&shell.styles);ifshell.active_tab.is_some()\
+                 {shell.bind_active_view(&mutui);}else{"
+            ),
+            "the bind no longer runs whenever there is a tab, or no longer follows the \
+             default style, which wipes the language's colours"
+        );
+        for moves_the_front in [
+            "active_tab = ",
+            ".open_file(",
+            "restore_untitled_with_text(",
+            "restore_dirty_with_text(",
+        ] {
+            assert!(
+                !run[bind..].contains(moves_the_front),
+                "`{moves_the_front}` moves the front or the view after the startup bind"
+            );
+        }
     }
 
     /// A click on the tab strip binds through the shell, as it has since

@@ -6306,6 +6306,19 @@ impl Shell {
     /// is kept when what the view holds is not the tab's
     /// ([`Self::view_holds_its_tab`]); a document no tab owns, as a closed
     /// tab's on its way out, has no one to keep it for.
+    ///
+    /// A view with no height yet, as during the startup restore before the
+    /// window is laid out, reads no top line ([`ViewPosition::top_line`]).
+    /// While its selection is the kept position's, that position stands: the
+    /// reading would lose the scroll. Restoring several buffers from their
+    /// backups did that to each of them but the last, since every restore
+    /// takes the view off the one before.
+    ///
+    /// Two cases the comparison gets only nearly right. A recorded caret
+    /// that had to be moved into the document or onto a character reads as
+    /// moved, and the scroll is lost. And a view that loses its height
+    /// later, as a minimized window's may, keeps the scroll last noted,
+    /// which is older than a scroll made since without moving the caret.
     fn note_bound_position<U: UiPlatform>(&mut self, ui: &mut U) {
         let doc = ui.bound_doc();
         let Some(idx) = self.tabs.iter().position(|t| t.scintilla_doc == doc) else {
@@ -6319,7 +6332,10 @@ impl Shell {
         }
         let (view, folds) = (ui.view_position(), ui.contracted_folds());
         let tab = &mut self.tabs[idx];
-        tab.view = view;
+        let unmoved = (view.anchor, view.caret) == (tab.view.anchor, tab.view.caret);
+        if view.top_line.is_some() || !unmoved {
+            tab.view = view;
+        }
         tab.folds = folds;
     }
 
@@ -14079,6 +14095,9 @@ mod tests {
         /// `Editor::SetDocPointer` does, so a position the shell does not
         /// put back is lost here as it is in Scintilla.
         view: ViewPosition,
+        /// The view has no height yet, as during a startup restore before
+        /// the window is laid out: it reads no top line.
+        not_laid_out: bool,
         /// The folds contracted in the view. A document swap expands every
         /// fold, as `Editor::SetDocPointer` does, and so does replacing the
         /// text, which takes the lines the folds were on with it. Contracting
@@ -14436,6 +14455,13 @@ mod tests {
             self.current_doc
         }
         fn view_position(&mut self) -> ViewPosition {
+            if self.not_laid_out {
+                return ViewPosition {
+                    top_line: None,
+                    top_subline: 0,
+                    ..self.view
+                };
+            }
             self.view
         }
         fn set_view_position(&mut self, pos: ViewPosition) {
@@ -33506,6 +33532,74 @@ mod tests {
         assert_eq!(ui.get_buffer_text(), "restored 1\n");
         assert_eq!(ui.view.caret, 4);
         assert_eq!(saved_carets(&shell, &mut ui), [4, 6]);
+    }
+
+    /// Buffers restored from their backups before the window is laid out
+    /// keep the scroll the session recorded, the one in front included.
+    /// Each restore takes the view off the buffer before it, and a view with
+    /// no height reads no top line, so every buffer but the last came back
+    /// scrolled to its caret instead.
+    #[test]
+    fn buffers_restored_before_the_view_is_laid_out_keep_their_scroll() {
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi {
+            not_laid_out: true,
+            ..FakeUi::default()
+        };
+        let recorded = |seq: u32| ViewPosition {
+            top_line: Some(u64::from(seq)),
+            top_subline: 1,
+            ..ViewPosition::at(4)
+        };
+        for seq in 1..=3 {
+            shell.restore_untitled_with_text(
+                &mut ui,
+                Some(seq),
+                format!("restored {seq}\n\n\n\n\n"),
+                recorded(seq),
+                Vec::new(),
+                Encoding::Utf8,
+                Eol::Lf,
+                false,
+                None,
+                None,
+                false,
+            );
+        }
+        shell.active_tab = Some(1);
+        shell.bind_active_view(&mut ui);
+        ui.not_laid_out = false;
+        assert_eq!(ui.get_buffer_text(), "restored 2\n\n\n\n\n");
+        assert_eq!(ui.view, recorded(2), "the buffer in front");
+        for (idx, seq) in [(0, 1), (2, 3)] {
+            assert!(shell.switch_to_tab(idx));
+            shell.bind_active_view(&mut ui);
+            assert_eq!(ui.view, recorded(seq), "buffer {seq}");
+        }
+    }
+
+    /// A selection moved in a view with no height is kept all the same: the
+    /// recorded scroll stands only while the selection is where the tab's
+    /// position put it.
+    #[test]
+    fn a_caret_moved_in_a_view_with_no_height_is_kept() {
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi {
+            not_laid_out: true,
+            ..FakeUi::default()
+        };
+        shell.new_untitled(&mut ui);
+        for (anchor, caret) in [(0, 5), (5, 5), (3, 5)] {
+            shell.tabs[0].view.top_line = Some(7);
+            ui.view.anchor = anchor;
+            ui.view.caret = caret;
+            shell.note_bound_position(&mut ui);
+            let kept = shell.tabs[0].view;
+            assert_eq!((kept.anchor, kept.caret), (anchor, caret));
+            assert_eq!(kept.top_line, None, "the old scroll went with it");
+        }
     }
 
     /// When a file lands on a tab holding work and opens beside it, its own
