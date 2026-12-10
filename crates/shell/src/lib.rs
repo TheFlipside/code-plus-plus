@@ -29162,7 +29162,9 @@ mod tests {
 
         touch_metadata(&path);
         assert!(watched_change(&mut shell, &path, 0).is_empty());
-        std::fs::write(&path, "changed again\n").unwrap();
+        // Another length than before: where file times are coarse, as on
+        // some Linux kernels, two writes this close can get the same one.
+        std::fs::write(&path, "changed on disk again\n").unwrap();
         let pending = watched_change(&mut shell, &path, 10);
         assert!(asks_to_reload(&pending, &path), "got {pending:?}");
     }
