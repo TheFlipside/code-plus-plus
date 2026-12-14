@@ -1058,38 +1058,55 @@ fn full_path_answer(name: &BufferPathName) -> Option<String> {
 }
 
 /// The view, position and id of the buffer [`NPPM_SWITCHTOFILE`] and
-/// [`NPPM_RELOADFILE`] name: the first in a shown view whose full path
-/// name, as
-/// [`NPPM_GETFULLPATHFROMBUFFERID`] answers it, equals `name` regardless of
-/// ASCII case. That is Notepad++ 8.9.8.1's rule, measured with a probe
-/// plugin: `ÖLFELD.TXT` names `Ölfeld.txt`, `ölfeld.txt` does not, and no
-/// other spelling of a path matches, neither forward slashes, a relative
-/// path, nor a space before or after. An untitled buffer is matched by its
-/// name, `new 1`.
+/// [`NPPM_RELOADFILE`] name: a buffer in a shown view whose full path
+/// name, as [`NPPM_GETFULLPATHFROMBUFFERID`] answers it, equals `name`
+/// regardless of ASCII case. That is Notepad++ 8.9.8.1's rule, measured
+/// with a probe plugin: `ÖLFELD.TXT` names `Ölfeld.txt`, `ölfeld.txt` does
+/// not, and no other spelling of a path matches, neither forward slashes,
+/// a relative path, nor a space before or after. An untitled buffer is
+/// matched by its name, `new 1`.
 ///
 /// Only a shown view is searched, as Notepad++ searches only those: the
 /// main view, and the second while it shows a buffer. Code++'s second view
-/// is always hidden, so its `new 1` is never matched. Notepad++ takes the
-/// first buffer it created that matches, Code++ the first in tab order.
-/// That differs only for two shown buffers whose names match each other:
-/// Code++ can hold one file in two tabs spelled in different case, which
-/// Notepad++ cannot (read from its source).
+/// is always hidden, so its `new 1` is never matched.
+///
+/// **The buffer whose name is exactly `name` wins**, wherever it is; only
+/// when none is does the first in tab order that matches regardless of
+/// ASCII case answer, the main view's before the second's. That is the
+/// rule `NPPM_SAVEFILE` follows (`Shell::plugin_save_request`). It matters
+/// only for two shown buffers whose names differ in ASCII case alone:
+/// Code++ can hold `a.txt` and `A.txt` on a case-sensitive file system,
+/// where they are two files, and a plugin naming one exactly means that
+/// one. Notepad++ cannot hold such a pair (read from its source), so the
+/// rule changes nothing a plugin written for it can see.
 fn buffer_named<S: HostServices + ?Sized>(services: &S, name: &str) -> Option<(i32, i32, isize)> {
     let mut views = vec![MAIN_VIEW];
     if services.current_doc_index(SUB_VIEW) >= 0 {
         views.push(SUB_VIEW);
     }
-    views.into_iter().find_map(|view| {
-        let ids = services.view_buffer_ids(view);
-        let pos = ids.iter().position(|&id| {
-            services
+    // Every shown buffer whose name matches regardless of ASCII case, in
+    // tab order, the main view's first; each name is asked for once.
+    let mut matches = Vec::new();
+    for view in views {
+        for (pos, id) in services.view_buffer_ids(view).into_iter().enumerate() {
+            let Some(full) = services
                 .buffer_path_name(id)
                 .as_ref()
                 .and_then(full_path_answer)
-                .is_some_and(|full| full.eq_ignore_ascii_case(name))
-        })?;
-        Some((view, i32::try_from(pos).ok()?, ids[pos]))
-    })
+            else {
+                continue;
+            };
+            if full.eq_ignore_ascii_case(name) {
+                matches.push((view, pos, id, full == name));
+            }
+        }
+    }
+    let (view, pos, id, _) = matches
+        .iter()
+        .find(|m| m.3)
+        .or_else(|| matches.first())
+        .copied()?;
+    Some((view, i32::try_from(pos).ok()?, id))
 }
 
 /// Where a file name's extension starts, by the Windows shell's rule
@@ -6328,6 +6345,23 @@ mod tests {
     }
 
     #[test]
+    fn reload_file_prefers_the_exact_name() {
+        // As NPPM_SWITCHTOFILE: of two files whose paths differ in ASCII
+        // case alone, the one named exactly is reloaded, not the first in
+        // tab order; a name neither matches exactly takes the first.
+        let mut s = open_tabs(&["/x/a.txt", "/x/A.txt"], &[]);
+        assert_eq!(reload_named(&mut s, 0, "/x/A.txt"), 1);
+        assert_eq!(reload_named(&mut s, 0, "/X/A.TXT"), 1);
+        assert_eq!(
+            s.calls(),
+            vec![
+                "reload_id[2]=/x/A.txt alert=false",
+                "reload_id[1]=/x/a.txt alert=false",
+            ]
+        );
+    }
+
+    #[test]
     fn reload_file_answers_false_for_an_untitled_buffer() {
         // Found by its name, but with no file to read: the reload path's
         // FALSE, and nothing opened.
@@ -6424,6 +6458,31 @@ mod tests {
         s.second_view_shown = true;
         assert_eq!(switch_to(&mut s, "D:/B.txt"), 1);
         assert_eq!(s.calls(), vec!["activate[0,0]"]);
+    }
+
+    #[test]
+    fn switch_to_file_prefers_the_exact_name() {
+        // Two files whose paths differ in ASCII case alone, which a
+        // case-sensitive file system holds as two: the one named exactly
+        // wins wherever it is, the second view's included, and a name
+        // neither matches exactly takes the first in tab order.
+        let mut s = open_tabs(&["/x/a.txt", "/x/A.txt"], &[]);
+        assert_eq!(switch_to(&mut s, "/x/A.txt"), 1);
+        assert_eq!(switch_to(&mut s, "/x/a.txt"), 1);
+        assert_eq!(switch_to(&mut s, "/X/A.TXT"), 1);
+        s.buffer_paths.push((9, PathBuf::from("/x/a.TXT")));
+        s.view_ids[1].push(9);
+        s.second_view_shown = true;
+        assert_eq!(switch_to(&mut s, "/x/a.TXT"), 1);
+        assert_eq!(
+            s.calls(),
+            vec![
+                "activate[0,1]",
+                "activate[0,0]",
+                "activate[0,0]",
+                "activate[1,0]"
+            ]
+        );
     }
 
     #[test]

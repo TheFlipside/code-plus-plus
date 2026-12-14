@@ -531,7 +531,8 @@ typedef struct sessionInfo_ {
  *     wParam: TRUE to ask the user before discarding unsaved edits.
  *     lParam: TCHAR* the buffer's full path name, matched as
  *             NPPM_SWITCHTOFILE matches it: compared whole and
- *             regardless of ASCII case only, in a shown view.
+ *             regardless of ASCII case only, in a shown view, a
+ *             buffer named exactly winning.
  *     Returns what NPPM_RELOADBUFFERID returns for that buffer. NULL, a
  *     name no shown buffer has and an untitled buffer answer FALSE, and
  *     nothing is reloaded or opened: use NPPM_DOOPEN to open a file. As
@@ -544,7 +545,8 @@ typedef struct sessionInfo_ {
  *             the buffer: a file's path, or an untitled buffer's name
  *             ("new 1"), compared whole and regardless of ASCII case
  *             only. No other spelling of a path matches: not forward
- *             slashes, not a relative path.
+ *             slashes, not a relative path. A buffer named exactly
+ *             wins over one whose name differs in ASCII case alone.
  *     Returns TRUE when a buffer in a shown view has that name, and
  *     FALSE otherwise. Never opens a file: use NPPM_DOOPEN for that. The
  *     hidden second view's "new 1" is in no shown view, so it is never
