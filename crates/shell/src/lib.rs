@@ -293,6 +293,21 @@ pub trait UiPlatform {
     /// [`Tab::scintilla_doc`] to tell whose position the view holds.
     fn bound_doc(&mut self) -> isize;
 
+    /// Whether the document the view shows holds nothing the user could
+    /// miss: no text, and no undo or redo history (`SCI_GETLENGTH`,
+    /// `SCI_CANUNDO` and `SCI_CANREDO` all 0). The editor half of
+    /// [`Shell::open_file_replacing_scratch`]'s decision, which the shell
+    /// asks for itself where a plugin's `NPPM_DOOPEN` opens a file
+    /// ([`Shell::active_view_is_pristine`]).
+    ///
+    /// The redo term is load-bearing: a character typed and undone leaves
+    /// the length and the undo count at 0 and the redo count at 1, and a
+    /// buffer the user worked in must not read as untouched. Required, on
+    /// `release_doc`'s reasoning: a default of `false` would look
+    /// implemented and never replace the scratch, and one of `true` would
+    /// discard typed work.
+    fn bound_doc_is_pristine(&mut self) -> bool;
+
     /// Where the view stands in the document it shows
     /// (`EditorHandle::view_position` in `codepp_editor`). The shell keeps
     /// it for the tab whose document the view is about to leave
@@ -2150,7 +2165,41 @@ impl SyncNotification {
     /// `SendMessage(NPPM_*)` back into the host and be answered. Each
     /// plugin call is wrapped in `catch_unwind` by the plugin host.
     pub fn deliver(&self, npp_hwnd: Hwnd) {
+        let _announced = matches!(self.notification, Notification::FileBeforeClose { .. })
+            .then(|| CloseAnnounced::new(self.buffer_id));
         self.targets.deliver(&self.notification, npp_hwnd);
+    }
+}
+
+/// Marks a buffer's close as being announced on this thread, for as long
+/// as its `NPPN_FILEBEFORECLOSE` is being delivered, and unmarks it when
+/// dropped, an unwind included.
+///
+/// An open made from a handler must not take that buffer for the untouched
+/// `new 1` it replaces ([`Shell::open_file_replacing_scratch`]): the buffer
+/// would keep its id, so the close that follows would still find it, and
+/// remove it with the file loading into it. Opened beside it instead, the
+/// file moves the front, and the close is refused, as for any switch made
+/// during the announcement.
+struct CloseAnnounced;
+
+impl CloseAnnounced {
+    fn new(buffer_id: i32) -> Self {
+        CLOSES_ANNOUNCED.with_borrow_mut(|ids| ids.push(buffer_id));
+        Self
+    }
+
+    /// Whether the close of `buffer_id` is being announced on this thread.
+    fn covers(buffer_id: i32) -> bool {
+        CLOSES_ANNOUNCED.with_borrow(|ids| ids.contains(&buffer_id))
+    }
+}
+
+impl Drop for CloseAnnounced {
+    fn drop(&mut self) {
+        CLOSES_ANNOUNCED.with_borrow_mut(|ids| {
+            ids.pop();
+        });
     }
 }
 
@@ -2223,6 +2272,9 @@ thread_local! {
     /// Whether a Save All is under way on this thread
     /// ([`SaveAllUnderWay`]).
     static SAVE_ALL_UNDER_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The buffers whose close is being announced on this thread, one
+    /// announcement inside the other ([`CloseAnnounced`]).
+    static CLOSES_ANNOUNCED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Run `deliver`, a backend's delivery of what a save has just queued (its
@@ -5518,6 +5570,25 @@ impl Shell {
         self.open_file_replacing_scratch(path, false)
     }
 
+    /// The editor half of [`Self::open_file_replacing_scratch`]'s decision,
+    /// measured through `ui`: the tab in front has a document, the view
+    /// shows that document, and it is pristine
+    /// ([`UiPlatform::bound_doc_is_pristine`]).
+    ///
+    /// The view can be a step behind the tab in front, since an open moves
+    /// the front when it is asked for and the view only when its file lands,
+    /// and a plugin can switch tabs without a rebind. Measuring the view
+    /// then would measure another tab's document, so a mismatch answers
+    /// `false`, which keeps the buffer: the worst it costs is a `new 1`
+    /// that survives an open, as Win32's `active_buffer_is_pristine` has
+    /// always reasoned for File → Open.
+    pub fn active_view_is_pristine<U: UiPlatform>(&self, ui: &mut U) -> bool {
+        let Some(doc) = self.active().map(|t| t.scintilla_doc) else {
+            return false;
+        };
+        doc != 0 && ui.bound_doc() == doc && ui.bound_doc_is_pristine()
+    }
+
     /// The tab that holds `path`, or that is loading it for the first
     /// time ([`Self::first_loads`]), compared exactly.
     ///
@@ -5751,7 +5822,13 @@ impl Shell {
         // caller having confirmed the editor is pristine. Notepad++
         // consumes that one rather than opening beside it. See
         // `open_file_replacing_scratch`.
-        let replace_scratch = editor_is_pristine && self.active_is_lone_untitled_scratch();
+        //
+        // Not while the scratch's own close is being announced: kept, the
+        // id would let that close go ahead and remove the tab with the
+        // file loading into it ([`CloseAnnounced`]).
+        let replace_scratch = editor_is_pristine
+            && self.active_is_lone_untitled_scratch()
+            && !self.active().is_some_and(|t| CloseAnnounced::covers(t.id));
         let target_idx = match self.active_tab {
             Some(i)
                 if self.tabs.get(i).is_some_and(|t| {
@@ -12027,7 +12104,16 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         // `handle_tab_selchange` synchronously if the plugin's
         // NPPM_* call flipped the active tab to a materialised
         // background buffer.
-        let _ = self.shell.open_file(path);
+        //
+        // The open replaces an untouched `new 1` that is the only tab, as
+        // a user's File → Open does and as Notepad++ does for a plugin's
+        // NPPM_DOOPEN: the shell measures the view itself here, where a
+        // user's open has the backend measure it. A replaced scratch stays
+        // the active tab, so the rebind hook above sees no change and has
+        // nothing to do: the file lands in that tab's own document through
+        // `drain`, as it does for a user's open.
+        let pristine = self.shell.active_view_is_pristine(self.ui);
+        let _ = self.shell.open_file_replacing_scratch(path, pristine);
     }
 
     fn save_current_file(&mut self) -> bool {
@@ -14210,6 +14296,10 @@ mod tests {
         /// Every `add_toolbar_icon` call's command id, for the same
         /// distinction in the `NPPM_ADDTOOLBARICON` tests.
         toolbar_buttons: Vec<i32>,
+        /// Documents with undo or redo history, as typing into one leaves
+        /// it, even once the typing is undone. `bound_doc_is_pristine`
+        /// answers for the bound document from this and its text.
+        docs_with_history: std::collections::HashSet<isize>,
     }
 
     /// The fixture's model of Scintilla's document reference counts.
@@ -14439,6 +14529,9 @@ mod tests {
         }
         fn bound_doc(&mut self) -> isize {
             self.current_doc
+        }
+        fn bound_doc_is_pristine(&mut self) -> bool {
+            self.buffer_text.is_empty() && !self.docs_with_history.contains(&self.current_doc)
         }
         fn view_position(&mut self) -> ViewPosition {
             if self.not_laid_out {
@@ -22818,8 +22911,9 @@ mod tests {
         // fresh window expects: the `new 1` that was seeded at startup
         // is gone afterwards, not sitting beside the file they opened.
         // The sibling test above pins the *opposite* for plain
-        // `open_file`, which is what session restore and the plugin
-        // dispatcher use — the difference is deliberate.
+        // `open_file`, which is what session restore uses — the
+        // difference is deliberate. A plugin's `NPPM_DOOPEN` replaces the
+        // scratch too (`a_plugin_open_replaces_the_lone_untouched_new_buffer`).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opened.txt");
         std::fs::write(&path, "x\n").unwrap();
@@ -22851,6 +22945,179 @@ mod tests {
         assert_eq!(shell.tabs[0].untitled_seq, None);
         shell.new_untitled(&mut ui);
         assert_eq!(shell.tabs[1].untitled_seq, Some(1));
+    }
+
+    /// Send `NPPM_DOOPEN` for `path` through the real dispatcher.
+    fn plugin_doopen(shell: &mut Shell, ui: &mut FakeUi, path: &std::path::Path) -> Option<isize> {
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        unsafe {
+            shell.dispatch_plugin_message(
+                ui,
+                HostHandles::null(),
+                (0x0400 + 1000) + 77, // NPPM_DOOPEN
+                0,
+                wide.as_ptr() as isize,
+            )
+        }
+    }
+
+    /// A plugin's `NPPM_DOOPEN` replaces the untouched `new 1` that is the
+    /// only tab, as Notepad++ does and as a user's File → Open does: one
+    /// tab afterwards, with the scratch's buffer id.
+    #[test]
+    fn a_plugin_open_replaces_the_lone_untouched_new_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("via-plugin.txt");
+        std::fs::write(&path, "from plugin\n").unwrap();
+
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        let scratch_id = shell.tabs[0].id;
+        assert_eq!(ui.bound_doc(), shell.tabs[0].scintilla_doc, "precondition");
+
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &path), Some(1));
+        drain_until(
+            &mut shell,
+            &mut ui,
+            |u, _| u.set_text_calls.iter().any(|(t, _)| t == "from plugin\n"),
+            Duration::from_secs(10),
+        );
+
+        assert_eq!(shell.tabs.len(), 1, "the scratch should be replaced");
+        assert_eq!(shell.tabs[0].path.as_deref(), Some(path.as_path()));
+        assert_eq!(shell.tabs[0].id, scratch_id);
+        assert_eq!(ui.buffer_text, "from plugin\n");
+        ui.assert_documents_accounted_for(&shell);
+    }
+
+    /// Two plugin opens in a row, the usual way a plugin opens several
+    /// files: the first replaces the untouched `new 1`, and the second, made
+    /// while the first still loads, opens a tab of its own.
+    #[test]
+    fn a_second_plugin_open_opens_beside_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        let scratch_id = shell.tabs[0].id;
+
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &first), Some(1));
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &second), Some(1));
+        assert_eq!(shell.tabs.len(), 2, "one tab per file, and no new 1");
+        drain_until_loads_settle(&mut shell, &mut ui);
+
+        assert_eq!(shell.tabs.len(), 2);
+        assert_eq!(shell.tabs[0].id, scratch_id);
+        assert_eq!(shell.tabs[0].path.as_deref(), Some(first.as_path()));
+        assert_eq!(shell.tabs[1].path.as_deref(), Some(second.as_path()));
+    }
+
+    thread_local! {
+        /// The shell, the UI and the file for [`open_on_before_close`].
+        static CLOSE_RIG: std::cell::RefCell<Option<(*mut Shell, *mut FakeUi, PathBuf)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Stands in for a plugin whose `NPPN_FILEBEFORECLOSE` handler opens a
+    /// file with `NPPM_DOOPEN`. Runs with no borrow of the shell held, as a
+    /// backend's delivery does.
+    unsafe extern "C" fn open_on_before_close(sc: *const codepp_plugin_host::ffi::SCNotification) {
+        // SAFETY: `NotifyTargets::deliver` passes a notification that is
+        // valid for the call.
+        let code = unsafe { (*sc).nmhdr.code };
+        assert_eq!(code, codepp_plugin_host::dispatch::NPPN_FILEBEFORECLOSE);
+        let (shell, ui, path) = CLOSE_RIG.with_borrow(|rig| rig.clone().expect("a close rig"));
+        // SAFETY: the test that installed the rig owns both and touches
+        // neither while the delivery runs.
+        let (shell, ui) = unsafe { (&mut *shell, &mut *ui) };
+        assert_eq!(plugin_doopen(shell, ui, &path), Some(1));
+    }
+
+    /// A plugin that opens a file from the `NPPN_FILEBEFORECLOSE` of the
+    /// untouched `new 1` gets its file: the open does not take the `new 1`
+    /// being closed, so the file opens beside it, comes to the front, and
+    /// the close is refused, as for any switch made during the
+    /// announcement. Taken, the `new 1` would keep its id, and the close
+    /// would remove it with the file loading into it.
+    #[test]
+    fn a_plugin_open_during_the_new_buffers_close_does_not_take_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("via-plugin.txt");
+        std::fs::write(&path, "from plugin\n").unwrap();
+
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        assert!(shell.active_view_is_pristine(&mut ui), "precondition");
+
+        let mut announced = shell.begin_close_active_tab().expect("announced");
+        announced.targets = NotifyTargets::of_handlers(&[open_on_before_close]);
+        CLOSE_RIG.with_borrow_mut(|rig| {
+            *rig = Some((&raw mut shell, &raw mut ui, path.clone()));
+        });
+        announced.deliver(std::ptr::null_mut());
+        CLOSE_RIG.with_borrow_mut(|rig| *rig = None);
+
+        assert!(
+            shell.close_announced_tab(announced.buffer_id()).is_none(),
+            "the close must be refused, with the plugin's file in front"
+        );
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(shell.tabs.len(), 2, "the new 1 and the plugin's file");
+        assert_eq!(shell.tabs[0].untitled_seq, Some(1));
+        assert_eq!(shell.tabs[1].path.as_deref(), Some(path.as_path()));
+        assert!(
+            !CloseAnnounced::covers(announced.buffer_id()),
+            "the mark is gone once the delivery is over"
+        );
+    }
+
+    /// The `new 1` a plugin's open replaces must be untouched: one typed
+    /// into and undone (history), one with text, or one the view does not
+    /// show is kept, and the file opens beside it.
+    #[test]
+    fn a_plugin_open_keeps_a_new_buffer_worth_keeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("via-plugin.txt");
+        std::fs::write(&path, "from plugin\n").unwrap();
+
+        for case in ["history", "text", "view elsewhere"] {
+            let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+            let mut shell = Shell::new(wake).unwrap();
+            let mut ui = FakeUi::default();
+            shell.new_untitled(&mut ui);
+            let doc = shell.tabs[0].scintilla_doc;
+            match case {
+                "history" => {
+                    ui.docs_with_history.insert(doc);
+                }
+                "text" => ui.buffer_text = "typed".to_string(),
+                _ => ui.current_doc = doc + 1000,
+            }
+            assert!(
+                !shell.active_view_is_pristine(&mut ui),
+                "{case}: precondition"
+            );
+
+            assert_eq!(plugin_doopen(&mut shell, &mut ui, &path), Some(1));
+            assert_eq!(shell.tabs.len(), 2, "{case}: the new buffer was kept");
+            assert_eq!(shell.tabs[0].untitled_seq, Some(1), "{case}");
+            assert_eq!(shell.tabs[0].path, None, "{case}");
+        }
     }
 
     /// Save All must not write a stale document over the real file.

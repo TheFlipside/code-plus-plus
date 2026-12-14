@@ -2444,6 +2444,10 @@ impl UiPlatform for Win32Ui {
         self.editor.send(SCI_GETDOCPOINTER, 0, 0)
     }
 
+    fn bound_doc_is_pristine(&mut self) -> bool {
+        editor_is_pristine(&self.editor)
+    }
+
     fn view_position(&mut self) -> codepp_shell::ViewPosition {
         self.editor.view_position()
     }
