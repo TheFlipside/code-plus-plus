@@ -5670,6 +5670,7 @@ mod display_tests {
         crate::dock::departure_tests::a_gesture_on_what_went_mid_drag_does_nothing();
         crate::dock::departure_tests::registrations_awaiting_retirement_are_bounded();
         crate::dock::notice_tests::plugin_panels_hear_how_they_are_shown();
+        crate::dock::focus_tests::a_shown_panel_takes_keyboard_focus();
         crate::plugin::host_made_tests::what_plugins_ask_the_host_to_make();
         crate::toolbar::icon_display_tests::built_in_icons_keep_their_cell();
         crate::tabs::icon_display_tests::tab_icons_keep_their_square();

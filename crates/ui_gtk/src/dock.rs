@@ -1897,6 +1897,7 @@ pub(crate) fn show_plugin_panel(handle: *mut std::ffi::c_void) -> bool {
         d.layout.show(panel);
         d.layout.activate(panel);
         d.dirty = true;
+        request_panel_focus(panel);
         true
     })
     .unwrap_or(false)
@@ -1935,9 +1936,159 @@ pub(crate) fn view_plugin_panel(name: &str) -> bool {
         d.layout.show(panel);
         d.layout.activate(panel);
         d.dirty = true;
+        request_panel_focus(panel);
         true
     })
     .unwrap_or(false)
+}
+
+thread_local! {
+    /// The plugin panel a `NPPM_DMMSHOW` or `NPPM_DMMVIEWOTHERTAB` asked
+    /// to give keyboard focus — see [`request_panel_focus`].
+    static PANEL_FOCUS: Cell<Option<DockPanel>> = const { Cell::new(None) };
+    /// Set while [`apply_requested_panel_focus`] is moving focus.
+    static PANEL_FOCUSING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Ask for `panel`'s widget to take keyboard focus once the dispatch's
+/// reconcile has put it on screen.
+///
+/// Notepad++ moves focus to a panel's `hClient` whenever a plugin shows
+/// it with `NPPM_DMMSHOW` or brings it forward with
+/// `NPPM_DMMVIEWOTHERTAB` (measured on Windows, DESIGN.md §7.4); Win32
+/// and Cocoa do the same. The handlers run inside the dispatch, before
+/// the tree has caught up, so they only record the request; the last
+/// one wins.
+fn request_panel_focus(panel: DockPanel) {
+    PANEL_FOCUS.with(|f| f.set(Some(panel)));
+}
+
+/// Give keyboard focus to the panel [`request_panel_focus`] named, if
+/// it is still registered and shown, and forget the request either way.
+/// Runs after the NPPM dispatch's reconcile with no borrow held: a focus
+/// change emits `focus-out-event` / `focus-in-event` on the plugin's own
+/// widgets, whose handlers may send `NPPM_*`. A request made while a move
+/// is under way is dropped, so a plugin answering `focus-in-event` with
+/// `NPPM_DMMSHOW` cannot recurse — the latch Win32 and Cocoa keep.
+pub(crate) fn apply_requested_panel_focus() {
+    let Some(panel) = PANEL_FOCUS.with(Cell::take) else {
+        return;
+    };
+    if PANEL_FOCUSING.with(Cell::get) {
+        tracing::debug!(
+            panel = panel.persist_key(),
+            "panel focus requested during a focus move; dropped"
+        );
+        return;
+    }
+    let widget = with_dock(|d| {
+        d.plugin_panels
+            .iter()
+            .find(|p| p.live() && p.panel == panel)
+            .map(|p| p.widget.clone())
+    })
+    .flatten();
+    let Some(widget) = widget else {
+        tracing::debug!(
+            panel = panel.persist_key(),
+            "panel focus requested for a panel no longer registered; dropped"
+        );
+        return;
+    };
+    let window = widget
+        .toplevel()
+        .and_then(|t| t.downcast::<gtk::Window>().ok())
+        .filter(|_| widget.is_visible());
+    let Some(window) = window else {
+        tracing::debug!(
+            panel = panel.persist_key(),
+            "panel focus requested for a panel not on screen; dropped"
+        );
+        return;
+    };
+    PANEL_FOCUSING.with(|f| f.set(true));
+    let _clear = PanelFocusing;
+    // A floating group's window is never focused on map; this is the ask
+    // that focuses it. Only while Code++ is the active application: a
+    // plugin's timer must not pull it in front of another one. Otherwise
+    // the widget below is focused within its window, for when the user
+    // comes back, as Win32's `SetFocus` does.
+    if !window.is_active() && focus_now().is_some() {
+        window.present();
+    }
+    // Focus already inside the panel stays where it is.
+    if window
+        .focused_widget()
+        .is_some_and(|f| f == widget || f.is_ancestor(&widget))
+    {
+        return;
+    }
+    // The plugin's widget is often a container that takes no keys:
+    // `child_focus` focuses it, or the first descendant that can be.
+    if !widget.child_focus(gtk::DirectionType::TabForward) {
+        tracing::debug!(
+            panel = panel.persist_key(),
+            "panel has no widget that takes keyboard focus"
+        );
+    }
+}
+
+/// Clears [`PANEL_FOCUSING`] on drop, the unwinding path included.
+struct PanelFocusing;
+
+impl Drop for PanelFocusing {
+    fn drop(&mut self) {
+        PANEL_FOCUSING.with(|f| f.set(false));
+    }
+}
+
+/// Where keyboard focus was before a plugin load pass, for
+/// [`return_focus`]: the active window and its focus widget, or `None`
+/// when no window of Code++ was active.
+pub(crate) fn focus_now() -> Option<(gtk::Window, Option<gtk::Widget>)> {
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|t| t.downcast::<gtk::Window>().ok())
+        .find(GtkWindowExt::is_active)
+        .map(|w| {
+            let focus = w.focused_widget();
+            (w, focus)
+        })
+}
+
+/// Put keyboard focus back where [`focus_now`] found it, if a plugin
+/// load pass moved it — Win32's and Cocoa's `return_focus`, for the same
+/// reason: Notepad++ has focus back on the editor by `NPPN_READY`
+/// (measured on Windows), and a lazy load mid-session would otherwise
+/// leave what the user types next going into a panel a restored command
+/// or `NPPN_TBMODIFICATION` showed. A window hidden since, or a widget
+/// that has left it or been hidden, is left alone. Runs with no borrow
+/// held, for the reason [`apply_requested_panel_focus`] gives.
+pub(crate) fn return_focus(before: Option<&(gtk::Window, Option<gtk::Widget>)>) {
+    let Some((window, focus)) = before else {
+        // Code++ was in the background: the editor gets focus for when
+        // the user comes back.
+        if let Some(editor) = with_state(|st| st.sci_widget.clone()) {
+            editor.grab_focus();
+        }
+        return;
+    };
+    if !window.is_visible() {
+        return;
+    }
+    // Not while the user has moved to another application meanwhile.
+    if !window.is_active() && focus_now().is_some() {
+        window.present();
+    }
+    let Some(focus) = focus else {
+        return;
+    };
+    if window.focused_widget().as_ref() == Some(focus) {
+        return;
+    }
+    if focus.is_visible() && focus.is_ancestor(window) {
+        focus.grab_focus();
+    }
 }
 
 /// `NPPM_DMMGETPLUGINHWNDBYNAME`: the handle of the first standing
@@ -3460,6 +3611,174 @@ pub(crate) mod departure_tests {
         assert_eq!(registrations_of(panel), 0);
         assert_eq!(register(&widget, MODULE, "Departure"), Some(panel));
         finish(&widget);
+    }
+}
+
+/// `NPPM_DMMSHOW` and `NPPM_DMMVIEWOTHERTAB` move keyboard focus into
+/// the panel, as on Win32 and Cocoa, and a load pass's `return_focus`
+/// puts it back. Display-gated: driven by `crate::display_tests`.
+#[cfg(test)]
+pub(crate) mod focus_tests {
+    use gtk::prelude::*;
+
+    use super::departure_tests::{
+        finish, float_panel, handle, install_bare_dock, pump, register, rig_editor_cell,
+        rig_window, settle_dispatch,
+    };
+    use super::{
+        apply_requested_panel_focus, request_panel_focus, return_focus, show_plugin_panel,
+        view_plugin_panel, PANEL_FOCUS,
+    };
+
+    /// A panel as a plugin builds one: a box holding a text entry, so the
+    /// box itself takes no focus and the entry is what should get it.
+    fn panel_with_entry() -> (gtk::Widget, gtk::Entry) {
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let entry = gtk::Entry::new();
+        widget.add(&entry);
+        widget.show_all();
+        (widget.upcast(), entry)
+    }
+
+    fn focused(window: &gtk::Window) -> Option<gtk::Widget> {
+        window.focused_widget()
+    }
+
+    pub(crate) fn a_shown_panel_takes_keyboard_focus() {
+        const MODULE: &str = "focus_probe.so";
+        install_bare_dock();
+        let window = rig_window();
+        window.show_all();
+        pump();
+        // Earlier scenarios show panels without the dispatch's tail.
+        PANEL_FOCUS.with(std::cell::Cell::take);
+        let (first, first_entry) = panel_with_entry();
+        let (second, second_entry) = panel_with_entry();
+        register(&first, MODULE, "Focus A").expect("adopted");
+        register(&second, MODULE, "Focus B").expect("adopted");
+        // A registration alone asks for nothing.
+        assert!(PANEL_FOCUS.with(std::cell::Cell::get).is_none());
+
+        // `NPPM_DMMSHOW`, then what the dispatch does once its borrow ends.
+        assert!(show_plugin_panel(handle(&first)));
+        settle_dispatch();
+        apply_requested_panel_focus();
+        assert_eq!(
+            focused(&window),
+            Some(first_entry.clone().upcast()),
+            "NPPM_DMMSHOW did not focus its panel"
+        );
+
+        // `NPPM_DMMVIEWOTHERTAB` onto the other tab of the same group.
+        assert!(show_plugin_panel(handle(&second)));
+        settle_dispatch();
+        apply_requested_panel_focus();
+        assert_eq!(
+            focused(&window),
+            Some(second_entry.clone().upcast()),
+            "NPPM_DMMSHOW did not focus the second panel"
+        );
+        assert!(
+            !WidgetExt::is_visible(&first_entry),
+            "the two panels are not tabs of one group, so the view below tests nothing"
+        );
+        assert!(view_plugin_panel("Focus A"));
+        settle_dispatch();
+        apply_requested_panel_focus();
+        assert_eq!(
+            focused(&window),
+            Some(first_entry.clone().upcast()),
+            "NPPM_DMMVIEWOTHERTAB did not focus its panel"
+        );
+
+        // A load pass gives focus back where it found it, unless that
+        // widget is no longer on screen (B is behind A now).
+        let hidden = (window.clone(), Some(second_entry.clone().upcast()));
+        return_focus(Some(&hidden));
+        assert_eq!(
+            focused(&window),
+            Some(first_entry.clone().upcast()),
+            "focus was returned to a widget no longer on screen"
+        );
+        let cell = rig_editor_cell()
+            .downcast::<gtk::Box>()
+            .expect("the rig's editor cell is a box");
+        let editor = gtk::Entry::new();
+        cell.add(&editor);
+        editor.show();
+        editor.grab_focus();
+        let before = (window.clone(), focused(&window));
+        assert!(view_plugin_panel("Focus A"));
+        settle_dispatch();
+        apply_requested_panel_focus();
+        assert_eq!(focused(&window), Some(first_entry.clone().upcast()));
+        return_focus(Some(&before));
+        assert_eq!(
+            focused(&window),
+            Some(editor.clone().upcast()),
+            "the load pass did not give focus back"
+        );
+        cell.remove(&editor);
+
+        a_request_during_a_focus_move_is_dropped(&window, &first_entry);
+
+        // A request for a panel that has gone is dropped.
+        assert!(show_plugin_panel(handle(&second)));
+        settle_dispatch();
+        finish(&second);
+        apply_requested_panel_focus();
+        assert!(PANEL_FOCUS.with(std::cell::Cell::get).is_none());
+        finish(&first);
+    }
+
+    /// A request made while focus is moving is dropped — the latch that
+    /// bounds a plugin answering a focus move with another show.
+    fn a_request_during_a_focus_move_is_dropped(window: &gtk::Window, first_entry: &gtk::Entry) {
+        const MODULE: &str = "focus_probe.so";
+        // A request made while focus is moving is dropped: a plugin
+        // answering the move with `NPPM_DMMSHOW` of another panel would
+        // otherwise move focus again from inside the first move. The other
+        // panel floats, so it is on screen whichever tab is in front, and
+        // nothing has focused anything in its window yet.
+        let (third, third_entry) = panel_with_entry();
+        let c = register(&third, MODULE, "Focus C").expect("adopted");
+        assert!(show_plugin_panel(handle(&third)));
+        settle_dispatch();
+        PANEL_FOCUS.with(std::cell::Cell::take);
+        let float = float_panel(c);
+        pump();
+        assert!(
+            WidgetExt::is_visible(&third_entry) && float.focused_widget().is_none(),
+            "the floating panel is not on screen, or already has focus"
+        );
+        let fired = std::rc::Rc::new(std::cell::Cell::new(0));
+        let entry = first_entry.clone();
+        let count = fired.clone();
+        let hook = window.connect_local("set-focus", true, move |_| {
+            if entry.is_focus() {
+                count.set(count.get() + 1);
+                if count.get() == 1 {
+                    request_panel_focus(c);
+                    apply_requested_panel_focus();
+                }
+            }
+            None
+        });
+        assert!(view_plugin_panel("Focus B"));
+        settle_dispatch();
+        apply_requested_panel_focus();
+        assert!(view_plugin_panel("Focus A"));
+        settle_dispatch();
+        apply_requested_panel_focus();
+        window.disconnect(hook);
+        assert_eq!(fired.get(), 1, "the focus move was not observed");
+        assert_eq!(
+            float.focused_widget(),
+            None,
+            "a request made during a focus move was applied"
+        );
+        assert!(PANEL_FOCUS.with(std::cell::Cell::get).is_none());
+        finish(&third);
     }
 }
 

@@ -438,8 +438,9 @@ typedef struct sessionInfo_ {
  *     On Windows `hClient` then takes keyboard focus, every time,
  *     even when the panel was already in front, as in Notepad++.
  *     On macOS the first view that accepts first responder, the
- *     `NSView*` itself or one inside it, takes it. On Linux focus
- *     stays where it was, for now.
+ *     `NSView*` itself or one inside it, takes it. On Linux the
+ *     `GtkWidget*` or the first widget inside it that can take focus
+ *     takes it, unless focus is inside the panel already.
  *     Returns 1 whatever lParam is, one no panel is registered for
  *     included, as Notepad++ does (measured in 8.9.8.1 for a window
  *     never registered, a handle that names none, NULL, -1 and a

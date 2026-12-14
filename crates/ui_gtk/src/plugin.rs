@@ -476,6 +476,9 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     if crate::dock::take_dirty() {
         crate::dock::apply_layout();
     }
+    // `NPPM_DMMSHOW` / `NPPM_DMMVIEWOTHERTAB` focus their panel once it
+    // is on screen, as Notepad++ does; see `dock::request_panel_focus`.
+    crate::dock::apply_requested_panel_focus();
     // `Some` means the dispatch ran on the main thread with the borrow
     // now dropped, so a prompt it queued — the export Save-As, or
     // `NPPM_RELOADBUFFERID`'s reload confirmation — can be presented
@@ -1883,13 +1886,25 @@ fn load_plugins_where(scope: LoadScope) {
     // the state: these plugins are loaded, and a plugin that never hears
     // READY never finishes its own initialisation.
     let mut withheld: Vec<codepp_core::dock::DockPanel> = Vec::new();
+    // A restored panel's command shows its panel, and a shown panel
+    // takes focus; once the restore is over, focus goes back where it was
+    // before the pass, which is where Notepad++ has it by READY — see
+    // `dock::return_focus`.
+    let focus_before = crate::dock::focus_now();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Ended part-way by a quit asked for from inside a handler — see
         // this function's docs.
         notices.deliver_until(
             data.npp_handle,
             || with_state(|st| st.shell.active_buffer_id()).flatten(),
-            || restore_plugin_panels(&restore, &mut withheld),
+            || {
+                // A panic in the restore is contained here, not by
+                // `deliver_until`, so that focus still goes back.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    restore_plugin_panels(&restore, &mut withheld);
+                }));
+                crate::dock::return_focus(focus_before.as_ref());
+            },
             crate::quit_requested,
         );
     }));
@@ -3784,6 +3799,37 @@ mod quit_request_guards {
             "{what}'s quit check no longer ends in `{exit}`"
         );
         at
+    }
+
+    /// A shown panel takes focus only once the dispatch's reconcile has
+    /// put it on screen, and a load pass gives focus back at the end of
+    /// its restore slot, outside the restore's own panic boundary — the
+    /// two orders `dock::focus_tests` cannot see.
+    #[test]
+    fn panel_focus_is_applied_after_the_reconcile_and_returned_by_the_pass() {
+        let src = plugin_src();
+        let flat: String = fn_body(&src, "dispatch_nppm").split_whitespace().collect();
+        let reconcile = flat
+            .find("ifcrate::dock::take_dirty(){crate::dock::apply_layout();}")
+            .expect("the dispatch reconciles");
+        let focus = flat
+            .find("crate::dock::apply_requested_panel_focus();")
+            .expect("the dispatch applies a requested panel focus");
+        assert!(reconcile < focus, "focus must follow the reconcile");
+        let pass: String = fn_body(&src, "load_plugins_where")
+            .split_whitespace()
+            .collect();
+        assert!(
+            pass.contains("letfocus_before=crate::dock::focus_now();"),
+            "the pass must note focus before any plugin hears of it"
+        );
+        assert!(
+            pass.contains(concat!(
+                "restore_plugin_panels(&restore,&mutwithheld);}));",
+                "crate::dock::return_focus(focus_before.as_ref());},",
+            )),
+            "focus must go back as the restore slot's last step, outside its panic boundary"
+        );
     }
 
     /// The load pass loads nothing more, tells these plugins nothing, and
