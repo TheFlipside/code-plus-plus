@@ -263,27 +263,43 @@ pub extern "C" fn isUnicode() -> i32 {
 
 fn run_encode<F: FnOnce(&[u8]) -> Vec<u8>>(transform: F) {
     let sci = sdk::active_scintilla();
-    let bytes = sdk::get_selection_bytes(sci);
-    if bytes.is_empty() {
-        sdk::set_status("MIME Tools: no selection");
+    let Some(bytes) = selected_bytes(sci) else {
         return;
-    }
+    };
     let out = transform(&bytes);
     sdk::replace_selection(sci, &out);
 }
 
 fn run_decode<F: FnOnce(&[u8]) -> Result<Vec<u8>, &'static str>>(transform: F) {
     let sci = sdk::active_scintilla();
-    let bytes = sdk::get_selection_bytes(sci);
-    if bytes.is_empty() {
-        sdk::set_status("MIME Tools: no selection");
+    let Some(bytes) = selected_bytes(sci) else {
         return;
-    }
+    };
     match transform(&bytes) {
         Ok(out) => sdk::replace_selection(sci, &out),
         Err(msg) => sdk::set_status(&format!("MIME Tools: {msg}")),
     }
 }
+
+/// The selection's bytes, or `None` with the reason on the status bar.
+/// A selection of several ranges is left alone, as the upstream
+/// mimeTools leaves it: the result could not be written back over them.
+fn selected_bytes(sci: sdk::Hwnd) -> Option<Vec<u8>> {
+    match sdk::selection(sci) {
+        sdk::Selected::Bytes(bytes) => Some(bytes),
+        sdk::Selected::Nothing => {
+            sdk::set_status("MIME Tools: no selection");
+            None
+        }
+        sdk::Selected::SeveralRanges => {
+            sdk::set_status(SEVERAL_RANGES);
+            None
+        }
+    }
+}
+
+/// The status-bar text for a selection of several ranges.
+const SEVERAL_RANGES: &str = "MIME Tools: select one range, not several";
 
 // ---- Menu callbacks --------------------------------------------------------
 

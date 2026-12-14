@@ -413,6 +413,12 @@ const MAX_PATH_UNITS: usize = codepp_plugin_host::dispatch::MAX_PLUGIN_PATH_UNIT
 /// return the byte length without the trailing NUL).
 pub const SCI_GETSELTEXT: u32 = 2161;
 
+/// `SCI_GETSELECTIONS` — how many ranges the selection has: 1 for an
+/// ordinary selection or a caret, more for a multiple selection or a
+/// rectangle over several lines. Read by [`selection`] and
+/// [`replace_selection`].
+pub const SCI_GETSELECTIONS: u32 = 2570;
+
 /// `SCI_GETSELECTIONSTART` — document position of the selection
 /// anchor. Used by [`replace_selection`] to set the target range.
 pub const SCI_GETSELECTIONSTART: u32 = 2143;
@@ -529,7 +535,68 @@ pub fn active_scintilla() -> Hwnd {
 
 // ---- Selection round-trip ---------------------------------------
 
+/// What [`selection`] finds to transform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selected {
+    /// Nothing is selected, or there is no view.
+    Nothing,
+    /// The selection has several ranges: a multiple selection, or a
+    /// rectangle over more than one line, empty carets among its ranges
+    /// included. Scintilla copies such a selection as its ranges joined
+    /// by line ends, and a transform of that has no one place to go
+    /// back to, so [`replace_selection`] writes nothing then, and a
+    /// plugin should say so rather than act. Notepad++'s mimeTools
+    /// does nothing for such a selection (measured, 8.9.9.1).
+    SeveralRanges,
+    /// The one range's bytes. A rectangle on one line is one range.
+    Bytes(Vec<u8>),
+}
+
+/// The active selection, for a transform that replaces it with
+/// [`replace_selection`]: its bytes when it is one range, or why there
+/// is nothing to transform.
+///
+/// A selection of several ranges is refused rather than read: Scintilla
+/// copies such a selection as its ranges joined by line ends, and the
+/// result of transforming that has no one place to go back to. Written
+/// over the main range, it would leave the other ranges as they were;
+/// written over the span from the first range to the last, as
+/// `SCI_GETSELECTIONSTART`..`SCI_GETSELECTIONEND` give it for a
+/// rectangle, it would replace the unselected text between them too.
+#[must_use]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn selection(sci: Hwnd) -> Selected {
+    if sci.is_null() {
+        return Selected::Nothing;
+    }
+    match selection_ranges(sci) {
+        1 => {}
+        // A count Scintilla never gives, as a message that reached no
+        // view answers: nothing to work on.
+        n if n < 1 => return Selected::Nothing,
+        _ => return Selected::SeveralRanges,
+    }
+    let bytes = get_selection_bytes(sci);
+    if bytes.is_empty() {
+        Selected::Nothing
+    } else {
+        Selected::Bytes(bytes)
+    }
+}
+
+/// How many ranges the selection in `sci` has (`SCI_GETSELECTIONS`):
+/// at least 1 for any view, a bare caret included, and 0 when the
+/// message reached none.
+fn selection_ranges(sci: Hwnd) -> isize {
+    // SAFETY: a pure query, no pointer arguments.
+    unsafe { SendMessageW(sci, SCI_GETSELECTIONS, 0, 0) }
+}
+
 /// Read the active selection as raw bytes via `SCI_GETSELTEXT`.
+///
+/// A selection of several ranges comes back as its ranges joined by
+/// line ends, which [`replace_selection`] cannot put back; a transform
+/// reads the selection through [`selection`], which refuses one.
 ///
 /// Two-phase: first call with null `text` gets the length; second
 /// call with a sized buffer fills it. Scintilla 5 returns the byte
@@ -594,9 +661,16 @@ pub fn get_selection_bytes(sci: Hwnd) -> Vec<u8> {
 /// a NUL-terminated C string and would silently truncate at the
 /// first interior `\0`. Matters for any decode path (HEX, Base64,
 /// Quoted-Printable) that can produce embedded NULs.
+///
+/// Writes nothing unless the selection is one range (see
+/// [`Selected::SeveralRanges`]): for several, the target range would be
+/// the main range alone, or for a rectangle the whole span from its first
+/// line to its last, unselected text included. The two plugins in the
+/// tree read through [`selection`] and never get here with several, so
+/// this check is for a plugin that reads with [`get_selection_bytes`].
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn replace_selection(sci: Hwnd, bytes: &[u8]) {
-    if sci.is_null() {
+    if sci.is_null() || selection_ranges(sci) != 1 {
         return;
     }
     // SAFETY: pure queries, no pointer arguments.
@@ -940,5 +1014,19 @@ mod eol_tests {
     #[test]
     fn no_view_is_the_windows_default() {
         assert_eq!(document_eol(core::ptr::null_mut()), b"\r\n");
+    }
+
+    #[test]
+    fn the_selection_count_is_scintillas() {
+        let define = format!("#define SCI_GETSELECTIONS {}", super::SCI_GETSELECTIONS);
+        assert!(SCINTILLA_H.lines().any(|l| l == define), "{define}");
+    }
+
+    #[test]
+    fn no_view_has_nothing_selected() {
+        assert_eq!(
+            super::selection(core::ptr::null_mut()),
+            super::Selected::Nothing
+        );
     }
 }

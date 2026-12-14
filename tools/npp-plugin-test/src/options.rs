@@ -46,6 +46,15 @@ OPTIONS:
                        order.
     --text <TEXT>      The buffer's initial text (default: two short lines).
     --select-all       Select the whole buffer before each --run command.
+    --select <A>..<C>  Select from byte position A (the anchor) to C (the
+                       caret) before each --run command. Repeatable: each
+                       further range is added to a multiple selection, and
+                       the last is the main one.
+    --select-rect <A>..<C>
+                       Select a rectangle from its anchor at A to its caret
+                       at C before each --run command. A position past
+                       the end of the buffer is its end. Only one of
+                       --select-all, --select and --select-rect.
     --strict           Fail when a plugin sends a message Code++ does not
                        handle (by default these are only reported).
     --timeout <SECS>   Give up when one step takes longer (default 30, at
@@ -77,8 +86,8 @@ pub struct Options {
     pub run: Vec<String>,
     /// `--text`.
     pub text: String,
-    /// `--select-all`.
-    pub select_all: bool,
+    /// `--select-all`, `--select` or `--select-rect`.
+    pub select: Select,
     /// `--strict`.
     pub strict: bool,
     /// `--timeout`.
@@ -97,7 +106,7 @@ impl Default for Options {
             plugins: Vec::new(),
             run: Vec::new(),
             text: DEFAULT_TEXT.to_string(),
-            select_all: false,
+            select: Select::Nothing,
             strict: false,
             timeout: DEFAULT_TIMEOUT,
             interactive: false,
@@ -107,6 +116,28 @@ impl Default for Options {
     }
 }
 
+/// What the harness selects before each `--run` command.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Select {
+    /// Nothing: the selection is what the plugins left.
+    #[default]
+    Nothing,
+    /// `--select-all`.
+    All,
+    /// `--select`, each range `(anchor, caret)`, the last the main one.
+    Ranges(Vec<(usize, usize)>),
+    /// `--select-rect`, `(anchor, caret)`.
+    Rect(usize, usize),
+}
+
+/// Read `A..C` as `(A, C)`.
+fn positions(name: &str, value: &str) -> Result<(usize, usize), String> {
+    value
+        .split_once("..")
+        .and_then(|(a, c)| Some((a.parse().ok()?, c.parse().ok()?)))
+        .ok_or_else(|| format!("{name} wants <ANCHOR>..<CARET>, byte positions, not {value:?}"))
+}
+
 /// The result of reading the command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
@@ -114,6 +145,17 @@ pub enum Parsed {
     Run(Options),
     /// `--help`.
     Help,
+}
+
+/// The refusal of two ways to select.
+const ONE_SELECT: &str = "only one of --select-all, --select and --select-rect; see --help";
+
+/// `new` in place of `old`, which must be no selection.
+fn combine(old: &Select, new: Select) -> Result<Select, String> {
+    match old {
+        Select::Nothing => Ok(new),
+        _ => Err(ONE_SELECT.to_string()),
+    }
 }
 
 /// Read the arguments after the program name.
@@ -146,7 +188,22 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Parse
             "--" => only_paths = true,
             "--run" => options.run.push(value("--run")?),
             "--text" => options.text = value("--text")?,
-            "--select-all" => options.select_all = true,
+            "--select-all" => options.select = combine(&options.select, Select::All)?,
+            "--select" => {
+                let range = positions("--select", &value("--select")?)?;
+                options.select = match std::mem::take(&mut options.select) {
+                    Select::Nothing => Select::Ranges(vec![range]),
+                    Select::Ranges(mut ranges) => {
+                        ranges.push(range);
+                        Select::Ranges(ranges)
+                    }
+                    _ => return Err(ONE_SELECT.to_string()),
+                };
+            }
+            "--select-rect" => {
+                let (anchor, caret) = positions("--select-rect", &value("--select-rect")?)?;
+                options.select = combine(&options.select, Select::Rect(anchor, caret))?;
+            }
             "--strict" => options.strict = true,
             "--interactive" => options.interactive = true,
             "--keep" => options.keep = true,
@@ -203,9 +260,40 @@ mod tests {
             [PathBuf::from("a.dll"), PathBuf::from("b.dll")]
         );
         assert_eq!(options.run, ["Base64 Encode", "#0"]);
-        assert!(options.select_all && options.strict);
+        assert_eq!(options.select, Select::All);
+        assert!(options.strict);
         assert_eq!(options.timeout, Duration::from_secs(5));
         assert_eq!(options.text, DEFAULT_TEXT);
+    }
+
+    #[test]
+    fn ranges_and_rectangles_are_read() {
+        let Ok(Parsed::Run(options)) =
+            parse_strs(&["--select", "0..3", "x.dll", "--select", "16..13"])
+        else {
+            panic!("should parse");
+        };
+        assert_eq!(options.select, Select::Ranges(vec![(0, 3), (16, 13)]));
+        let Ok(Parsed::Run(options)) = parse_strs(&["--select-rect", "4..25", "x.dll"]) else {
+            panic!("should parse");
+        };
+        assert_eq!(options.select, Select::Rect(4, 25));
+        for args in [
+            &["x.dll", "--select", "4"][..],
+            &["x.dll", "--select", "4..x"],
+            &["x.dll", "--select", "-1..3"],
+            &["x.dll", "--select-rect", ".."],
+        ] {
+            assert!(parse_strs(args).unwrap_err().contains("<ANCHOR>..<CARET>"));
+        }
+        for args in [
+            &["x.dll", "--select-all", "--select", "0..1"][..],
+            &["x.dll", "--select", "0..1", "--select-rect", "0..1"],
+            &["x.dll", "--select-rect", "0..1", "--select-rect", "0..1"],
+            &["x.dll", "--select-rect", "0..1", "--select-all"],
+        ] {
+            assert!(parse_strs(args).unwrap_err().contains("only one of"));
+        }
     }
 
     #[test]

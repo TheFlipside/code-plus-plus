@@ -90,24 +90,45 @@ pub extern "C" fn isUnicode() -> i32 {
     1
 }
 
+/// The selection's bytes, or `None` with the reason on the status bar.
+///
+/// A selection of several ranges is left alone. The upstream
+/// `NppConverter` converts only the main range and deletes the others,
+/// and for a rectangle over several lines writes the conversion of the
+/// whole span from its first line to its last, unselected text included
+/// (measured, Notepad++ 8.9.9.1); the upstream mimeTools refuses such a
+/// selection, which is what this does too.
+fn selected_bytes(sci: sdk::Hwnd) -> Option<Vec<u8>> {
+    match sdk::selection(sci) {
+        sdk::Selected::Bytes(bytes) => Some(bytes),
+        sdk::Selected::Nothing => {
+            sdk::set_status("Converter: no selection");
+            None
+        }
+        sdk::Selected::SeveralRanges => {
+            sdk::set_status(SEVERAL_RANGES);
+            None
+        }
+    }
+}
+
+/// The status-bar text for a selection of several ranges.
+const SEVERAL_RANGES: &str = "Converter: select one range, not several";
+
 extern "C" fn cmd_ascii_to_hex() {
     let sci = sdk::active_scintilla();
-    let bytes = sdk::get_selection_bytes(sci);
-    if bytes.is_empty() {
-        sdk::set_status("Converter: no selection");
+    let Some(bytes) = selected_bytes(sci) else {
         return;
-    }
+    };
     let out = ascii_to_hex(&bytes, sdk::document_eol(sci));
     sdk::replace_selection(sci, &out);
 }
 
 extern "C" fn cmd_hex_to_ascii() {
     let sci = sdk::active_scintilla();
-    let bytes = sdk::get_selection_bytes(sci);
-    if bytes.is_empty() {
-        sdk::set_status("Converter: no selection");
+    let Some(bytes) = selected_bytes(sci) else {
         return;
-    }
+    };
     match hex_to_ascii(&bytes) {
         Ok(out) => sdk::replace_selection(sci, &out),
         Err(msg) => sdk::set_status(&format!("Converter: {msg}")),

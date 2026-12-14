@@ -1126,6 +1126,16 @@ pub const SCI_GETSELECTIONNSTART: u32 = 2585;
 /// Where range `wparam` of the selection ends: the larger of its anchor
 /// and caret.
 pub const SCI_GETSELECTIONNEND: u32 = 2587;
+/// Make the selection one range, `wparam` its caret and `lparam` its
+/// anchor.
+pub const SCI_SETSELECTION: u32 = 2572;
+/// Add a range to the selection, `wparam` its caret and `lparam` its
+/// anchor, and make it the main range.
+pub const SCI_ADDSELECTION: u32 = 2573;
+/// Make the selection a rectangle with its caret at position `wparam`.
+pub const SCI_SETRECTANGULARSELECTIONCARET: u32 = 2588;
+/// Make the selection a rectangle with its anchor at position `wparam`.
+pub const SCI_SETRECTANGULARSELECTIONANCHOR: u32 = 2590;
 /// Where the word around `wparam` starts: `lparam` 1 counts only word
 /// characters, so on a space it answers `wparam` itself.
 pub const SCI_WORDSTARTPOSITION: u32 = 2266;
@@ -10275,6 +10285,40 @@ pub const SCE_ERR_ES_WHITE: usize = 55;
 mod tests {
     use super::*;
 
+    /// The value `Scintilla.h`, as vendored, defines `name` as.
+    fn defined(name: &str) -> i64 {
+        let header = include_str!("../vendor/scintilla/include/Scintilla.h");
+        let line = header
+            .lines()
+            .find(|l| l.split_whitespace().nth(1) == Some(name))
+            .unwrap_or_else(|| panic!("{name} is not in Scintilla.h"));
+        let value = line.split_whitespace().nth(2).expect("a value");
+        value.strip_prefix("0x").map_or_else(
+            || value.parse().expect("a decimal value"),
+            |hex| i64::from_str_radix(hex, 16).expect("a hex value"),
+        )
+    }
+
+    /// The messages the plugin harness makes a multiple or rectangular
+    /// selection with carry the numbers the vendored header gives them.
+    #[test]
+    fn the_selection_making_messages_match_the_vendored_header() {
+        for (name, value) in [
+            ("SCI_SETSELECTION", i64::from(SCI_SETSELECTION)),
+            ("SCI_ADDSELECTION", i64::from(SCI_ADDSELECTION)),
+            (
+                "SCI_SETRECTANGULARSELECTIONCARET",
+                i64::from(SCI_SETRECTANGULARSELECTIONCARET),
+            ),
+            (
+                "SCI_SETRECTANGULARSELECTIONANCHOR",
+                i64::from(SCI_SETRECTANGULARSELECTIONANCHOR),
+            ),
+        ] {
+            assert_eq!(defined(name), value, "{name}");
+        }
+    }
+
     /// The fold and scroll messages the view-position restore uses, and
     /// the selection and line messages the cursor-text answers read, carry
     /// the numbers the vendored header gives them. Read from the header
@@ -10282,18 +10326,6 @@ mod tests {
     /// another message, which no other test here would notice.
     #[test]
     fn the_view_and_cursor_messages_match_the_vendored_header() {
-        let header = include_str!("../vendor/scintilla/include/Scintilla.h");
-        let defined = |name: &str| -> i64 {
-            let line = header
-                .lines()
-                .find(|l| l.split_whitespace().nth(1) == Some(name))
-                .unwrap_or_else(|| panic!("{name} is not in Scintilla.h"));
-            let value = line.split_whitespace().nth(2).expect("a value");
-            value.strip_prefix("0x").map_or_else(
-                || value.parse().expect("a decimal value"),
-                |hex| i64::from_str_radix(hex, 16).expect("a hex value"),
-            )
-        };
         for (name, value) in [
             (
                 "SCI_SETFIRSTVISIBLELINE",

@@ -286,6 +286,125 @@ fn cppconverter_converts_to_hex_and_back() {
     }
 }
 
+/// Run `command` of `dll` on `text` with the selection `select` makes,
+/// given as harness arguments.
+fn run_on_selection(dll: &Path, text: &str, select: &[&str], command: &str) -> Outcome {
+    let mut args: Vec<&OsStr> = vec![OsStr::new("--text"), OsStr::new(text)];
+    args.extend(select.iter().map(OsStr::new));
+    args.extend([OsStr::new("--run"), OsStr::new(command), dll.as_os_str()]);
+    run(&args)
+}
+
+/// A selection of several ranges is left as it is, with the reason on
+/// the status bar, by both plugins that transform a selection; a
+/// rectangle on one line is one range and is converted.
+///
+/// Before this was refused, a rectangle over three lines had the
+/// unselected text between its pieces replaced too (`abc def`, `ghi jkl`
+/// and `mno pqr`, a rectangle over the second words, became
+/// `abc ZGVmDQpqa2wNCnBxcg0K`), and a multiple selection had the
+/// encoding of all its ranges written over the main one. The upstream
+/// mimeTools does nothing for such a selection, and the upstream
+/// `NppConverter` loses text (measured, Notepad++ 8.9.9.1).
+#[test]
+fn a_selection_of_several_ranges_is_left_alone() {
+    // Lines start at 0, 9 and 18: 13..16 is `jkl`, and a rectangle from
+    // 4 to 25 is columns 4 to 7 of all three lines. In the hex text lines
+    // start at 0 and 15: 0..6 is `414243` and 22..28 `4A4B4C`.
+    let text = "abc def\r\nghi jkl\r\nmno pqr\r\n";
+    let shown = "abc def\\r\\nghi jkl\\r\\nmno pqr\\r\\n";
+    let hex_text = "414243 444546\r\n474849 4A4B4C\r\n";
+    let hex_shown = "414243 444546\\r\\n474849 4A4B4C\\r\\n";
+    let mut ran = false;
+    for (plugin, status) in [
+        ("cppmimetools", "MIME Tools: select one range, not several"),
+        ("cppconverter", "Converter: select one range, not several"),
+    ] {
+        let Some(dll) = in_tree(plugin) else {
+            continue;
+        };
+        ran = true;
+        let (encode, encoded) = if plugin == "cppmimetools" {
+            ("Base64 Encode", "abc ZGVm\\r\\nghi jkl\\r\\nmno pqr\\r\\n")
+        } else {
+            ("ASCII -> HEX", "abc 646566\\r\\nghi jkl\\r\\nmno pqr\\r\\n")
+        };
+        let several: [&[&str]; 4] = [
+            &["--select", "0..3", "--select", "13..16"],
+            &["--select", "16..13", "--select", "0..3"],
+            &["--select-rect", "4..25"],
+            // Past the end is the end: a rectangle to the last, empty line.
+            &["--select-rect", "4..18446744073709551615"],
+        ];
+        for select in several {
+            let out = run_on_selection(&dll, text, select, encode);
+            out.assert_pass();
+            assert!(
+                out.has(&format!("buffer: \"{shown}\"")),
+                "{plugin} {select:?}: {}",
+                out.shown()
+            );
+            assert!(
+                out.lines("status-bar: ")
+                    .iter()
+                    .any(|l| l.ends_with(&format!("{status:?}"))),
+                "{plugin} {select:?}: {}",
+                out.shown()
+            );
+            assert!(
+                out.lines("sci: SCI_REPLACETARGET").is_empty(),
+                "{plugin} {select:?}: {}",
+                out.shown()
+            );
+        }
+        let one_line = run_on_selection(&dll, text, &["--select-rect", "4..7"], encode);
+        one_line.assert_pass();
+        assert!(
+            one_line.has(&format!("buffer: \"{encoded}\"")),
+            "{plugin}: {}",
+            one_line.shown()
+        );
+        // One range given with --select is an ordinary selection.
+        let plain = run_on_selection(&dll, text, &["--select", "7..4"], encode);
+        plain.assert_pass();
+        assert!(
+            plain.has(&format!("buffer: \"{encoded}\"")),
+            "{plugin}: {}",
+            plain.shown()
+        );
+        if plugin == "cppconverter" {
+            let out = run_on_selection(
+                &dll,
+                hex_text,
+                &["--select", "0..6", "--select", "22..28"],
+                "HEX -> ASCII",
+            );
+            out.assert_pass();
+            assert!(
+                out.has(&format!("buffer: \"{hex_shown}\"")),
+                "{}",
+                out.shown()
+            );
+        } else {
+            let out = run_on_selection(
+                &dll,
+                "aGVs\r\nbG8h\r\n",
+                &["--select", "0..4", "--select", "6..10"],
+                "Base64 Decode",
+            );
+            out.assert_pass();
+            assert!(
+                out.has("buffer: \"aGVs\\r\\nbG8h\\r\\n\""),
+                "{}",
+                out.shown()
+            );
+        }
+    }
+    if !ran {
+        eprintln!("skipping: neither plugin is built");
+    }
+}
+
 #[test]
 fn cppexport_hands_its_html_to_the_host() {
     let Some(dll) = in_tree("cppexport") else {

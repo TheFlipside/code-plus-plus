@@ -32,8 +32,9 @@ use codepp_plugin_host::{
     NppData, PluginCommand, PluginHost,
 };
 use codepp_scintilla_sys::{
-    Scintilla_RegisterClasses, SCI_GETLENGTH, SCI_GETTEXT, SCI_SELECTALL, SCI_SETCODEPAGE,
-    SCI_SETTEXT, SC_CP_UTF8,
+    Scintilla_RegisterClasses, SCI_ADDSELECTION, SCI_GETLENGTH, SCI_GETTEXT, SCI_SELECTALL,
+    SCI_SETCODEPAGE, SCI_SETRECTANGULARSELECTIONANCHOR, SCI_SETRECTANGULARSELECTIONCARET,
+    SCI_SETSELECTION, SCI_SETTEXT, SC_CP_UTF8,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -51,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture;
 use crate::names::{is_host_message, SCI_END, SCI_FIRST};
-use crate::options::Options;
+use crate::options::{Options, Select};
 use crate::report::{
     describe_shortcut, CommandReport, ItemReport, LoadOutcome, PluginReport, Report,
 };
@@ -490,15 +491,49 @@ fn run_commands(
         };
         // Before each command, so a chain — encode, then decode — works
         // on the whole buffer each time.
-        if options.select_all {
-            sci_send(main_view, SCI_SELECTALL, 0, 0);
-        }
+        select(main_view, &options.select);
         steps.enter(format!("command {:?}", found.label), true);
         // SAFETY: on the UI thread, with the host alive and nothing
         // borrowed; the plugin's library stays mapped.
         unsafe { found.command.run() };
         settle(SETTLE);
     }
+}
+
+/// Make the selection `--select-all`, `--select` or `--select-rect`
+/// asked for, in `view`.
+fn select(view: HWND, select: &Select) {
+    match select {
+        Select::Nothing => {}
+        Select::All => {
+            sci_send(view, SCI_SELECTALL, 0, 0);
+        }
+        Select::Ranges(ranges) => {
+            // Both messages take the caret first, then the anchor, and
+            // clamp each into the document.
+            for (i, &(anchor, caret)) in ranges.iter().enumerate() {
+                let msg = if i == 0 {
+                    SCI_SETSELECTION
+                } else {
+                    SCI_ADDSELECTION
+                };
+                sci_send(view, msg, caret, position(anchor));
+            }
+        }
+        &Select::Rect(anchor, caret) => {
+            // These two do not clamp, so a position past the end is
+            // taken as the end.
+            let end = usize::try_from(sci_send(view, SCI_GETLENGTH, 0, 0)).unwrap_or(0);
+            sci_send(view, SCI_SETRECTANGULARSELECTIONANCHOR, anchor.min(end), 0);
+            sci_send(view, SCI_SETRECTANGULARSELECTIONCARET, caret.min(end), 0);
+        }
+    }
+}
+
+/// A byte position as an `lparam`; one past `isize::MAX` is clamped,
+/// which Scintilla clamps again to the document's end.
+fn position(pos: usize) -> isize {
+    isize::try_from(pos).unwrap_or(isize::MAX)
 }
 
 /// Stage every plugin, recording the ones that could not be.
