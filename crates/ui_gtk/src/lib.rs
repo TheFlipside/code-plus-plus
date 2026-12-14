@@ -21,7 +21,8 @@
 //! machinery is on the critical path to the first frame, so this
 //! backend uses the lower-level `gtk::init` + `gtk::main` pair instead.
 //! Same reasoning as `ui_win32` calling `CreateWindowExW` directly
-//! rather than adopting a framework.
+//! rather than adopting a framework. One Code++ per configuration folder
+//! is kept by [`instance`] instead: a lock and a socket, no D-Bus.
 
 #![cfg(target_os = "linux")]
 // Same rationale as `editor` and `ui_win32` carry: this crate's job is
@@ -39,6 +40,7 @@
 mod dock;
 mod docmap;
 mod fif;
+mod instance;
 mod menu;
 mod platform;
 mod plugin;
@@ -105,6 +107,9 @@ pub enum GtkUiError {
     /// `Shell::new` failed — most plausibly the file watcher could not
     /// be created (inotify instance limit reached).
     Shell(String),
+    /// A Code++ already running on this configuration folder did not
+    /// take the start (`instance`).
+    AlreadyRunning(String),
 }
 
 impl fmt::Display for GtkUiError {
@@ -121,6 +126,7 @@ impl fmt::Display for GtkUiError {
                 "Scintilla did not return a direct-call function/instance pair"
             ),
             Self::Shell(e) => write!(f, "failed to start the shell: {e}"),
+            Self::AlreadyRunning(why) => f.write_str(why),
         }
     }
 }
@@ -140,7 +146,11 @@ impl std::error::Error for GtkUiError {}
 /// not construct its widget, if the direct-call pair cannot be
 /// captured, or if `Shell` will not start. All four are fatal setup
 /// failures.
-pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiError> {
+pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiError> {
+    // Before GTK and anything else that costs: a second start ends here.
+    let Some(_claim) = instance::handed_over(&mut initial_path)? else {
+        return Ok(());
+    };
     // Log the underlying `BoolError` before collapsing it: the
     // `Display` impl on `GtkUiError::GtkInit` names the overwhelmingly
     // likely cause (no display), which would misreport any other
@@ -150,15 +160,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiError> 
         GtkUiError::GtkInit
     })?;
 
-    // Stage the bundled plugin `.so`s into the user's plugins dir so
-    // they are discoverable without a manual install. Copies only on
-    // first run (or after a rebuild); a no-op cost otherwise, so it does
-    // not weigh on the warm-cache cold-start budget. Runs before
-    // discovery, which reads that directory.
-    let staged = codepp_platform::stage_bundled_plugins();
-    if staged > 0 {
-        tracing::info!(count = staged, "staged bundled plugins");
-    }
+    stage_plugins();
 
     // --- Shell, and the §5.4 cross-thread wake --------------------
     //
@@ -388,6 +390,8 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiError> 
     sci_widget.grab_focus();
 
     run_main_loop();
+    // The session is saved: the next start may take over (`instance`).
+    instance::release_and_restart();
 
     // Drop the state explicitly so `Shell` — and the worker threads its
     // channels keep alive — tear down here rather than at process exit.
@@ -395,6 +399,18 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiError> 
     // After the loop, so the distribution covers the whole session.
     perf.report();
     Ok(())
+}
+
+/// Stage the bundled plugin `.so`s into the user's plugins dir so they
+/// are discoverable without a manual install. Copies only on first run
+/// (or after a rebuild); a no-op cost otherwise, so it does not weigh on
+/// the warm-cache cold-start budget. `run` calls it before discovery,
+/// which reads that directory.
+fn stage_plugins() {
+    let staged = codepp_platform::stage_bundled_plugins();
+    if staged > 0 {
+        tracing::info!(count = staged, "staged bundled plugins");
+    }
 }
 
 /// Run Code++'s main loop until the quit ends it — or, if the window was
@@ -3476,7 +3492,7 @@ static TOP_LEVEL_FUNCS: glib::ffi::GSourceFuncs = glib::ffi::GSourceFuncs {
 /// Attach a [`TopLevelSource`] that runs `action` to `context` — `None`
 /// for the global default context, the one Code++'s main loop runs
 /// ([`context_ptr`]). Returns whether it is attached.
-fn attach_at_top_level(context: Option<&glib::MainContext>, action: fn()) -> bool {
+pub(crate) fn attach_at_top_level(context: Option<&glib::MainContext>, action: fn()) -> bool {
     let context = context_ptr(context);
     // SAFETY: `g_source_new` allocates and zero-fills a block of the size
     // asked for, with GLib's header at its start — the `#[repr(C)]` layout

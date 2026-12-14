@@ -26,4 +26,8 @@ codepp-scintilla-sys = { workspace = true }
 codepp-shell         = { workspace = true }
 codepp-udl           = { workspace = true }
 gtk                  = { workspace = true }
+libc                 = { workspace = true }
 tracing              = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = { workspace = true }
