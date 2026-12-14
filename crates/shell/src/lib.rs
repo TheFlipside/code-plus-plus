@@ -6832,6 +6832,15 @@ impl Shell {
                     // next shown otherwise.
                     tab.view = view;
                     tab.folds = folds;
+                } else if !keeps_work {
+                    // **A reload that takes the file keeps the caret and the
+                    // scroll, and selects nothing.** A selection marked text
+                    // in the content that was replaced, and on the new
+                    // content the same span usually marks something else.
+                    // The caret stays where it was. A reload declined to
+                    // keep unsaved work keeps its selection, since the text
+                    // it marks is still there.
+                    tab.view.anchor = tab.view.caret;
                 }
                 // A kept shadow keeps the metadata that describes it; a
                 // kept document keeps its shadow too, so the two never
@@ -33414,6 +33423,146 @@ mod tests {
         shell.bind_active_view(&mut ui);
         assert_eq!(ui.get_buffer_text(), changed);
         assert_eq!(ui.view.caret, 3, "a.txt is shown at its caret");
+    }
+
+    /// A reload clears the selection, in front and in the background, and
+    /// keeps the caret and the scroll. A selection used to be put back at
+    /// the same offsets, where on the new content it marks other text.
+    #[test]
+    fn a_reload_clears_the_selection() {
+        let (mut shell, mut ui, _dir, paths) = open_settled(&["a.txt", "b.txt"]);
+        // a.txt in the background with 1..4 selected; b.txt in front with
+        // 2..6 selected and scrolled.
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        ui.view = ViewPosition {
+            anchor: 1,
+            caret: 4,
+            top_line: None,
+            top_subline: 0,
+            x_offset: 0,
+        };
+        assert!(shell.switch_to_tab(1));
+        shell.bind_active_view(&mut ui);
+        ui.view = ViewPosition {
+            anchor: 2,
+            caret: 6,
+            top_line: Some(1),
+            top_subline: 0,
+            x_offset: 0,
+        };
+
+        let changed = "changed on disk\nand longer than before\n";
+        for path in &paths {
+            std::fs::write(path, changed).unwrap();
+            shell.request_reload(path.clone(), ReloadConsent::Unconfirmed);
+        }
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(
+            ui.get_buffer_text(),
+            changed,
+            "precondition: b.txt reloaded"
+        );
+        assert_eq!(
+            ui.view,
+            ViewPosition {
+                anchor: 6,
+                caret: 6,
+                top_line: Some(1),
+                top_subline: 0,
+                x_offset: 0,
+            },
+            "b.txt: nothing selected, caret and scroll kept"
+        );
+
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        assert_eq!(
+            ui.get_buffer_text(),
+            changed,
+            "precondition: a.txt reloaded"
+        );
+        assert_eq!(
+            (ui.view.anchor, ui.view.caret),
+            (4, 4),
+            "a.txt: nothing selected"
+        );
+    }
+
+    /// A confirmed reload that discards a background tab's unsaved edits
+    /// releases its document, and the tab is filled from the file when it is
+    /// next shown: with nothing selected, at its caret.
+    #[test]
+    fn a_confirmed_reload_in_the_background_clears_the_selection() {
+        let (mut shell, mut ui, _dir, paths) = open_settled(&["a.txt", "b.txt"]);
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        let a_doc = shell.tabs[0].scintilla_doc;
+        ui.doc_dirty.insert(a_doc, true);
+        ui.view = ViewPosition {
+            anchor: 1,
+            caret: 4,
+            top_line: Some(0),
+            top_subline: 0,
+            x_offset: 0,
+        };
+        assert!(shell.switch_to_tab(1));
+        shell.bind_active_view(&mut ui);
+
+        let changed = "changed on disk\n";
+        std::fs::write(&paths[0], changed).unwrap();
+        shell.request_reload(paths[0].clone(), ReloadConsent::Confirmed);
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_ne!(
+            shell.tabs[0].scintilla_doc, a_doc,
+            "precondition: the edits were discarded with the document"
+        );
+
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        assert_eq!(
+            ui.get_buffer_text(),
+            changed,
+            "precondition: a.txt reloaded"
+        );
+        assert_eq!((ui.view.anchor, ui.view.caret), (4, 4), "nothing selected");
+    }
+
+    /// A reload declined to keep unsaved edits keeps the selection: the
+    /// text it marks is still there. Checked on a background tab, whose kept
+    /// position is what it is shown at when it comes back to the front; for
+    /// the tab in front the view is not put anywhere by a declined landing.
+    #[test]
+    fn a_declined_reload_keeps_the_selection() {
+        let (mut shell, mut ui, _dir, paths) = open_settled(&["a.txt", "b.txt"]);
+        // a.txt with unsaved edits and 1..4 selected, then left for b.txt.
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        let a_doc = shell.tabs[0].scintilla_doc;
+        ui.doc_dirty.insert(a_doc, true);
+        let selected = ViewPosition {
+            anchor: 1,
+            caret: 4,
+            top_line: Some(0),
+            top_subline: 0,
+            x_offset: 0,
+        };
+        ui.view = selected;
+        assert!(shell.switch_to_tab(1));
+        shell.bind_active_view(&mut ui);
+
+        std::fs::write(&paths[0], "changed on disk\n").unwrap();
+        shell.request_reload(paths[0].clone(), ReloadConsent::Unconfirmed);
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(
+            shell.tabs[0].pending_load, None,
+            "precondition: the reload landed"
+        );
+        assert_eq!(shell.tabs[0].scintilla_doc, a_doc, "precondition: declined");
+
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        assert_eq!(ui.view, selected, "a.txt comes back with its selection");
     }
 
     /// A reload declined to keep unsaved edits, landing on a tab in front
