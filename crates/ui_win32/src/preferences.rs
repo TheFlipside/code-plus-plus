@@ -5,14 +5,18 @@
 //! N++'s Preferences box: left-side category listbox + right-side
 //! per-category panel + bottom Close button.
 //!
-//! Four categories today: **Recent Files History**; **Security**,
+//! Five categories today: **Margins/Border/Edge**, which holds the
+//! "Vertical Edge Settings" (`codepp_core::preferences::EdgeConfig`): the
+//! columns the editor marks with a line, and "Background mode", which
+//! colours the text past a single column instead; **Recent Files
+//! History**; **Security**,
 //! which Notepad++ does not have — it holds the switch for the check
 //! on plugin panels' startup commands (`codepp_core::dock::CommandSeal`);
 //! **MISC.**, which holds the "Auto-updater" drop-down
 //! (DESIGN.md §11.5); and **Dark Mode**, which holds the "Appearance"
 //! drop-down: light, dark, or the system's (DESIGN.md §7.4, the
 //! dark-mode entry). Every other N++ Preferences pane (General,
-//! Toolbar, Tab Bar, Editing 1/2, Margins/Border/Edge, New
+//! Toolbar, Tab Bar, Editing 1/2, the rest of Margins/Border/Edge, New
 //! Document, Default Directory, File Association, Language,
 //! Indentation, Highlighting, Print, Searching, Backup,
 //! Auto-Completion, Multi-Instance & Date, Delimiter, Performance,
@@ -33,24 +37,38 @@ use std::ffi::c_void;
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{LRESULT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    GetStockObject, GetSysColor, SetBkColor, COLOR_3DFACE, DEFAULT_GUI_FONT, HDC, HFONT,
+    CreateSolidBrush, DeleteObject, GetDC, GetStockObject, GetSysColor, GetTextExtentPoint32W,
+    GetTextMetricsW, ReleaseDC, SelectObject, SetBkColor, COLOR_3DFACE, DEFAULT_GUI_FONT, HBRUSH,
+    HDC, HFONT, TEXTMETRICW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETDELAYTIME,
+    TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_TAB};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, EndDialog, GetWindowLongPtrW, GetWindowTextW, SendMessageW, SetWindowLongPtrW,
-    ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON,
-    BS_DEFPUSHBUTTON, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, GWLP_USERDATA,
-    HMENU, IDCANCEL, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
-    LB_SETCURSEL, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_INITDIALOG, WM_NCDESTROY, WM_SETFONT, WM_SETTEXT, WS_BORDER, WS_CHILD,
-    WS_EX_CONTROLPARENT, WS_GROUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, EndDialog, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, SendMessageW, SetWindowLongPtrW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
+    BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, DLGC_WANTALLKEYS, DLGC_WANTTAB, GWLP_USERDATA, HMENU,
+    IDCANCEL, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
+    MSG, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT,
+    WM_SETTEXT, WS_BORDER, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_GROUP, WS_POPUP,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use codepp_core::preferences::{
-    Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES,
-    AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, MAX_ENTRIES_LIMIT,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, Preferences, RecentFileDisplayMode,
+    APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
+    AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
+    EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, MAX_EDGE_TEXT_CHARS,
+    MAX_ENTRIES_LIMIT,
 };
 
 use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
@@ -76,10 +94,21 @@ const IDC_PREFS_CLOSE: u16 = 908;
 const IDC_PREFS_VERIFY_PANEL_COMMANDS: u16 = 909;
 const IDC_PREFS_AUTO_UPDATER: u16 = 910;
 const IDC_PREFS_APPEARANCE: u16 = 911;
+const IDC_PREFS_EDGE_COLUMNS: u16 = 912;
+const IDC_PREFS_EDGE_BACKGROUND: u16 = 913;
+const IDC_PREFS_EDGE_HELP: u16 = 914;
+const IDC_PREFS_EDGE_UNDERLINE: u16 = 915;
 
 /// The category list's rows, in order. A row's index is its page's
-/// index in [`PrefsState::pages`].
-const CATEGORIES: [&str; 4] = ["Recent Files History", "Security", "MISC.", "Dark Mode"];
+/// index in [`PrefsState::pages`]. Margins/Border/Edge is first, so the
+/// dialog opens on it.
+const CATEGORIES: [&str; 5] = [
+    EDGE_CATEGORY,
+    "Recent Files History",
+    "Security",
+    "MISC.",
+    "Dark Mode",
+];
 
 /// The Security page's checkbox label: what the switch does, in the
 /// fewest words that still say it.
@@ -132,11 +161,21 @@ struct PrefsState {
     can_self_update: bool,
     /// The Dark Mode page's "Appearance" drop-down.
     hwnd_appearance: HWND,
+    /// The Margins/Border/Edge page's column field.
+    hwnd_edge_columns: HWND,
+    /// The Margins/Border/Edge page's "Background mode" checkbox, enabled
+    /// only while the field names exactly one column.
+    hwnd_edge_background: HWND,
+    /// The line under the column field, shown while the field has the
+    /// focus.
+    hwnd_edge_underline: HWND,
+    /// The brush that line is painted with, deleted when the dialog ends.
+    edge_underline_brush: HBRUSH,
     /// Every control of each category's page, indexed like
     /// [`CATEGORIES`]. Only the selected page's are shown; the dialog
     /// manager skips hidden controls when tabbing, so the others are
     /// out of the way entirely.
-    pages: [Vec<HWND>; 4],
+    pages: [Vec<HWND>; 5],
 }
 
 /// Show the Preferences dialog modally. On close returns the
@@ -177,7 +216,13 @@ pub fn show_preferences_dialog(
             hwnd_auto_updater: HWND(std::ptr::null_mut()),
             can_self_update,
             hwnd_appearance: HWND(std::ptr::null_mut()),
-            pages: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            hwnd_edge_columns: HWND(std::ptr::null_mut()),
+            hwnd_edge_background: HWND(std::ptr::null_mut()),
+            hwnd_edge_underline: HWND(std::ptr::null_mut()),
+            edge_underline_brush: CreateSolidBrush(COLORREF(codepp_core::colour::to_colorref(
+                EDGE_FIELD_FOCUS_RGB,
+            ))),
+            pages: std::array::from_fn(|_| Vec::new()),
         });
         let state_ptr = Box::into_raw(state);
 
@@ -200,6 +245,11 @@ pub fn show_preferences_dialog(
 
         // Read back the mutated Prefs before dropping the Box.
         let result = state_ptr.as_ref().map(|state_ref| state_ref.prefs.clone());
+        if let Some(state_ref) = state_ptr.as_ref() {
+            if !state_ref.edge_underline_brush.is_invalid() {
+                let _ = DeleteObject(state_ref.edge_underline_brush.into());
+            }
+        }
         // Reclaim + drop the state box. Ownership was never handed
         // off — GWLP_USERDATA is a bare pointer.
         drop(Box::from_raw(state_ptr));
@@ -256,6 +306,15 @@ unsafe extern "system" fn prefs_dlg_proc(
                 // FALSE: focus was assigned above.
                 0
             }
+            WM_CTLCOLORSTATIC
+                if state_from(hwnd).is_some_and(|st| {
+                    !(*st).hwnd_edge_underline.0.is_null()
+                        && lparam.0 == (*st).hwnd_edge_underline.0 as isize
+                }) =>
+            {
+                // The edge field's focus line: its brush fills the static.
+                state_from(hwnd).map_or(0, |st| (*st).edge_underline_brush.0 as isize)
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 // Return an *opaque* brush — the dialog face —
                 // rather than falling through to `DefDlgProc` or
@@ -305,6 +364,8 @@ unsafe extern "system" fn prefs_dlg_proc(
                 };
                 if u32::from(notify) == BN_CLICKED
                     || notify == EN_KILLFOCUS
+                    || (cmd_id == IDC_PREFS_EDGE_COLUMNS
+                        && (notify == EN_CHANGE || notify == EN_SETFOCUS))
                     || u32::from(notify) == LBN_SELCHANGE
                     || cmd_id == 1
                     || cmd_id == 2
@@ -333,6 +394,21 @@ unsafe extern "system" fn prefs_dlg_proc(
 /// windows-rs `WindowsAndMessaging` prelude, so we spell the
 /// constant out.
 const EN_KILLFOCUS: u16 = 0x0200;
+
+/// `EN_CHANGE`: an edit control's text changed, after it is shown.
+/// Spelled out for the reason [`EN_KILLFOCUS`] is.
+const EN_CHANGE: u16 = 0x0300;
+
+/// `EN_SETFOCUS`: an edit control took the keyboard focus. Spelled out for
+/// the reason [`EN_KILLFOCUS`] is.
+const EN_SETFOCUS: u16 = 0x0100;
+
+/// `SS_NOTIFY`: a static control takes the mouse, which the "?"'s tooltip
+/// needs, since a plain static is transparent to it.
+const SS_NOTIFY: u32 = 0x0100;
+
+/// `SS_CENTER`: a static control centres its text.
+const SS_CENTER: u32 = 0x0001;
 
 /// `CBN_SELCHANGE`: a combo box's selection changed. Spelled out for the
 /// reason [`EN_KILLFOCUS`] is.
@@ -368,6 +444,23 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
             }
             IDC_PREFS_CATEGORY_LIST if u32::from(notify) == LBN_SELCHANGE => {
                 show_selected_page(hwnd);
+            }
+            IDC_PREFS_EDGE_COLUMNS if notify == EN_CHANGE => {
+                edge_columns_changed(hwnd);
+            }
+            IDC_PREFS_EDGE_COLUMNS if notify == EN_SETFOCUS || notify == EN_KILLFOCUS => {
+                if let Some(state_ptr) = state_from(hwnd) {
+                    let show = if notify == EN_SETFOCUS {
+                        SW_SHOW
+                    } else {
+                        SW_HIDE
+                    };
+                    let _ = ShowWindow((*state_ptr).hwnd_edge_underline, show);
+                }
+            }
+            IDC_PREFS_EDGE_BACKGROUND if u32::from(notify) == BN_CLICKED => {
+                sync_state_from_controls(hwnd);
+                preview_edge(hwnd);
             }
             // `CBN_SELCHANGE` has `LBN_SELCHANGE`'s value, which is how
             // it gets past the dialog procedure's filter.
@@ -449,6 +542,95 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
                 state.prefs.dark_mode.set_appearance_row(row);
             }
         }
+        // The checkbox keeps its state while it is greyed, so the choice
+        // comes back with a single column; `EdgeConfig::mode` decides
+        // whether it takes effect.
+        if !state.hwnd_edge_columns.0.is_null() {
+            let text = read_edit_text(state.hwnd_edge_columns);
+            state.prefs.edge.set_columns_text(&text);
+            state.prefs.edge.background_mode = is_checked(state.hwnd_edge_background);
+        }
+    }
+}
+
+/// The column field's text changed, by typing or pasting: keep only what
+/// it takes (`filter_edge_text`), with the caret after the same
+/// characters it followed, then enable "Background mode" only for a
+/// single column. Putting the filtered text back raises `EN_CHANGE`
+/// again, which finds nothing to filter and stops there.
+unsafe fn edge_columns_changed(hwnd: HWND) {
+    unsafe {
+        let Some(state_ptr) = state_from(hwnd) else {
+            return;
+        };
+        let (edit, checkbox) = (
+            (*state_ptr).hwnd_edge_columns,
+            (*state_ptr).hwnd_edge_background,
+        );
+        // Before the page is recorded there is nothing to do yet. The field
+        // gets its first text as it is created, which raises no
+        // `EN_CHANGE`; this guards against one all the same.
+        if edit.0.is_null() {
+            return;
+        }
+        let text = read_edit_text(edit);
+        let filtered = filter_edge_text(&text);
+        if filtered != text {
+            // The caret's place in UTF-16 units: the selection's end, as
+            // `EM_GETSEL` writes it through `lparam`.
+            let mut caret = 0u32;
+            SendMessageW(
+                edit,
+                EM_GETSEL,
+                None,
+                Some(LPARAM(std::ptr::from_mut(&mut caret) as isize)),
+            );
+            let before = String::from_utf16_lossy(
+                &text
+                    .encode_utf16()
+                    .take(caret as usize)
+                    .collect::<Vec<u16>>(),
+            );
+            let at = filter_edge_text(&before).encode_utf16().count();
+            set_edit_text(edit, &filtered);
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(at)), Some(LPARAM(at as isize)));
+        }
+        let _ = EnableWindow(checkbox, edge_background_mode_applies(&filtered));
+        sync_state_from_controls(hwnd);
+        preview_edge(hwnd);
+    }
+}
+
+/// Show the edge the dialog holds on the editor at once, without storing
+/// it: Close stores it, through `Shell::set_preferences`.
+unsafe fn preview_edge(hwnd: HWND) {
+    unsafe {
+        let Some(state_ptr) = state_from(hwnd) else {
+            return;
+        };
+        // Copied out: the preview reaches the main window's state, not this.
+        let (owner, edge) = ((*state_ptr).owner_hwnd, (*state_ptr).prefs.edge.clone());
+        crate::preview_vertical_edge(owner, &edge);
+    }
+}
+
+/// `EM_GETSEL`: read an edit control's selection; the start is written
+/// through `wparam` and the end through `lparam` when they are not null.
+const EM_GETSEL: u32 = 0x00B0;
+
+/// `EM_SETSEL`: select from `wparam` to `lparam` in an edit control.
+const EM_SETSEL: u32 = 0x00B1;
+
+/// `EM_SETLIMITTEXT`: the most characters an edit control holds.
+const EM_SETLIMITTEXT: u32 = 0x00C5;
+
+/// An edit control's whole text.
+unsafe fn read_edit_text(edit: HWND) -> String {
+    unsafe {
+        let len = usize::try_from(GetWindowTextLengthW(edit)).unwrap_or(0);
+        let mut buf = vec![0u16; len + 1];
+        let n = usize::try_from(GetWindowTextW(edit, &mut buf)).unwrap_or(0);
+        String::from_utf16_lossy(&buf[..n.min(len)])
     }
 }
 
@@ -544,8 +726,8 @@ unsafe fn populate_controls(hwnd: HWND) {
         for name in CATEGORIES {
             add_listbox_string(category, name);
         }
-        // Open on the first row, whose page is the one created visible
-        // below.
+        // Open on the first row; `show_selected_page`, at the end, shows
+        // its page and hides the rest.
         SendMessageW(category, LB_SETCURSEL, Some(WPARAM(0)), None);
 
         // NOTE: the checkboxes and radios below deliberately keep
@@ -777,7 +959,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             RecentFileDisplayMode::FullPath => set_checked(full_path, true),
             RecentFileDisplayMode::CustomMaxLength => set_checked(custom_len_radio, true),
         }
-        state.pages[0] = vec![
+        state.pages[1] = vec![
             group_top,
             group_top_title,
             enabled,
@@ -846,7 +1028,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(verify_help, font);
-        state.pages[1] = vec![group_security, group_security_title, verify, verify_help];
+        state.pages[2] = vec![group_security, group_security_title, verify, verify_help];
 
         // MISC. page, created hidden like the Security page.
         const MISC_H: i32 = GROUP_TOP_H + 36;
@@ -927,7 +1109,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(updater_help, font);
-        state.pages[2] = vec![
+        state.pages[3] = vec![
             group_misc,
             group_misc_title,
             lbl_updater,
@@ -1006,13 +1188,25 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(appearance_help, font);
-        state.pages[3] = vec![
+        state.pages[4] = vec![
             group_dark,
             group_dark_title,
             lbl_appearance,
             appearance,
             appearance_help,
         ];
+
+        // An owned copy, so nothing borrowed from the state is handed to
+        // the page while it is built. The field takes its first text as
+        // it is created, which raises no `EN_CHANGE`.
+        let edge = state.prefs.edge.clone();
+        state.pages[0] = build_edge_page(hwnd, &edge, font, PANEL_X, PANEL_Y);
+        state.hwnd_edge_columns =
+            GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_COLUMNS)).unwrap_or_default();
+        state.hwnd_edge_background =
+            GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_BACKGROUND)).unwrap_or_default();
+        state.hwnd_edge_underline =
+            GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_UNDERLINE)).unwrap_or_default();
 
         // 4. Bottom-centred Close button.
         const CLOSE_W: i32 = 96;
@@ -1030,6 +1224,266 @@ unsafe fn populate_controls(hwnd: HWND) {
         );
         state.hwnd_close = close;
         set_font(close, font);
+
+        // Every page but the selected one hidden.
+        show_selected_page(hwnd);
+    }
+}
+
+/// The Margins/Border/Edge page: a frame captioned "Vertical Edge
+/// Settings" holding a "?" whose tooltip is [`EDGE_HELP`], the column
+/// field, and the "Background mode" checkbox, in that order down the
+/// frame. Created hidden; returns its controls for
+/// [`PrefsState::pages`]. The field and the checkbox are found again by
+/// their ids.
+unsafe fn build_edge_page(
+    hwnd: HWND,
+    edge: &EdgeConfig,
+    font: HFONT,
+    panel_x: i32,
+    panel_y: i32,
+) -> Vec<HWND> {
+    unsafe {
+        const FRAME_W: i32 = 420;
+        const CAPTION_TEXT_H: i32 = 18;
+        const HELP_SIZE: i32 = 18;
+        const FIELD_Y: i32 = 50;
+        const FIELD_X: i32 = 16;
+        let caption = format!(" {EDGE_FRAME_TITLE} ");
+        let (caption_w, line_h) = text_metrics(hwnd, font, &caption);
+        // `EDGE_FIELD_LINES` lines of the dialog font, plus the edit's own
+        // border and margins.
+        let field_h = line_h * i32::try_from(EDGE_FIELD_LINES).unwrap_or(4) + 8;
+        let check_y = FIELD_Y + field_h + 12;
+        let frame_h = check_y + 22 + 12;
+        let frame = create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            None,
+            WS_CHILD | WINDOW_STYLE(SS_ETCHEDFRAME),
+            panel_x,
+            panel_y,
+            FRAME_W,
+            frame_h,
+            0,
+        );
+        set_font(frame, font);
+        // Centred on the frame's top line, as wide as its text, so the line
+        // shows on both sides of it.
+        let title_w = caption_w + 2;
+        let title = create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            Some(&caption),
+            WS_CHILD | WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE),
+            panel_x + (FRAME_W - title_w) / 2,
+            panel_y - CAPTION_TEXT_H / 2,
+            title_w,
+            CAPTION_TEXT_H,
+            0,
+        );
+        set_font(title, font);
+        // Centred below the caption. `SS_NOTIFY`, so the static takes the
+        // mouse and its tooltip sees the pointer rest on it.
+        let help = create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            Some("?"),
+            WS_CHILD | WS_BORDER | WINDOW_STYLE(SS_NOTIFY | SS_CENTER | SS_CENTERIMAGE),
+            panel_x + (FRAME_W - HELP_SIZE) / 2,
+            panel_y + 22,
+            HELP_SIZE,
+            HELP_SIZE,
+            IDC_PREFS_EDGE_HELP,
+        );
+        set_font(help, font);
+        add_tooltip(hwnd, help, EDGE_HELP);
+        let text = edge.columns_text();
+        // Several lines, wrapping at the field's width. Enter starts a
+        // line, which separates numbers as a space does. The text is the
+        // window's own from creation, so no `EN_CHANGE` reaches the dialog
+        // while `populate_controls` holds its state.
+        let columns = create_child(
+            hwnd,
+            windows::core::w!("EDIT"),
+            Some(&text),
+            WS_CHILD
+                | WS_BORDER
+                | WS_TABSTOP
+                | WINDOW_STYLE(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN),
+            panel_x + FIELD_X,
+            panel_y + FIELD_Y,
+            FRAME_W - 2 * FIELD_X,
+            field_h,
+            IDC_PREFS_EDGE_COLUMNS,
+        );
+        set_font(columns, font);
+        SendMessageW(
+            columns,
+            EM_SETLIMITTEXT,
+            Some(WPARAM(MAX_EDGE_TEXT_CHARS)),
+            None,
+        );
+        // A multiline edit asks the dialog for every key; this gives Tab
+        // and Esc back, so they move on and close as everywhere else.
+        let _ = SetWindowSubclass(
+            columns,
+            Some(edge_field_subclass_proc),
+            EDGE_FIELD_SUBCLASS_ID,
+            0,
+        );
+        // The line under the field while it has the focus: hidden until
+        // `EN_SETFOCUS`, and painted in `EDGE_FIELD_FOCUS_RGB` by the
+        // dialog's `WM_CTLCOLORSTATIC`. Not part of the page: the field's
+        // focus alone decides whether it shows.
+        create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            None,
+            WS_CHILD,
+            panel_x + FIELD_X,
+            panel_y + FIELD_Y + field_h,
+            FRAME_W - 2 * FIELD_X,
+            2,
+            IDC_PREFS_EDGE_UNDERLINE,
+        );
+        let background = create_child(
+            hwnd,
+            windows::core::w!("BUTTON"),
+            Some(EDGE_BACKGROUND_MODE_LABEL),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            panel_x + FIELD_X,
+            panel_y + check_y,
+            240,
+            22,
+            IDC_PREFS_EDGE_BACKGROUND,
+        );
+        set_font(background, font);
+        set_checked(background, edge.background_mode);
+        let _ = EnableWindow(background, edge_background_mode_applies(&text));
+        vec![frame, title, help, columns, background]
+    }
+}
+
+/// `ES_MULTILINE`: an edit control with several lines.
+const ES_MULTILINE: u32 = 0x0004;
+
+/// `ES_AUTOVSCROLL`: a multiline edit scrolls up when the caret passes its
+/// last line.
+const ES_AUTOVSCROLL: u32 = 0x0040;
+
+/// `ES_WANTRETURN`: Enter in a multiline edit in a dialog starts a line
+/// rather than pressing the default button.
+const ES_WANTRETURN: u32 = 0x1000;
+
+/// The id of the edge field's subclass.
+const EDGE_FIELD_SUBCLASS_ID: usize = 0x0ED6E;
+
+/// The width of `text` and the height of a line, in pixels, in `font` on
+/// `hwnd`'s screen.
+unsafe fn text_metrics(hwnd: HWND, font: HFONT, text: &str) -> (i32, i32) {
+    unsafe {
+        let dc = GetDC(Some(hwnd));
+        if dc.is_invalid() {
+            return (i32::try_from(text.len()).unwrap_or(0) * 7, 16);
+        }
+        let old = SelectObject(dc, font.into());
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &wide, &raw mut size);
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &raw mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(Some(hwnd), dc);
+        // An edit steps from line to line by the height and the external
+        // leading together.
+        (size.cx, (tm.tmHeight + tm.tmExternalLeading).max(1))
+    }
+}
+
+/// The edge field's subclass: a multiline edit answers `WM_GETDLGCODE`
+/// with `DLGC_WANTALLKEYS`, so the dialog would hand it Tab, which would
+/// type a space, and Esc. For those two keys the answer drops the wish,
+/// and the dialog moves the focus or closes as it does from any other
+/// control. Removed as the field is destroyed.
+unsafe extern "system" fn edge_field_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(edge_field_subclass_proc), id);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        let answer = DefSubclassProc(hwnd, msg, wparam, lparam);
+        if msg == WM_GETDLGCODE && lparam.0 != 0 {
+            // SAFETY: for `WM_GETDLGCODE` a non-null `lparam` is the `MSG`
+            // the dialog manager is deciding about.
+            let key = &*(lparam.0 as *const MSG);
+            let navigation = key.message == WM_KEYDOWN
+                && (key.wParam.0 == usize::from(VK_TAB.0)
+                    || key.wParam.0 == usize::from(VK_ESCAPE.0));
+            if navigation {
+                return LRESULT(answer.0 & !((DLGC_WANTALLKEYS | DLGC_WANTTAB) as isize));
+            }
+        }
+        answer
+    }
+}
+
+/// Give `tool`, a child of the dialog `hwnd`, a tooltip showing `text`
+/// when the pointer rests on it, wrapped to a readable width and shown
+/// for as long as the pointer stays. The tooltip window is owned by the
+/// dialog, which destroys it with itself.
+unsafe fn add_tooltip(hwnd: HWND, tool: HWND, text: &str) {
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let Ok(tip) = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+            0,
+            0,
+            0,
+            0,
+            Some(hwnd),
+            None,
+            Some(instance.into()),
+            None,
+        ) else {
+            tracing::warn!("Preferences: the \"?\" tooltip could not be created");
+            return;
+        };
+        // The tooltip copies the text as the tool is added.
+        let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let info = TTTOOLINFOW {
+            cbSize: u32::try_from(std::mem::size_of::<TTTOOLINFOW>()).unwrap_or(0),
+            uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+            hwnd,
+            uId: tool.0 as usize,
+            lpszText: windows::core::PWSTR(wide.as_mut_ptr()),
+            ..Default::default()
+        };
+        SendMessageW(
+            tip,
+            TTM_ADDTOOLW,
+            None,
+            Some(LPARAM(std::ptr::from_ref(&info) as isize)),
+        );
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(320)));
+        // Shown until the pointer leaves, rather than for the five
+        // seconds a tooltip lasts by default: the text takes longer to read.
+        SendMessageW(
+            tip,
+            TTM_SETDELAYTIME,
+            Some(WPARAM(TTDT_AUTOPOP as usize)),
+            Some(LPARAM(i32::from(i16::MAX) as isize)),
+        );
     }
 }
 

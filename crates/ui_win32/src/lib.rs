@@ -2563,6 +2563,16 @@ impl UiPlatform for Win32Ui {
         self.editor.send(SCI_SETSAVEPOINT, 0, 0);
     }
 
+    fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
+        // The main view only: the Document Map's miniature and a plugin's
+        // own Scintilla views draw no edge.
+        codepp_editor::theme::apply_vertical_edge(
+            &self.editor,
+            edge,
+            codepp_editor::theme::palette(scheme::current()).edge,
+        );
+    }
+
     fn set_colour_scheme(&mut self, scheme: codepp_core::colour::ColourScheme) {
         // The palette `apply_default_style` and `apply_lang` use next,
         // which the shell calls straight after this, and the one printing
@@ -9610,15 +9620,33 @@ fn handle_preferences_menu(hwnd: HWND) {
     let Some((current, can_self_update)) = current else {
         return;
     };
-    let updated = preferences::show_preferences_dialog(hwnd, current, can_self_update);
+    let updated = {
+        // The dialog's modal pump would otherwise drain the shell under it,
+        // the close prompt's reason too. Released before the borrow below,
+        // so a wake it held back is re-posted behind this handler.
+        let _freeze = DrainFreeze::new(hwnd);
+        preferences::show_preferences_dialog(hwnd, current, can_self_update)
+    };
+    // The dialog previewed the edge without storing it: put the stored one
+    // back, whatever is stored below. `set_preferences` applies a changed
+    // edge itself.
+    if updated.is_none() {
+        // SAFETY: on the UI thread, with no borrow of the state live.
+        if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
+            let (shell, mut ui) = state.split();
+            shell.apply_vertical_edge(&mut ui);
+        }
+    }
     if let Some(new) = updated {
         let appearance = new.dark_mode.appearance;
         let appearance_changed = unsafe {
             let Some(state) = state_from_hwnd(hwnd) else {
                 return;
             };
-            let changed = state.shell.preferences.dark_mode.appearance != appearance;
-            state.shell.set_preferences(new);
+            let (shell, mut ui) = state.split();
+            let changed = shell.preferences.dark_mode.appearance != appearance;
+            shell.set_preferences(&mut ui, new);
+            shell.apply_vertical_edge(&mut ui);
             changed
         };
         if appearance_changed {
@@ -9627,6 +9655,20 @@ fn handle_preferences_menu(hwnd: HWND) {
             unsafe { scheme::check(hwnd) };
         }
     }
+}
+
+/// Show `edge` on the main window's editor without storing it: the
+/// Preferences dialog's live preview (`preferences::preview_edge`). The
+/// dialog is modal and `handle_preferences_menu` holds no borrow of the
+/// state while it runs, so the state can be had here.
+pub(crate) fn preview_vertical_edge(main_hwnd: HWND, edge: &codepp_core::preferences::EdgeConfig) {
+    // SAFETY: on the UI thread, from the dialog's procedure; no borrow of
+    // the main window's state is live (see above).
+    let Some(state) = (unsafe { state_from_hwnd(main_hwnd) }) else {
+        return;
+    };
+    let (shell, mut ui) = state.split();
+    shell.preview_vertical_edge(&mut ui, edge);
 }
 
 /// The editor half of `Shell::open_file_replacing_scratch`'s decision:
@@ -19380,6 +19422,8 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // click on it would give it, and the landing fills it.
         {
             let (shell, mut ui) = state.split();
+            // View state, which the binds below leave as it is.
+            shell.apply_vertical_edge(&mut ui);
             ui.apply_default_style(&shell.styles);
             if shell.active_tab.is_some() {
                 shell.bind_active_view(&mut ui);
@@ -37369,6 +37413,81 @@ mod caret_and_selection_tests {
             after, scintilla_s_own,
             "the light palette leaves Scintilla's own"
         );
+    }
+}
+
+#[cfg(test)]
+mod vertical_edge_tests {
+    //! The vertical edge (Preferences → Margins/Border/Edge), against a
+    //! real Scintilla control: `codepp_editor::theme::apply_vertical_edge`,
+    //! which every backend calls, sets the mode, the columns and the colour
+    //! the settings ask for, and a later call replaces what an earlier one
+    //! set.
+
+    use codepp_core::preferences::EdgeConfig;
+    use codepp_editor::theme::{apply_vertical_edge, palette, EDGE_LIGHT};
+    use codepp_scintilla_sys::{
+        EDGE_BACKGROUND, EDGE_MULTILINE, EDGE_NONE, SCI_GETEDGECOLOUR, SCI_GETEDGECOLUMN,
+        SCI_GETEDGEMODE, SCI_GETMULTIEDGECOLUMN, SCI_SETDOCPOINTER, SCI_STYLECLEARALL,
+    };
+
+    use super::view_position_tests::scintilla;
+
+    /// The lines `EDGE_MULTILINE` draws, in order.
+    fn lines(editor: &codepp_editor::EditorHandle) -> Vec<isize> {
+        (0..64)
+            .map(|i| editor.send(SCI_GETMULTIEDGECOLUMN, i, 0))
+            .take_while(|&c| c >= 0)
+            .collect()
+    }
+
+    fn edge(columns: &[u32], background_mode: bool) -> EdgeConfig {
+        EdgeConfig {
+            columns: columns.to_vec(),
+            background_mode,
+        }
+    }
+
+    #[test]
+    fn the_edge_follows_the_settings() {
+        let control = scintilla(400, 300, b"0123456789\r\n");
+        let editor = &control.editor;
+        assert_eq!(
+            editor.send(SCI_GETEDGEMODE, 0, 0),
+            EDGE_NONE as isize,
+            "off at first"
+        );
+
+        apply_vertical_edge(editor, &edge(&[80, 85, 90], false), EDGE_LIGHT);
+        assert_eq!(editor.send(SCI_GETEDGEMODE, 0, 0), EDGE_MULTILINE as isize);
+        assert_eq!(lines(editor), [80, 85, 90]);
+
+        // One column is a line too while background mode is off.
+        apply_vertical_edge(editor, &edge(&[72], false), EDGE_LIGHT);
+        assert_eq!(editor.send(SCI_GETEDGEMODE, 0, 0), EDGE_MULTILINE as isize);
+        assert_eq!(lines(editor), [72], "the earlier lines are gone");
+
+        let dark = palette(codepp_core::colour::ColourScheme::Dark).edge;
+        apply_vertical_edge(editor, &edge(&[80], true), dark);
+        assert_eq!(editor.send(SCI_GETEDGEMODE, 0, 0), EDGE_BACKGROUND as isize);
+        assert_eq!(editor.send(SCI_GETEDGECOLUMN, 0, 0), 80);
+        assert_eq!(editor.send(SCI_GETEDGECOLOUR, 0, 0), dark as isize);
+        assert!(lines(editor).is_empty(), "no line beside the background");
+
+        // Background mode takes one column; with more it is lines.
+        apply_vertical_edge(editor, &edge(&[80, 100], true), EDGE_LIGHT);
+        assert_eq!(editor.send(SCI_GETEDGEMODE, 0, 0), EDGE_MULTILINE as isize);
+        assert_eq!(lines(editor), [80, 100]);
+
+        // View state: a style reset and a document swap leave it.
+        editor.send(SCI_STYLECLEARALL, 0, 0);
+        editor.send(SCI_SETDOCPOINTER, 0, 0);
+        assert_eq!(editor.send(SCI_GETEDGEMODE, 0, 0), EDGE_MULTILINE as isize);
+        assert_eq!(lines(editor), [80, 100]);
+
+        apply_vertical_edge(editor, &EdgeConfig::default(), EDGE_LIGHT);
+        assert_eq!(editor.send(SCI_GETEDGEMODE, 0, 0), EDGE_NONE as isize);
+        assert!(lines(editor).is_empty());
     }
 }
 

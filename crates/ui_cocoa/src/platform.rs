@@ -411,6 +411,16 @@ impl UiPlatform for CocoaUi {
         self.editor.send(SCI_SETSAVEPOINT, 0, 0);
     }
 
+    fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
+        // The main view only: the Document Map's miniature and a plugin's
+        // own Scintilla views draw no edge.
+        codepp_editor::theme::apply_vertical_edge(
+            &self.editor,
+            edge,
+            codepp_editor::theme::palette(self.colour_scheme).edge,
+        );
+    }
+
     fn set_colour_scheme(&mut self, scheme: codepp_shell::ColourScheme) {
         // The palette `apply_default_style` and `apply_lang` use next, which
         // the shell calls straight after this. The tab strip is repainted

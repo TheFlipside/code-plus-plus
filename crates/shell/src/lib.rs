@@ -632,6 +632,15 @@ pub trait UiPlatform {
     /// draws a dark scheme half-switched while looking implemented.
     fn set_colour_scheme(&mut self, scheme: ColourScheme);
 
+    /// Mark the vertical edge `edge` asks for on the main editor
+    /// (Preferences → Margins/Border/Edge), in the current scheme's edge
+    /// colour: through `codepp_editor::theme::apply_vertical_edge`, for
+    /// the main view only. Called by [`Shell::set_preferences`],
+    /// [`Shell::set_colour_scheme`] and, at startup, through
+    /// [`Shell::apply_vertical_edge`]. Required: a no-op default would
+    /// leave the setting saved and never drawn.
+    fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig);
+
     /// Write the colours the host draws its own chrome with in the dark
     /// scheme into `out`. Drives `NPPM_GETDARKMODECOLORS` while the scheme
     /// is dark; the shell answers with Code++'s own dark colours
@@ -3462,10 +3471,17 @@ impl Shell {
     /// XML rewritten — matching N++'s behaviour where turning
     /// the pane off wipes existing history rather than merely
     /// hiding it.
-    pub fn set_preferences(&mut self, mut prefs: Preferences) {
+    ///
+    /// The vertical edge is applied to `ui` whenever it changed, so the
+    /// editor shows the new one as the dialog closes.
+    pub fn set_preferences<U: UiPlatform>(&mut self, ui: &mut U, mut prefs: Preferences) {
         prefs.recent_files_history.clamp();
         let was_enabled = self.preferences.recent_files_history.enabled;
+        // The edge goes through `set_vertical_edge`, which applies it when
+        // it changed; until then the stored one stays.
+        let edge = std::mem::replace(&mut prefs.edge, self.preferences.edge.clone());
         self.preferences = prefs;
+        self.set_vertical_edge(ui, edge);
         save_preferences(&self.preferences);
         #[cfg(target_os = "windows")]
         if let Some(updater) = &self.updater {
@@ -8657,10 +8673,56 @@ impl Shell {
         ui.set_colour_scheme(scheme);
         let styles = self.styles.clone();
         ui.apply_default_style(&styles);
+        // The edge's colour is the scheme's.
+        ui.apply_vertical_edge(&self.preferences.edge);
         self.reapply_active_lang(ui);
         self.pending_notifications
             .push(Notification::DarkModeChanged);
         true
+    }
+
+    /// Store `edge`, held to its bounds, as the vertical edge, and apply
+    /// it to `ui` if it differs from the one stored. Returns whether it
+    /// did. The in-memory half of [`Self::set_preferences`], which saves.
+    fn set_vertical_edge<U: UiPlatform>(
+        &mut self,
+        ui: &mut U,
+        mut edge: codepp_core::preferences::EdgeConfig,
+    ) -> bool {
+        edge.clamp();
+        if edge == self.preferences.edge {
+            return false;
+        }
+        self.preferences.edge = edge;
+        ui.apply_vertical_edge(&self.preferences.edge);
+        true
+    }
+
+    /// Show `edge` on `ui`'s editor without storing it: the Preferences
+    /// dialog's live preview, as the user edits the field or the checkbox.
+    /// Closing the dialog stores what it shows through
+    /// [`Self::set_preferences`], which applies it again only if it
+    /// differs from the stored one. So every backend calls
+    /// [`Self::apply_vertical_edge`] once the dialog has closed, whatever
+    /// it stored, and the editor never keeps a preview the setting does
+    /// not hold.
+    pub fn preview_vertical_edge<U: UiPlatform>(
+        &self,
+        ui: &mut U,
+        edge: &codepp_core::preferences::EdgeConfig,
+    ) {
+        let mut edge = edge.clone();
+        edge.clamp();
+        ui.apply_vertical_edge(&edge);
+    }
+
+    /// Mark the vertical edge the preferences ask for on `ui`'s editor.
+    /// A backend calls this at startup, after the colour scheme is
+    /// recorded, and after the Preferences dialog closes, to replace its
+    /// preview; [`Self::set_preferences`] and [`Self::set_colour_scheme`]
+    /// apply it themselves when it or the scheme changes.
+    pub fn apply_vertical_edge<U: UiPlatform>(&self, ui: &mut U) {
+        ui.apply_vertical_edge(&self.preferences.edge);
     }
 
     /// Set the active tab's display name — File → Rename on an *untitled*
@@ -14220,6 +14282,8 @@ mod tests {
         apply_default_style_calls: Vec<codepp_core::styles::Styles>,
         /// Every scheme the shell told the UI about, in order.
         colour_scheme_calls: Vec<ColourScheme>,
+        /// Every vertical edge the shell applied, in order.
+        vertical_edge_calls: Vec<codepp_core::preferences::EdgeConfig>,
         /// What `dark_mode_colors` writes, or `None` for a backend that
         /// does not supply its colours.
         dark_mode_colors: Option<codepp_plugin_host::NppDarkModeColors>,
@@ -14811,6 +14875,9 @@ mod tests {
         fn set_colour_scheme(&mut self, scheme: ColourScheme) {
             self.colour_scheme_calls.push(scheme);
         }
+        fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
+            self.vertical_edge_calls.push(edge.clone());
+        }
         fn dark_mode_colors(&self, out: &mut codepp_plugin_host::NppDarkModeColors) -> bool {
             match self.dark_mode_colors {
                 Some(colours) => {
@@ -15235,6 +15302,55 @@ mod tests {
             shell.take_notifications().as_slice(),
             [Notification::DarkModeChanged]
         ));
+    }
+
+    /// A changed vertical edge is applied to the editor, held to its
+    /// bounds; the same one again is not. A change of scheme applies it
+    /// again, since its colour is the scheme's, and so does the startup
+    /// call.
+    #[test]
+    fn the_vertical_edge_is_applied_when_it_or_the_scheme_changes() {
+        use codepp_core::preferences::EdgeConfig;
+        let mut shell = shell_with_synthetic_tabs(1, Some(0));
+        let mut ui = FakeUi::default();
+        // Whatever the config folder holds, start from no edge.
+        shell.preferences.edge = EdgeConfig::default();
+
+        shell.apply_vertical_edge(&mut ui);
+        assert_eq!(ui.vertical_edge_calls, [EdgeConfig::default()]);
+
+        let wanted = EdgeConfig {
+            columns: vec![80, 85, 80, codepp_core::preferences::MAX_EDGE_COLUMN + 1],
+            background_mode: false,
+        };
+        assert!(shell.set_vertical_edge(&mut ui, wanted));
+        let applied = EdgeConfig {
+            columns: vec![80, 85],
+            background_mode: false,
+        };
+        assert_eq!(shell.preferences.edge, applied, "held to its bounds");
+        assert_eq!(ui.vertical_edge_calls.last(), Some(&applied));
+        assert!(!shell.set_vertical_edge(&mut ui, applied.clone()));
+        assert_eq!(ui.vertical_edge_calls.len(), 2, "the same edge again");
+
+        assert!(shell.set_colour_scheme(&mut ui, ColourScheme::Dark));
+        assert_eq!(ui.vertical_edge_calls.len(), 3);
+        assert_eq!(ui.vertical_edge_calls.last(), Some(&applied));
+
+        // A preview shows an edge, held to its bounds, and stores nothing.
+        let preview = EdgeConfig {
+            columns: vec![72, 72],
+            background_mode: true,
+        };
+        shell.preview_vertical_edge(&mut ui, &preview);
+        assert_eq!(
+            ui.vertical_edge_calls.last(),
+            Some(&EdgeConfig {
+                columns: vec![72],
+                background_mode: true,
+            })
+        );
+        assert_eq!(shell.preferences.edge, applied, "nothing stored");
     }
 
     /// The scheme found at startup is recorded without restyling or

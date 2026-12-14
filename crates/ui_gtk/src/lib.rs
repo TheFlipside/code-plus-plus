@@ -22,7 +22,7 @@
 //! backend uses the lower-level `gtk::init` + `gtk::main` pair instead.
 //! Same reasoning as `ui_win32` calling `CreateWindowExW` directly
 //! rather than adopting a framework. One Code++ per configuration folder
-//! is kept by [`instance`] instead: a lock and a socket, no D-Bus.
+//! is kept by `instance` instead: a lock and a socket, no D-Bus.
 
 #![cfg(target_os = "linux")]
 // Same rationale as `editor` and `ui_win32` carry: this crate's job is
@@ -2522,8 +2522,9 @@ pub(crate) fn message_dialog(
 fn apply_startup_styles() {
     with_state(|st| {
         let styles = st.shell.styles.clone();
-        let (_, mut ui) = st.split();
+        let (shell, mut ui) = st.split();
         codepp_shell::UiPlatform::apply_default_style(&mut ui, &styles);
+        shell.apply_vertical_edge(&mut ui);
     });
 }
 
@@ -5674,6 +5675,7 @@ mod display_tests {
         crate::preferences::dialog_tests::the_dialog_opens_with_focus_in_the_category_list();
         crate::preferences::dialog_tests::read_back_takes_every_page_as_the_user_left_it();
         crate::preferences::dialog_tests::the_auto_updater_field_follows_what_the_copy_can_do();
+        crate::preferences::dialog_tests::the_edge_field_takes_numbers_and_gates_background_mode();
         crate::dock::departure_tests::a_widget_moved_elsewhere_ends_its_registration();
         crate::dock::departure_tests::a_widget_put_back_keeps_its_registration();
         crate::dock::departure_tests::a_wrapped_widget_stays_until_its_wrapper_leaves();

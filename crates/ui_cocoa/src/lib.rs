@@ -1853,7 +1853,7 @@ fn editor_scroll_view(sci_view: &NSView) -> Option<Retained<objc2_app_kit::NSScr
 fn apply_startup_styles() {
     with_state(|st| {
         let styles = st.shell.styles.clone();
-        let (_, mut ui) = st.split();
+        let (shell, mut ui) = st.split();
         // Through `apply_default_style`, not `apply_predefined_styles`
         // directly, so the *saved* default style and window transparency
         // are restored — `apply_default_style` calls the predefined
@@ -1864,6 +1864,7 @@ fn apply_startup_styles() {
         // omission had nothing to lose; with the Style Configurator it
         // would have meant every setting silently reverting on relaunch.
         codepp_shell::UiPlatform::apply_default_style(&mut ui, &styles);
+        shell.apply_vertical_edge(&mut ui);
     });
 }
 

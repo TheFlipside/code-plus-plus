@@ -137,6 +137,12 @@ use codepp_core::lang::{
 };
 use codepp_core::LangType;
 use codepp_scintilla_sys::{
+    EDGE_BACKGROUND, EDGE_MULTILINE, EDGE_NONE, SCI_MULTIEDGEADDLINE, SCI_MULTIEDGECLEARALL,
+    SCI_RESETELEMENTCOLOUR, SCI_SETEDGECOLOUR, SCI_SETEDGECOLUMN, SCI_SETEDGEMODE,
+    SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET, SC_ELEMENT_SELECTION_ADDITIONAL_BACK,
+    SC_ELEMENT_SELECTION_BACK, SC_ELEMENT_SELECTION_INACTIVE_BACK,
+};
+use codepp_scintilla_sys::{
     SCE_ADA_CHARACTER, SCE_ADA_CHARACTEREOL, SCE_ADA_COMMENTLINE, SCE_ADA_DELIMITER,
     SCE_ADA_ILLEGAL, SCE_ADA_LABEL, SCE_ADA_NUMBER, SCE_ADA_STRING, SCE_ADA_STRINGEOL,
     SCE_ADA_WORD, SCE_ASM_CHARACTER, SCE_ASM_COMMENT, SCE_ASM_COMMENTBLOCK,
@@ -359,11 +365,6 @@ use codepp_scintilla_sys::{
     SCE_YAML_REFERENCE, SCE_YAML_TEXT, SCI_COLOURISE, STYLE_BRACEBAD, STYLE_BRACELIGHT,
     STYLE_INDENTGUIDE, STYLE_LINENUMBER,
 };
-use codepp_scintilla_sys::{
-    SCI_RESETELEMENTCOLOUR, SCI_SETELEMENTCOLOUR, SC_ELEMENT_CARET,
-    SC_ELEMENT_SELECTION_ADDITIONAL_BACK, SC_ELEMENT_SELECTION_BACK,
-    SC_ELEMENT_SELECTION_INACTIVE_BACK,
-};
 
 // --- Phase 4 m1 default theme -------------------------------------------
 //
@@ -457,6 +458,10 @@ pub struct Palette {
     /// The selection's background, focused or not, or `None` for
     /// Scintilla's own.
     pub selection_back: Option<u32>,
+    /// The vertical edge: its lines, or the background past its column in
+    /// background mode (Preferences → Margins/Border/Edge). Text in the
+    /// default foreground reads on it.
+    pub edge: u32,
 }
 
 /// The light scheme: the editor's colours as they have always been.
@@ -478,6 +483,7 @@ pub const LIGHT: Palette = Palette {
     indent_guide: FG_INDENT_GUIDE,
     caret: None,
     selection_back: None,
+    edge: EDGE_LIGHT,
 };
 
 /// The dark scheme. Code++'s own choice, in the manner of VS Code's
@@ -507,7 +513,13 @@ pub const DARK: Palette = Palette {
     indent_guide: 0x00_40_40_40,
     caret: Some(0x00_DC_DC_DC),
     selection_back: Some(0x00_78_4F_26), // #264F78
+    edge: 0x00_60_5A_1F,                 // #1F5A60 dark cyan
 };
+
+/// The light scheme's vertical edge: light cyan, #80FFFF, the colour
+/// Notepad++'s default theme gives its edge (`stylers.model.xml`,
+/// "Edge colour"). Black text reads on it in background mode.
+pub const EDGE_LIGHT: u32 = 0x00_FF_FF_80;
 
 /// How Scintilla renders colour on paper in `scheme`, for
 /// `SCI_SETPRINTCOLOURMODE`, on every backend. The light scheme prints
@@ -579,6 +591,39 @@ pub fn apply_caret_and_selection(editor: &EditorHandle, palette: &Palette) {
         set(element as usize, palette.selection_back);
     }
 }
+/// Mark the vertical edge `edge` asks for on `editor`, in `colour`
+/// (Preferences → Margins/Border/Edge): nothing, a line at each column
+/// (`EDGE_MULTILINE`), or the text past its one column on `colour`
+/// (`EDGE_BACKGROUND`). Every backend calls this for its main view only,
+/// when the setting or the colour scheme changes; edges are view state,
+/// so they outlast a document swap and `SCI_STYLECLEARALL`.
+pub fn apply_vertical_edge(
+    editor: &EditorHandle,
+    edge: &codepp_core::preferences::EdgeConfig,
+    colour: u32,
+) {
+    use codepp_core::preferences::EdgeMode;
+    editor.send(SCI_MULTIEDGECLEARALL, 0, 0);
+    match edge.mode() {
+        EdgeMode::Off => {
+            editor.send(SCI_SETEDGEMODE, EDGE_NONE, 0);
+        }
+        EdgeMode::Background(column) => {
+            editor.send(SCI_SETEDGECOLUMN, column as usize, 0);
+            editor.send(SCI_SETEDGECOLOUR, colour as usize, 0);
+            editor.send(SCI_SETEDGEMODE, EDGE_BACKGROUND, 0);
+        }
+        EdgeMode::Lines(columns) => {
+            // Each line carries its own colour, so `SCI_SETEDGECOLOUR` is
+            // not needed here.
+            for &column in columns {
+                editor.send(SCI_MULTIEDGEADDLINE, column as usize, colour as isize);
+            }
+            editor.send(SCI_SETEDGEMODE, EDGE_MULTILINE, 0);
+        }
+    }
+}
+
 /// Margin index for line numbers. Scintilla exposes 5 margins;
 /// margin 0 is the conventional line-number slot, with margin 1
 /// reserved for symbols/bookmarks and margin 2 for fold markers
@@ -31767,6 +31812,7 @@ mod palette_tests {
                 indent_guide: FG_INDENT_GUIDE,
                 caret: None,
                 selection_back: None,
+                edge: super::EDGE_LIGHT,
             }
         );
         // The values themselves, so moving a constant fails here too.
@@ -31859,5 +31905,19 @@ mod palette_tests {
         let fg = to_colorref(codepp_core::styles::DARK_DEFAULT_FG);
         let ratio = contrast(fg, selection);
         assert!(ratio >= MIN_TEXT_CONTRAST, "selected text: {ratio:.2}");
+    }
+
+    /// Text in each scheme's default foreground reads on its edge colour,
+    /// which background mode draws the text past the column on.
+    #[test]
+    fn default_text_reads_on_the_edge_colour() {
+        assert_eq!(super::EDGE_LIGHT, 0x00_FF_FF_80, "#80FFFF, Notepad++'s");
+        for (name, fg, edge) in [
+            ("light", codepp_core::styles::LIGHT_DEFAULT_FG, LIGHT.edge),
+            ("dark", codepp_core::styles::DARK_DEFAULT_FG, DARK.edge),
+        ] {
+            let ratio = contrast(to_colorref(fg), edge);
+            assert!(ratio >= MIN_TEXT_CONTRAST, "{name}: {ratio:.2}");
+        }
     }
 }

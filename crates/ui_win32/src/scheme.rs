@@ -606,7 +606,7 @@ mod guards {
         let src = production();
         let handler = body_from(&src, "fnhandle_preferences_menu(");
         let set = handler
-            .find("state.shell.set_preferences(new)")
+            .find("shell.set_preferences(&mutui,new)")
             .expect("the preferences are stored");
         let check = handler
             .find("scheme::check(hwnd)")

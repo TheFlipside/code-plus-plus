@@ -35,8 +35,10 @@ use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
     NSAboutPanelOptionApplicationIcon, NSAboutPanelOptionApplicationName,
     NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionCredits, NSAboutPanelOptionKey,
-    NSAboutPanelOptionVersion, NSApplication, NSButton, NSControl, NSEventModifierFlags, NSImage,
-    NSMenu, NSMenuDelegate, NSMenuItem, NSTableView, NSWindow, NSWindowDelegate, NSWorkspace,
+    NSAboutPanelOptionVersion, NSApplication, NSButton, NSControl, NSControlTextEditingDelegate,
+    NSEventModifierFlags, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSStandardKeyBindingResponding, NSTableView, NSTextFieldDelegate, NSTextView, NSWindow,
+    NSWindowDelegate, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSAttributedString, NSData, NSDictionary, NSNotification, NSObject,
@@ -55,6 +57,44 @@ define_class!(
     pub struct Actions;
 
     unsafe impl NSObjectProtocol for Actions {}
+
+    unsafe impl NSControlTextEditingDelegate for Actions {
+        /// A text field whose delegate this is changed: today only the
+        /// Preferences dialog's vertical-edge column field, which keeps
+        /// only digits and spaces and greys "Background mode" unless it
+        /// names one column (`preferences::edge_field_changed`).
+        #[unsafe(method(controlTextDidChange:))]
+        fn control_text_did_change(&self, notification: &NSNotification) {
+            crate::at_callback_boundary("prefs:edgeFieldChanged", (), || {
+                crate::preferences::edge_field_changed(notification);
+            });
+        }
+
+        /// In the edge field, Return starts a line rather than ending the
+        /// edit, as in the other backends' several-line field; every other
+        /// command, and every other field, goes on as AppKit would. Not yet
+        /// run on AppKit: if the alert's default button takes Return as its
+        /// key equivalent first, this is never asked, and Return closes the
+        /// dialog instead.
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn control_do_command(
+            &self,
+            control: &NSControl,
+            text_view: &NSTextView,
+            command: Sel,
+        ) -> bool {
+            crate::at_callback_boundary("prefs:edgeFieldCommand", false, || {
+                if command == sel!(insertNewline:) && crate::preferences::is_edge_field(control) {
+                    // SAFETY: the field editor is live while it sends this.
+                    unsafe { text_view.insertNewlineIgnoringFieldEditor(None) };
+                    return true;
+                }
+                false
+            })
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for Actions {}
 
     unsafe impl NSWindowDelegate for Actions {
         /// Re-lay the tab strip when the window changes size.
@@ -604,6 +644,17 @@ define_class!(
         /// dialog closes.
         #[unsafe(method(codeppPrefsDisplayMode:))]
         fn prefs_display_mode(&self, _sender: Option<&NSObject>) {}
+
+        /// The Preferences dialog's "Background mode" checkbox: show the
+        /// edge at once (`preferences::edge_background_clicked`).
+        #[unsafe(method(codeppPrefsEdgeBackground:))]
+        fn prefs_edge_background(&self, sender: Option<&NSButton>) {
+            crate::at_callback_boundary("menu:prefsEdgeBackground", (), || {
+                if let Some(checkbox) = sender {
+                    crate::preferences::edge_background_clicked(checkbox);
+                }
+            });
+        }
 
         /// Open a recent file. Carries its index in the list as the
         /// tag; see [`crate::open_recent_at`] for why an index is safe

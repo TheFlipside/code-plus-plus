@@ -10276,6 +10276,41 @@ pub const SCE_ERR_ES_BRIGHT_MAGENTA: usize = 53;
 pub const SCE_ERR_ES_BRIGHT_CYAN: usize = 54;
 pub const SCE_ERR_ES_WHITE: usize = 55;
 
+/// `SCI_SETEDGEMODE` value: no edge is drawn.
+pub const EDGE_NONE: usize = 0;
+/// `SCI_SETEDGEMODE` value: a vertical line at `SCI_SETEDGECOLUMN`'s
+/// column.
+pub const EDGE_LINE: usize = 1;
+/// `SCI_SETEDGEMODE` value: the text past `SCI_SETEDGECOLUMN`'s column is
+/// drawn on `SCI_SETEDGECOLOUR`'s background.
+pub const EDGE_BACKGROUND: usize = 2;
+/// `SCI_SETEDGEMODE` value: a vertical line at every column added with
+/// `SCI_MULTIEDGEADDLINE`.
+pub const EDGE_MULTILINE: usize = 3;
+/// Read the column `SCI_SETEDGECOLUMN` set.
+pub const SCI_GETEDGECOLUMN: u32 = 2360;
+/// Set the column `EDGE_LINE` and `EDGE_BACKGROUND` mark. `wparam` is the
+/// column, in characters of `STYLE_DEFAULT`'s width. View state, so it
+/// survives `SCI_SETDOCPOINTER` and `SCI_STYLECLEARALL`.
+pub const SCI_SETEDGECOLUMN: u32 = 2361;
+/// Read the edge mode (`EDGE_*`).
+pub const SCI_GETEDGEMODE: u32 = 2362;
+/// Set the edge mode (`EDGE_*`) in `wparam`.
+pub const SCI_SETEDGEMODE: u32 = 2363;
+/// Read the edge colour (`COLORREF`).
+pub const SCI_GETEDGECOLOUR: u32 = 2364;
+/// Set the colour of `EDGE_LINE`'s line or `EDGE_BACKGROUND`'s background,
+/// a `COLORREF` in `wparam`.
+pub const SCI_SETEDGECOLOUR: u32 = 2365;
+/// Add a line to `EDGE_MULTILINE`'s set: `wparam` the column, `lparam`
+/// its `COLORREF`.
+pub const SCI_MULTIEDGEADDLINE: u32 = 2694;
+/// Remove every line `SCI_MULTIEDGEADDLINE` added.
+pub const SCI_MULTIEDGECLEARALL: u32 = 2695;
+/// Read the column of the `wparam`-th line `SCI_MULTIEDGEADDLINE` added,
+/// or -1 past the last.
+pub const SCI_GETMULTIEDGECOLUMN: u32 = 2749;
+
 // SCN_* notification codes (delivered via WM_NOTIFY's NMHDR.code) are added
 // when Phase 2+ first dispatches them. Each constant must be cross-checked
 // against `vendor/scintilla/include/Scintilla.h` at the time of addition;
@@ -10297,6 +10332,41 @@ mod tests {
             || value.parse().expect("a decimal value"),
             |hex| i64::from_str_radix(hex, 16).expect("a hex value"),
         )
+    }
+
+    /// The edge messages and modes the vertical edge uses carry the
+    /// numbers the vendored header gives them.
+    #[test]
+    fn the_edge_messages_match_the_vendored_header() {
+        for (name, value) in [
+            (
+                "EDGE_NONE",
+                i64::try_from(EDGE_NONE).expect("a small value"),
+            ),
+            (
+                "EDGE_LINE",
+                i64::try_from(EDGE_LINE).expect("a small value"),
+            ),
+            (
+                "EDGE_BACKGROUND",
+                i64::try_from(EDGE_BACKGROUND).expect("a small value"),
+            ),
+            (
+                "EDGE_MULTILINE",
+                i64::try_from(EDGE_MULTILINE).expect("a small value"),
+            ),
+            ("SCI_GETEDGECOLUMN", i64::from(SCI_GETEDGECOLUMN)),
+            ("SCI_SETEDGECOLUMN", i64::from(SCI_SETEDGECOLUMN)),
+            ("SCI_GETEDGEMODE", i64::from(SCI_GETEDGEMODE)),
+            ("SCI_SETEDGEMODE", i64::from(SCI_SETEDGEMODE)),
+            ("SCI_GETEDGECOLOUR", i64::from(SCI_GETEDGECOLOUR)),
+            ("SCI_SETEDGECOLOUR", i64::from(SCI_SETEDGECOLOUR)),
+            ("SCI_MULTIEDGEADDLINE", i64::from(SCI_MULTIEDGEADDLINE)),
+            ("SCI_MULTIEDGECLEARALL", i64::from(SCI_MULTIEDGECLEARALL)),
+            ("SCI_GETMULTIEDGECOLUMN", i64::from(SCI_GETMULTIEDGECOLUMN)),
+        ] {
+            assert_eq!(defined(name), value, "{name}");
+        }
     }
 
     /// The messages the plugin harness makes a multiple or rectangular

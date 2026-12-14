@@ -1,7 +1,10 @@
 //! The Preferences dialog for the Cocoa backend.
 //!
 //! Mirrors `ui_gtk::preferences` and the Win32 `preferences` module, and
-//! edits the same categories: **Recent Files History**
+//! edits the same categories: **Margins/Border/Edge**
+//! ([`codepp_core::preferences::EdgeConfig`]), the "Vertical Edge
+//! Settings": the columns the editor marks, and "Background mode";
+//! **Recent Files History**
 //! ([`codepp_core::preferences::RecentFilesHistoryConfig`]), which shapes
 //! the File menu's recent-files region; **Security**
 //! ([`codepp_core::preferences::SecurityConfig`]), the guard on plugin
@@ -31,17 +34,22 @@
 //! menu, per the m1 convention decision.
 
 use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2::{sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSBox, NSButton, NSButtonType, NSFont, NSPopUpButton, NSTabView, NSTextField,
-    NSTextFieldBezelStyle, NSView,
+    NSAlert, NSBox, NSButton, NSButtonType, NSControl, NSFont, NSPopUpButton, NSTabView,
+    NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSView,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
 
 use codepp_core::preferences::{
-    Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig, APPEARANCE_CHOICES,
-    APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE,
-    CUSTOM_MAX_LENGTH_LIMIT, MAX_ENTRIES_LIMIT,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, Preferences, RecentFileDisplayMode,
+    RecentFilesHistoryConfig, APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES,
+    AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
+    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP,
+    MAX_ENTRIES_LIMIT,
 };
 
 use crate::menu::Actions;
@@ -96,6 +104,10 @@ With this off, every saved command runs, as in Notepad++.";
 /// The controls the read-back needs, every page's. Held only for the
 /// life of one modal session.
 pub(crate) struct Controls {
+    /// The Margins/Border/Edge page's column field.
+    edge_columns: Retained<NSTextField>,
+    /// The Margins/Border/Edge page's "Background mode" checkbox.
+    edge_background: Retained<NSButton>,
     history: HistoryControls,
     /// The Security page's one switch.
     verify_panel_commands: Retained<NSButton>,
@@ -122,9 +134,13 @@ pub(crate) fn show() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Some((current, can_self_update)) =
-        with_state(|st| (st.shell.preferences.clone(), st.shell.can_self_update()))
-    else {
+    let Some((current, can_self_update, actions)) = with_state(|st| {
+        (
+            st.shell.preferences.clone(),
+            st.shell.can_self_update(),
+            st.actions.clone(),
+        )
+    }) else {
         return;
     };
 
@@ -132,7 +148,7 @@ pub(crate) fn show() {
     // takes the same freeze every other modal on this backend does — a
     // worker wake could otherwise drain the shell mid-dialog.
     let _freeze = crate::DrainFreeze::new();
-    let (alert, controls) = build_dialog(&current, can_self_update, mtm);
+    let (alert, controls) = build_dialog(&current, can_self_update, &actions, mtm);
     alert.runModal();
 
     let mut updated = current.clone();
@@ -145,9 +161,25 @@ pub(crate) fn show() {
     if let Ok(row) = usize::try_from(controls.appearance.indexOfSelectedItem()) {
         updated.dark_mode.set_appearance_row(row);
     }
-    if updated != current {
-        let appearance = updated.dark_mode.appearance;
-        with_state(|st| st.shell.set_preferences(updated));
+    // The checkbox keeps its state while it is greyed, so the choice comes
+    // back with a single column; `EdgeConfig::mode` decides whether it
+    // takes effect.
+    updated
+        .edge
+        .set_columns_text(&controls.edge_columns.stringValue().to_string());
+    updated.edge.background_mode = controls.edge_background.state() != 0;
+    // The dialog previewed the edge without storing it: put the stored one
+    // back, whatever is stored below.
+    let changed = updated != current;
+    let appearance = updated.dark_mode.appearance;
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        if changed {
+            shell.set_preferences(&mut ui, updated);
+        }
+        shell.apply_vertical_edge(&mut ui);
+    });
+    if changed {
         // "Enable" takes effect now, not at the next hour.
         crate::updater::preferences_changed();
         if appearance != current.dark_mode.appearance {
@@ -173,6 +205,7 @@ pub(crate) fn show() {
 pub(crate) fn build_dialog(
     prefs: &Preferences,
     can_self_update: bool,
+    actions: &Actions,
     mtm: MainThreadMarker,
 ) -> (Retained<NSAlert>, Controls) {
     let alert = NSAlert::new(mtm);
@@ -205,6 +238,7 @@ pub(crate) fn build_dialog(
             NSSize::new(
                 WIDTH,
                 HISTORY_HEIGHT
+                    .max(EDGE_PAGE_HEIGHT)
                     .max(required_security_height)
                     .max(required_misc_height)
                     .max(required_dark_mode_height)
@@ -212,6 +246,10 @@ pub(crate) fn build_dialog(
             ),
         ),
     );
+
+    let (edge_page, edge_height) = crate::search::tab_page(EDGE_CATEGORY, &tabs, mtm);
+    let (edge_columns, edge_background) =
+        build_edge_page(&edge_page, edge_height, &prefs.edge, actions, mtm);
 
     let (history_page, history_height) =
         crate::search::tab_page("Recent Files History", &tabs, mtm);
@@ -264,12 +302,209 @@ pub(crate) fn build_dialog(
     (
         alert,
         Controls {
+            edge_columns,
+            edge_background,
             history,
             verify_panel_commands,
             auto_updater,
             appearance,
         },
     )
+}
+
+/// The column field's height: [`EDGE_FIELD_LINES`] lines of the system
+/// font (about 16 pt each at its default size) and the bezel's insets.
+#[allow(clippy::cast_precision_loss)] // a small constant
+const EDGE_FIELD_HEIGHT: f64 = 16.0 * EDGE_FIELD_LINES as f64 + 8.0;
+
+/// The Margins/Border/Edge page's height: a box holding, top-down, the
+/// "?", the column field and the checkbox.
+const EDGE_PAGE_HEIGHT: f64 =
+    BOX_CHROME + 2.0 * BOX_PAD + 2.0 * ROW + EDGE_FIELD_HEIGHT + 2.0 * GAP;
+
+/// The "?"'s width on the Margins/Border/Edge page, centred in the box.
+const HELP_WIDTH: f64 = 16.0;
+
+/// Tags of the Margins/Border/Edge page's field and checkbox, by which
+/// [`edge_field_changed`] tells its field from any other and finds the
+/// checkbox beside it.
+const EDGE_COLUMNS_TAG: isize = 0x0E_D6E1;
+const EDGE_BACKGROUND_TAG: isize = 0x0E_D6E2;
+
+/// The Margins/Border/Edge page: a box with "Vertical Edge Settings"
+/// centred in its title, holding, top-down, a centred "?" whose tooltip is
+/// [`EDGE_HELP`], the column field, [`EDGE_FIELD_LINES`] lines tall and
+/// wrapping, and the "Background mode" checkbox, seeded from `cfg`. The
+/// field's delegate is `actions`, whose `controlTextDidChange:` runs
+/// [`edge_field_changed`] on every change and which makes Return start a
+/// line; the checkbox's target is `actions` too, which runs
+/// [`edge_background_clicked`]. The field shows AppKit's own blue focus
+/// ring while it has the focus. Returns the field and the checkbox.
+fn build_edge_page(
+    page: &NSView,
+    height: f64,
+    cfg: &EdgeConfig,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> (Retained<NSTextField>, Retained<NSButton>) {
+    let width = page.frame().size.width;
+    let frame = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
+    );
+    frame.setTitle(&NSString::from_str(EDGE_FRAME_TITLE));
+    // Centre the title, as the Rename dialog's box does (`tab_menu`).
+    let cell = frame.titleCell();
+    // SAFETY: `NSBox`'s title cell is an `NSCell`, which responds to
+    // `setAlignment:` taking an `NSTextAlignment`.
+    unsafe {
+        let _: () = objc2::msg_send![&*cell, setAlignment: NSTextAlignment::Center];
+    }
+    page.addSubview(&frame);
+    // As in `build_security_page`: the box is the fallback only so that
+    // there is no panic path in a dialog.
+    let inside: Retained<NSView> = frame
+        .contentView()
+        .unwrap_or_else(|| Retained::into_super(frame.clone()));
+    let inner = inside.frame().size;
+    let row_width = inner.width - 2.0 * BOX_PAD;
+    let (help_y, field_y, check_y) = edge_rows(inner.height);
+    let help = label(
+        "?",
+        (inner.width - HELP_WIDTH) / 2.0,
+        help_y,
+        HELP_WIDTH,
+        mtm,
+    );
+    help.setAlignment(NSTextAlignment::Center);
+    help.setToolTip(Some(&NSString::from_str(EDGE_HELP)));
+    inside.addSubview(&help);
+
+    let text = cfg.columns_text();
+    let columns = NSTextField::initWithFrame(
+        NSTextField::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(BOX_PAD, field_y),
+            NSSize::new(row_width, EDGE_FIELD_HEIGHT),
+        ),
+    );
+    columns.setStringValue(&NSString::from_str(&text));
+    columns.setBezelStyle(NSTextFieldBezelStyle::SquareBezel);
+    // Several lines, wrapping at the field's width.
+    columns.setUsesSingleLineMode(false);
+    columns.setMaximumNumberOfLines(0);
+    if let Some(cell) = columns.cell() {
+        cell.setWraps(true);
+        cell.setScrollable(false);
+    }
+    columns.setTag(EDGE_COLUMNS_TAG);
+    // SAFETY: `Actions` outlives the dialog: the state holds it for the
+    // process's life, and the delegate is a weak property besides.
+    unsafe {
+        columns.setDelegate(Some(ProtocolObject::from_ref(actions)));
+    }
+    inside.addSubview(&columns);
+
+    let background = check_box(EDGE_BACKGROUND_MODE_LABEL, BOX_PAD, check_y, row_width, mtm);
+    background.setState(isize::from(cfg.background_mode));
+    background.setEnabled(edge_background_mode_applies(&text));
+    background.setTag(EDGE_BACKGROUND_TAG);
+    // SAFETY: a compile-time `sel!` literal that `Actions` implements, on
+    // a target the state holds for the process's life.
+    unsafe {
+        background.setTarget(Some(actions));
+        background.setAction(Some(sel!(codeppPrefsEdgeBackground:)));
+    }
+    inside.addSubview(&background);
+    (columns, background)
+}
+
+/// Where the "?", the field and the checkbox sit in the edge box's
+/// content view, `inner_height` tall: top-down a row each, a gap between,
+/// as bottom edges in the content view's unflipped coordinates.
+fn edge_rows(inner_height: f64) -> (f64, f64, f64) {
+    let help_y = inner_height - BOX_PAD - ROW;
+    let field_y = help_y - GAP - EDGE_FIELD_HEIGHT;
+    (help_y, field_y, field_y - GAP - ROW)
+}
+
+/// Whether `control` is the edge field: the delegate's
+/// `control:textView:doCommandBySelector:` makes Return start a line in it
+/// only, a line break separating numbers as a space does.
+pub(crate) fn is_edge_field(control: &NSControl) -> bool {
+    control.tag() == EDGE_COLUMNS_TAG
+}
+
+/// "Background mode" was clicked: show the edge the page now holds.
+pub(crate) fn edge_background_clicked(checkbox: &NSButton) {
+    // SAFETY: as in `edge_field_changed`: the box's content view outlives
+    // the modal session the click arrives in.
+    let parent = unsafe { checkbox.superview() };
+    let field = parent
+        .and_then(|v| v.viewWithTag(EDGE_COLUMNS_TAG))
+        .and_then(|v| v.downcast::<NSTextField>().ok());
+    if let Some(field) = field {
+        preview_edge(&field.stringValue().to_string(), checkbox.state() != 0);
+    }
+}
+
+/// Show `columns` and `background_mode` on the editor at once, without
+/// storing them: Close stores them, through `Shell::set_preferences`. The
+/// alert's modal session holds no borrow of the state, so it can be had.
+fn preview_edge(columns: &str, background_mode: bool) {
+    let mut edge = EdgeConfig::default();
+    edge.set_columns_text(columns);
+    edge.background_mode = background_mode;
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        shell.preview_vertical_edge(&mut ui, &edge);
+    });
+}
+
+/// The column field's text changed: keep only what it takes
+/// ([`filter_edge_text`]), with the caret after the same characters it
+/// followed, and enable "Background mode" only while it names one column.
+/// Putting the filtered text back changes nothing a second time. Any other
+/// field whose delegate `Actions` is passes through untouched.
+pub(crate) fn edge_field_changed(notification: &NSNotification) {
+    let Some(field) = notification
+        .object()
+        .and_then(|o| o.downcast::<NSTextField>().ok())
+    else {
+        return;
+    };
+    if field.tag() != EDGE_COLUMNS_TAG {
+        return;
+    }
+    let text = field.stringValue().to_string();
+    let filtered = filter_edge_text(&text);
+    if filtered != text {
+        let editor = field.currentEditor();
+        // The caret, in UTF-16 units as `NSText` counts them.
+        let caret = editor
+            .as_ref()
+            .map_or(text.encode_utf16().count(), |e| e.selectedRange().location);
+        let before =
+            String::from_utf16_lossy(&text.encode_utf16().take(caret).collect::<Vec<u16>>());
+        let at = filter_edge_text(&before).encode_utf16().count();
+        field.setStringValue(&NSString::from_str(&filtered));
+        if let Some(editor) = field.currentEditor() {
+            editor.setSelectedRange(NSRange::new(at, 0));
+        }
+    }
+    // SAFETY: `superview` is unsafe because the parent is not retained by
+    // the child. The field is in the edge box's content view, which the
+    // alert's accessory view holds for the whole modal session this
+    // notification arrives in, and the result is retained on return.
+    let parent = unsafe { field.superview() };
+    let checkbox = parent
+        .and_then(|v| v.viewWithTag(EDGE_BACKGROUND_TAG))
+        .and_then(|v| v.downcast::<NSButton>().ok());
+    let background_mode = checkbox.as_ref().is_some_and(|c| c.state() != 0);
+    if let Some(checkbox) = checkbox {
+        checkbox.setEnabled(edge_background_mode_applies(&filtered));
+    }
+    preview_edge(&filtered, background_mode);
 }
 
 /// The Recent Files History page's rows, laid out top-down in `page`,
@@ -650,6 +885,25 @@ mod tests {
                 "the switch runs into the box's title"
             );
         }
+    }
+
+    /// The edge page's rows fit the box [`EDGE_PAGE_HEIGHT`] sizes, top
+    /// to bottom without overlapping.
+    #[test]
+    fn the_edge_rows_fit_the_page_they_size() {
+        let inner = EDGE_PAGE_HEIGHT - BOX_CHROME;
+        let (help_y, field_y, check_y) = edge_rows(inner);
+        assert!(help_y + ROW + BOX_PAD <= inner + 1e-9, "into the title");
+        assert!(
+            field_y + EDGE_FIELD_HEIGHT <= help_y + 1e-9,
+            "the field into the \"?\""
+        );
+        const { assert!(EDGE_FIELD_HEIGHT >= 16.0 * 4.0, "four lines") };
+        assert!(
+            check_y + ROW <= field_y + 1e-9,
+            "the checkbox into the field"
+        );
+        assert!(check_y >= BOX_PAD - 1e-9, "into the bottom padding");
     }
 
     #[test]

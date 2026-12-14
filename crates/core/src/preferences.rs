@@ -9,8 +9,8 @@
 //! the schema can never lock the user out of the app.
 //!
 //! **Scope note.** Only the sections that back live UI are
-//! populated: [`RecentFilesHistoryConfig`], [`SecurityConfig`],
-//! [`MiscConfig`] and [`DarkModeConfig`].
+//! populated: [`EdgeConfig`], [`RecentFilesHistoryConfig`],
+//! [`SecurityConfig`], [`MiscConfig`] and [`DarkModeConfig`].
 //! Other Preferences panes land one by one and each adds a new
 //! field with a `#[serde(default)]` attribute so downgrading a
 //! config from a future version keeps working.
@@ -20,6 +20,10 @@
 //! ```xml
 //! <?xml version="1.0" encoding="UTF-8"?>
 //! <preferences>
+//!   <edge>
+//!     <columns>80 100</columns>
+//!     <background-mode>false</background-mode>
+//!   </edge>
 //!   <recent-files-history>
 //!     <enabled>true</enabled>
 //!     <max-entries>10</max-entries>
@@ -65,6 +69,208 @@ pub struct Preferences {
     /// existed gets the default: follow the system.
     #[serde(rename = "dark-mode", default)]
     pub dark_mode: DarkModeConfig,
+    /// Preferences → Margins/Border/Edge panel. A `config.xml` written
+    /// before it existed gets the default: no vertical edge.
+    #[serde(default)]
+    pub edge: EdgeConfig,
+}
+
+/// The Preferences → Margins/Border/Edge panel's "Vertical Edge
+/// Settings": the columns the editor marks, and how it marks them.
+///
+/// No column, the default, marks nothing. Each column is drawn as a
+/// vertical line at that column; with exactly one column and
+/// [`Self::background_mode`] on, the text past it is drawn on a coloured
+/// background instead (Scintilla's `EDGE_BACKGROUND`, which takes one
+/// column only). See [`Self::mode`].
+///
+/// A column is counted in characters of the default style's width, as
+/// Scintilla counts an edge, from 0 at the start of the text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeConfig {
+    /// The columns, in the order the user wrote them, without
+    /// repeats, each at most [`MAX_EDGE_COLUMN`] and at most
+    /// [`MAX_EDGE_COLUMNS`] of them. Stored as the text the field shows,
+    /// the numbers separated by one space; a token that is not such a
+    /// number is dropped as the file is read, so a hand edit costs only
+    /// that token.
+    #[serde(
+        default,
+        serialize_with = "edge_columns::serialize",
+        deserialize_with = "edge_columns::deserialize"
+    )]
+    pub columns: Vec<u32>,
+    /// The panel's "Background mode" checkbox. Kept as set whatever the
+    /// columns are, so it comes back when the user returns to a single
+    /// column, but it takes effect only with exactly one.
+    #[serde(rename = "background-mode", default)]
+    pub background_mode: bool,
+}
+
+/// The largest column the edge field takes. Scintilla takes any `int`;
+/// this only keeps a typo of extra digits from meaning a column nobody
+/// scrolls to.
+pub const MAX_EDGE_COLUMN: u32 = 99_999;
+
+/// The most columns the edge field keeps. The rest are dropped.
+pub const MAX_EDGE_COLUMNS: usize = 32;
+
+/// The most characters the edge field holds: room for
+/// [`MAX_EDGE_COLUMNS`] numbers of [`MAX_EDGE_COLUMN`]'s width, each on a
+/// line of its own with a CRLF between them (32 × 5 + 31 × 2 = 222).
+/// Text past it is cut, mid-number if need be.
+pub const MAX_EDGE_TEXT_CHARS: usize = 222;
+
+/// The category's row in the Preferences category list.
+pub const EDGE_CATEGORY: &str = "Margins/Border/Edge";
+
+/// The caption of the frame the edge controls sit in.
+pub const EDGE_FRAME_TITLE: &str = "Vertical Edge Settings";
+
+/// The "Background mode" checkbox's label.
+pub const EDGE_BACKGROUND_MODE_LABEL: &str = "Background mode";
+
+/// How many lines of text the edge field shows.
+pub const EDGE_FIELD_LINES: usize = 4;
+
+/// The line under the edge field while it has the keyboard focus, as
+/// `0xRRGGBB`: Windows' default accent blue.
+pub const EDGE_FIELD_FOCUS_RGB: u32 = 0x00_78_D4;
+
+/// What the edge field takes, shown when the pointer rests on the "?"
+/// beside it.
+pub const EDGE_HELP: &str = "\
+Add your column marker by indicating its position with a decimal \
+number. You can define several column markers by using white space to \
+separate the different numbers.";
+
+/// How the editor marks the edge, as [`EdgeConfig::mode`] decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeMode<'a> {
+    /// No column: nothing is drawn.
+    Off,
+    /// A vertical line at each column (Scintilla's `EDGE_MULTILINE`).
+    Lines(&'a [u32]),
+    /// The text past the column on a coloured background (Scintilla's
+    /// `EDGE_BACKGROUND`).
+    Background(u32),
+}
+
+impl EdgeConfig {
+    /// How the editor marks these settings: nothing without a column, a
+    /// coloured background past the column when there is exactly one and
+    /// [`Self::background_mode`] is on, and a line at every column
+    /// otherwise.
+    #[must_use]
+    pub fn mode(&self) -> EdgeMode<'_> {
+        match self.columns.as_slice() {
+            [] => EdgeMode::Off,
+            [column] if self.background_mode => EdgeMode::Background(*column),
+            columns => EdgeMode::Lines(columns),
+        }
+    }
+
+    /// The field's text for these columns: the numbers, one space
+    /// between them.
+    #[must_use]
+    pub fn columns_text(&self) -> String {
+        format_edge_columns(&self.columns)
+    }
+
+    /// Take the columns the field's `text` names; see
+    /// [`parse_edge_columns`].
+    pub fn set_columns_text(&mut self, text: &str) {
+        self.columns = parse_edge_columns(text);
+    }
+
+    /// Hold the columns to the bounds [`Self::columns`] states.
+    pub fn clamp(&mut self) {
+        self.columns = clamp_edge_columns(self.columns.iter().copied());
+    }
+}
+
+/// The columns `text` names: each run of ASCII digits separated by white
+/// space, read as a decimal number. A token that is not one, or is over
+/// [`MAX_EDGE_COLUMN`], is dropped, and so is a repeat; past
+/// [`MAX_EDGE_COLUMNS`] the rest are dropped.
+#[must_use]
+pub fn parse_edge_columns(text: &str) -> Vec<u32> {
+    clamp_edge_columns(text.split_whitespace().filter_map(|token| {
+        if token.bytes().all(|b| b.is_ascii_digit()) {
+            token.parse::<u32>().ok()
+        } else {
+            None
+        }
+    }))
+}
+
+/// `columns` without repeats, each at most [`MAX_EDGE_COLUMN`], at most
+/// [`MAX_EDGE_COLUMNS`] of them, in their order.
+fn clamp_edge_columns(columns: impl Iterator<Item = u32>) -> Vec<u32> {
+    let mut kept = Vec::new();
+    for column in columns {
+        if kept.len() == MAX_EDGE_COLUMNS {
+            break;
+        }
+        if column <= MAX_EDGE_COLUMN && !kept.contains(&column) {
+            kept.push(column);
+        }
+    }
+    kept
+}
+
+/// `columns` as the field shows them: the numbers, one space between.
+#[must_use]
+pub fn format_edge_columns(columns: &[u32]) -> String {
+    columns
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` with every character the edge field does not take removed:
+/// what is left is ASCII digits, spaces and line breaks (`\n` and `\r`,
+/// kept as they are, since the field has several lines and a line break
+/// separates numbers as a space does), a tab or other white space
+/// becoming a space, cut to [`MAX_EDGE_TEXT_CHARS`]. Each backend runs
+/// what is typed or pasted into the field through this, so the field holds
+/// nothing but decimal numbers and what separates them.
+#[must_use]
+pub fn filter_edge_text(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| {
+            if c.is_ascii_digit() || c == '\n' || c == '\r' {
+                Some(c)
+            } else if c.is_whitespace() {
+                Some(' ')
+            } else {
+                None
+            }
+        })
+        .take(MAX_EDGE_TEXT_CHARS)
+        .collect()
+}
+
+/// Whether the "Background mode" checkbox takes effect for the field's
+/// `text`, and so is enabled: when it names exactly one column.
+#[must_use]
+pub fn edge_background_mode_applies(text: &str) -> bool {
+    parse_edge_columns(text).len() == 1
+}
+
+/// `EdgeConfig::columns` in `config.xml`: the field's text.
+mod edge_columns {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(columns: &[u32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::format_edge_columns(columns))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u32>, D::Error> {
+        let text = String::deserialize(d)?;
+        Ok(super::parse_edge_columns(&text))
+    }
 }
 
 /// The Preferences → Dark Mode panel's persisted controls (DESIGN.md
@@ -443,6 +649,7 @@ impl Preferences {
         }
         let mut me: Self = quick_xml::de::from_str(&raw).map_err(PreferencesError::Parse)?;
         me.recent_files_history.clamp();
+        // `edge` needs no clamp: its reader bounds the columns as it parses.
         Ok(me)
     }
 
@@ -587,6 +794,136 @@ mod tests {
         }
     }
 
+    /// No vertical edge by default, and a `config.xml` from before the
+    /// pane existed reads the same.
+    #[test]
+    fn the_vertical_edge_is_off_by_default() {
+        let p = Preferences::default();
+        assert!(p.edge.columns.is_empty());
+        assert!(!p.edge.background_mode);
+        assert_eq!(p.edge.mode(), EdgeMode::Off);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.xml");
+        std::fs::write(
+            &path,
+            "<?xml version=\"1.0\"?><preferences><misc/></preferences>",
+        )
+        .expect("write");
+        assert_eq!(
+            Preferences::load(&path).expect("load").edge,
+            EdgeConfig::default()
+        );
+    }
+
+    /// The field's text reads as the numbers it holds, in order, without
+    /// repeats or anything that is not a decimal number, within bounds.
+    #[test]
+    fn edge_columns_are_read_from_the_field_text() {
+        assert_eq!(parse_edge_columns(""), Vec::<u32>::new());
+        assert_eq!(parse_edge_columns("   "), Vec::<u32>::new());
+        assert_eq!(parse_edge_columns("80"), vec![80]);
+        assert_eq!(parse_edge_columns(" 80  85\t90\n"), vec![80, 85, 90]);
+        assert_eq!(parse_edge_columns("90 80 90 80"), vec![90, 80]);
+        assert_eq!(parse_edge_columns("0 007"), vec![0, 7]);
+        // Not a decimal number: dropped, and so is one over the cap.
+        assert_eq!(parse_edge_columns("80 -5 +3 1e2 x 85"), vec![80, 85]);
+        assert_eq!(
+            parse_edge_columns(&format!("{MAX_EDGE_COLUMN} {}", MAX_EDGE_COLUMN + 1)),
+            vec![MAX_EDGE_COLUMN]
+        );
+        assert_eq!(parse_edge_columns("99999999999999999999 4"), vec![4]);
+        // Past the count cap the rest go.
+        let many: Vec<String> = (1..=100).map(|n| n.to_string()).collect();
+        let parsed = parse_edge_columns(&many.join(" "));
+        assert_eq!(parsed.len(), MAX_EDGE_COLUMNS);
+        assert_eq!(parsed.first(), Some(&1));
+        assert_eq!(format_edge_columns(&[80, 85, 90]), "80 85 90");
+        assert_eq!(format_edge_columns(&[]), "");
+    }
+
+    /// The field keeps digits and spaces only, other white space becoming
+    /// a space, and no more than its cap.
+    #[test]
+    fn the_edge_field_takes_only_digits_and_spaces() {
+        assert_eq!(filter_edge_text("80 85"), "80 85");
+        assert_eq!(filter_edge_text("8a0,\t85;-9\u{00A0}1"), "80 859 1");
+        // Line breaks stay: the field has several lines.
+        assert_eq!(filter_edge_text("80\r\n85\n9x0"), "80\r\n85\n90");
+        assert_eq!(parse_edge_columns("80\r\n85\n90"), vec![80, 85, 90]);
+        assert_eq!(filter_edge_text("٣٤ ８０"), " ");
+        let long = "1".repeat(MAX_EDGE_TEXT_CHARS + 10);
+        assert_eq!(filter_edge_text(&long).len(), MAX_EDGE_TEXT_CHARS);
+        assert!(
+            MAX_EDGE_TEXT_CHARS >= MAX_EDGE_COLUMNS * (MAX_EDGE_COLUMN.to_string().len() + 2) - 2,
+            "the field holds the most columns it keeps, one to a CRLF line"
+        );
+        let widest: Vec<String> = (0..MAX_EDGE_COLUMNS)
+            .map(|i| (MAX_EDGE_COLUMN - u32::try_from(i).unwrap()).to_string())
+            .collect();
+        let crlf_lines = widest.join("\r\n");
+        assert_eq!(filter_edge_text(&crlf_lines), crlf_lines);
+        assert_eq!(parse_edge_columns(&crlf_lines).len(), MAX_EDGE_COLUMNS);
+    }
+
+    /// One column with the checkbox on is a background; anything else
+    /// with a column is lines, and the checkbox applies to one column
+    /// only.
+    #[test]
+    fn the_edge_mode_follows_the_columns_and_the_checkbox() {
+        let mut e = EdgeConfig {
+            columns: vec![80],
+            background_mode: false,
+        };
+        assert_eq!(e.mode(), EdgeMode::Lines(&[80]));
+        e.background_mode = true;
+        assert_eq!(e.mode(), EdgeMode::Background(80));
+        e.set_columns_text("80 85 90");
+        assert_eq!(e.mode(), EdgeMode::Lines(&[80, 85, 90]));
+        assert!(e.background_mode, "the choice is kept for one column later");
+        e.set_columns_text("");
+        assert_eq!(e.mode(), EdgeMode::Off);
+        assert!(edge_background_mode_applies(" 80 "));
+        assert!(edge_background_mode_applies("80 80"));
+        assert!(!edge_background_mode_applies(""));
+        assert!(!edge_background_mode_applies("80 85"));
+    }
+
+    /// The settings round-trip through `config.xml`, and a hand-edited
+    /// column list keeps what it can.
+    #[test]
+    fn edge_settings_round_trip_and_survive_a_hand_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.xml");
+        let mut p = Preferences::default();
+        p.edge.set_columns_text("80 85 90");
+        p.edge.background_mode = true;
+        p.save(&path).expect("save");
+        let xml = std::fs::read_to_string(&path).expect("read");
+        assert!(xml.contains("<columns>80 85 90</columns>"), "{xml}");
+        assert_eq!(Preferences::load(&path).expect("load"), p);
+
+        std::fs::write(
+            &path,
+            "<?xml version=\"1.0\"?><preferences><edge>\
+             <columns> 120 abc 80 120 -1 </columns>\
+             <background-mode>true</background-mode></edge></preferences>",
+        )
+        .expect("write");
+        let edge = Preferences::load(&path).expect("load").edge;
+        assert_eq!(edge.columns, vec![120, 80]);
+        assert!(edge.background_mode);
+
+        std::fs::write(
+            &path,
+            "<?xml version=\"1.0\"?><preferences><edge><columns/></edge></preferences>",
+        )
+        .expect("write");
+        assert_eq!(
+            Preferences::load(&path).expect("load").edge,
+            EdgeConfig::default()
+        );
+    }
+
     #[test]
     fn display_path_only_file_name_keeps_last_component() {
         let cfg = RecentFilesHistoryConfig {
@@ -672,6 +1009,10 @@ mod tests {
             },
             dark_mode: DarkModeConfig {
                 appearance: Appearance::Dark,
+            },
+            edge: EdgeConfig {
+                columns: vec![72, 80],
+                background_mode: true,
             },
         };
         p.save(&path).expect("save");
