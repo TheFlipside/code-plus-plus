@@ -527,12 +527,17 @@ typedef struct sessionInfo_ {
 
 /* File operations -------------------------------------------------- */
 
-/* v1: reload a buffer from disk.
+/* v1: reload an open buffer from disk.
  *     wParam: TRUE to ask the user before discarding unsaved edits.
- *     lParam: TCHAR* the file's path, or NULL for the current buffer.
- *     A path that cannot be read whole (see the note at NPPMSG)
- *     answers FALSE and reloads nothing; until Phase 5 it reloaded
- *     the current buffer instead. */
+ *     lParam: TCHAR* the buffer's full path name, matched as
+ *             NPPM_SWITCHTOFILE matches it: compared whole and
+ *             regardless of ASCII case only, in a shown view.
+ *     Returns what NPPM_RELOADBUFFERID returns for that buffer. NULL, a
+ *     name no shown buffer has and an untitled buffer answer FALSE, and
+ *     nothing is reloaded or opened: use NPPM_DOOPEN to open a file. As
+ *     Notepad++ 8.9.8.1 does, read from its source; until Phase 5 Code++
+ *     reloaded the current buffer for NULL and opened a path no tab
+ *     held. */
 #define NPPM_RELOADFILE                   (NPPMSG + 36)
 /* v1: bring an open buffer to the front by its full path name.
  *     lParam: TCHAR* the name NPPM_GETFULLPATHFROMBUFFERID answers for

@@ -373,16 +373,6 @@ impl HostServices for Bridge<'_> {
         self.0.rec.request(format!("open {}", path.display()));
     }
 
-    fn reload_file(&mut self, path: Option<PathBuf>, with_alert: bool) {
-        let target = path.unwrap_or_else(|| self.0.env.buffer_path.clone());
-        self.0
-            .rec
-            .request(format!("reload {} alert={with_alert}", target.display()));
-        if self.is_buffer_path(&target) {
-            let _ = self.reload_buffer_id(BUFFER_ID, false);
-        }
-    }
-
     fn save_current_file(&mut self) -> bool {
         self.save_buffer()
     }

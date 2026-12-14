@@ -5522,7 +5522,7 @@ impl Shell {
     /// time ([`Self::first_loads`]), compared exactly.
     ///
     /// **At most one tab answers for a path**, and every lookup by path
-    /// relies on it: the reload prompt, `NPPM_RELOADFILE`, the file
+    /// relies on it: the reload prompt, the file
     /// watcher's deletion notice and the unwatch on close each act on the
     /// first tab holding the path. Each way a tab gets a path is gated:
     /// * a first load's landing, in place or through `divert_first_load`,
@@ -6120,9 +6120,10 @@ impl Shell {
     /// overwrites its contents in place when the loader completes; it
     /// creates no tab when the path is open, which it always is for
     /// the watcher's prompt (the watcher fires only for watched files,
-    /// which are open files). A plugin's `NPPM_RELOADFILE` with the
-    /// alert flag can name any path, though, and that goes as
-    /// [`Self::request_reload`] describes.
+    /// which are open files) and for a plugin's alert prompt, which
+    /// names the file of a tab the plugin's message found. A tab closed
+    /// while the question was up goes as [`Self::request_reload`]
+    /// describes.
     ///
     /// **The consent is decided here, from what the tab holds when the
     /// Yes arrives.** The Yes agrees to discard the unsaved work the
@@ -6166,17 +6167,20 @@ impl Shell {
     /// Requeue `path` through the loader onto the tab that holds it,
     /// recording whether unsaved work may yield to the result.
     /// [`Self::confirm_reload`] decides the consent for a prompt's Yes
-    /// from what the tab holds; the other caller is a plugin's
-    /// `NPPM_RELOADFILE` with the alert flag clear, which carries none.
-    /// See [`Tab::reload_confirmed`] for what each buys. A caller that
-    /// knows the tab, as File → Reload and `NPPM_RELOADBUFFERID` do, goes
-    /// through [`Self::request_reload_tab`] instead.
+    /// from what the tab holds and comes here when no tab has the file.
+    /// See [`Tab::reload_confirmed`] for what each consent buys. A caller
+    /// that knows the tab, as File → Reload, `NPPM_RELOADBUFFERID` and
+    /// `NPPM_RELOADFILE` do, goes through [`Self::request_reload_tab`]
+    /// instead.
     ///
-    /// A file no tab has is opened, for stale-watcher scenarios and a
-    /// plugin naming any path. A file still loading into a tab for the
-    /// first time is left to that load: the tab has nothing to reload yet,
-    /// and going through the open would switch to the loading tab, which a
-    /// reload request has no business doing.
+    /// A file no tab has is opened, for stale-watcher scenarios. A plugin
+    /// no longer reaches this: `NPPM_RELOADFILE` reloads only a buffer
+    /// that is open, as Notepad++'s does.
+    ///
+    /// A file still loading into a tab for the first time is left to that
+    /// load: the tab has nothing to reload yet, and going through the open
+    /// would switch to the loading tab, which a reload request has no
+    /// business doing.
     pub fn request_reload(&mut self, path: PathBuf, consent: ReloadConsent) {
         let Some(idx) = self.titled_tab_for_path(&path) else {
             if self.tab_for_path(&path).is_some() {
@@ -7573,8 +7577,8 @@ impl Shell {
         // Path comparison is by exact equality. Windows can spell
         // the same file as a long name, an 8.3 short name, or a
         // junction-routed path; all three would silently miss the
-        // reload prompt here. Plugin `NPPM_RELOADFILE` and user
-        // junction-traversal both reach this code path, and the
+        // reload prompt here. User junction-traversal reaches this
+        // code path, and the
         // canonicalize-both-sides hardening is tracked for milestone 5.
         match change {
             FileChange::Modified(path) => {
@@ -12024,33 +12028,6 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         // NPPM_* call flipped the active tab to a materialised
         // background buffer.
         let _ = self.shell.open_file(path);
-    }
-
-    fn reload_file(&mut self, path: Option<PathBuf>, with_alert: bool) {
-        let path = path.or_else(|| self.shell.active().and_then(|t| t.path.clone()));
-        let Some(path) = path else {
-            return;
-        };
-        // The same two routes `reload_buffer_id` offers, keyed on the
-        // same flag: the alert queues the prompt whose Yes is the
-        // user's consent to discard, and a silent request carries no
-        // consent at all. This used to call `confirm_reload` outright —
-        // consent with no prompt, obtainable by any plugin — under a
-        // comment claiming the reload path would prompt. It did not.
-        if with_alert {
-            let already_queued = self
-                .shell
-                .deferred_dialogs
-                .iter()
-                .any(|d| matches!(d, PendingDialog::ConfirmReload(p) if *p == path));
-            if !already_queued {
-                self.shell
-                    .deferred_dialogs
-                    .push(PendingDialog::ConfirmReload(path));
-            }
-            return;
-        }
-        self.shell.request_reload(path, ReloadConsent::Unconfirmed);
     }
 
     fn save_current_file(&mut self) -> bool {
@@ -19958,6 +19935,91 @@ mod tests {
         }
     }
 
+    /// `NPPM_RELOADFILE` with `name`, or NULL for `None`, through the real
+    /// dispatcher.
+    fn reload_named(
+        shell: &mut Shell,
+        ui: &mut FakeUi,
+        name: Option<&str>,
+        with_alert: bool,
+    ) -> Option<isize> {
+        let wide: Option<Vec<u16>> =
+            name.map(|n| n.encode_utf16().chain(std::iter::once(0)).collect());
+        let lparam = wide.as_ref().map_or(0, |w| w.as_ptr() as isize);
+        // SAFETY: NULL, or a NUL-terminated string that outlives the call.
+        unsafe {
+            shell.dispatch_plugin_message(
+                ui,
+                HostHandles::null(),
+                codepp_plugin_host::dispatch::NPPM_RELOADFILE,
+                usize::from(with_alert),
+                lparam,
+            )
+        }
+    }
+
+    /// `NPPM_RELOADFILE` reloads only an open buffer, found by its name as
+    /// `NPPM_SWITCHTOFILE` finds one, as Notepad++ 8.9.8.1's handler does
+    /// (read from its source). NULL, a file on disk that is not open and an
+    /// untitled buffer, which has no file to read, answer FALSE with or
+    /// without the alert, and leave every tab, load and dialog as it was.
+    /// Until Phase 5 Code++ reloaded the current buffer for NULL, opened a
+    /// path no tab held, and compared the path exactly.
+    #[test]
+    fn reload_file_reloads_only_an_open_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = dir.path().join("a.txt");
+        let elsewhere = dir.path().join("c.txt");
+        std::fs::write(&open, "a").unwrap();
+        std::fs::write(&elsewhere, "c").unwrap();
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        shell.open_file(open.clone());
+        land_next_load(&mut shell, &mut ui);
+        assert_eq!(tab_display_name(&shell.tabs[0]), "new 1");
+        assert_eq!(shell.active_tab, Some(1));
+
+        for with_alert in [false, true] {
+            for name in [None, Some(elsewhere.to_str().unwrap()), Some("new 1")] {
+                assert_eq!(
+                    reload_named(&mut shell, &mut ui, name, with_alert),
+                    Some(0),
+                    "{name:?} alert={with_alert}"
+                );
+                assert_eq!(shell.tabs.len(), 2, "{name:?}: no tab opened");
+                assert!(shell.first_loads.is_empty(), "{name:?}: no load issued");
+                assert!(
+                    shell.tabs.iter().all(|t| t.pending_load.is_none()),
+                    "{name:?}: a tab was reloaded"
+                );
+                assert!(shell.deferred_dialogs.is_empty(), "{name:?}: a prompt");
+                assert_eq!(shell.active_tab, Some(1));
+            }
+        }
+
+        // The open file, named in another ASCII case: reloaded silently,
+        // and with the alert through the prompt for the tab's own path.
+        let upper = open.to_str().unwrap().to_ascii_uppercase();
+        assert_eq!(
+            reload_named(&mut shell, &mut ui, Some(&upper), false),
+            Some(1)
+        );
+        assert!(shell.tabs[1].pending_load.is_some(), "no reload issued");
+        assert!(shell.tabs[0].pending_load.is_none());
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(
+            reload_named(&mut shell, &mut ui, Some(&upper), true),
+            Some(1)
+        );
+        assert!(matches!(
+            &shell.deferred_dialogs[..],
+            [PendingDialog::ConfirmReload(p)] if *p == open
+        ));
+        assert_eq!(shell.tabs.len(), 2);
+    }
+
     /// A name no shown buffer has answers FALSE and opens nothing, as in
     /// Notepad++ 8.9.8.1 (measured): a file on disk that is not open, and
     /// `new 1` while only the hidden second view holds one. Until Phase 5
@@ -22519,8 +22581,8 @@ mod tests {
 
     /// A reload asked for by path while the file is still loading into a
     /// tab for the first time is left to that load. Through the open it
-    /// switched to the loading tab, so a plugin's `NPPM_RELOADFILE` or the
-    /// reload prompt moved the tab in front.
+    /// switched to the loading tab, so the reload prompt, and until Phase 5
+    /// a plugin's `NPPM_RELOADFILE`, moved the tab in front.
     #[test]
     fn a_reload_of_a_file_still_loading_is_left_to_the_load() {
         let dir = tempfile::tempdir().unwrap();

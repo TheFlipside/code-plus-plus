@@ -1057,8 +1057,9 @@ fn full_path_answer(name: &BufferPathName) -> Option<String> {
         .map(|p| p.split('\0').next().unwrap_or_default().to_owned())
 }
 
-/// The view and position of the buffer [`NPPM_SWITCHTOFILE`] names: the
-/// first in a shown view whose full path name, as
+/// The view, position and id of the buffer [`NPPM_SWITCHTOFILE`] and
+/// [`NPPM_RELOADFILE`] name: the first in a shown view whose full path
+/// name, as
 /// [`NPPM_GETFULLPATHFROMBUFFERID`] answers it, equals `name` regardless of
 /// ASCII case. That is Notepad++ 8.9.8.1's rule, measured with a probe
 /// plugin: `ÖLFELD.TXT` names `Ölfeld.txt`, `ölfeld.txt` does not, and no
@@ -1073,20 +1074,21 @@ fn full_path_answer(name: &BufferPathName) -> Option<String> {
 /// That differs only for two shown buffers whose names match each other:
 /// Code++ can hold one file in two tabs spelled in different case, which
 /// Notepad++ cannot (read from its source).
-fn buffer_named<S: HostServices + ?Sized>(services: &S, name: &str) -> Option<(i32, i32)> {
+fn buffer_named<S: HostServices + ?Sized>(services: &S, name: &str) -> Option<(i32, i32, isize)> {
     let mut views = vec![MAIN_VIEW];
     if services.current_doc_index(SUB_VIEW) >= 0 {
         views.push(SUB_VIEW);
     }
     views.into_iter().find_map(|view| {
-        let pos = services.view_buffer_ids(view).into_iter().position(|id| {
+        let ids = services.view_buffer_ids(view);
+        let pos = ids.iter().position(|&id| {
             services
                 .buffer_path_name(id)
                 .as_ref()
                 .and_then(full_path_answer)
                 .is_some_and(|full| full.eq_ignore_ascii_case(name))
         })?;
-        Some((view, i32::try_from(pos).ok()?))
+        Some((view, i32::try_from(pos).ok()?, ids[pos]))
     })
 }
 
@@ -1174,13 +1176,6 @@ pub trait HostServices {
 
     fn set_status_bar(&mut self, section: usize, text: String);
     fn open_file(&mut self, path: PathBuf);
-    /// Reload `path` (or the current buffer when `None`) from disk.
-    /// Drives [`NPPM_RELOADFILE`]. `with_alert` is the message's
-    /// `wParam`: `true` asks the user before discarding unsaved work —
-    /// the same prompt [`Self::reload_buffer_id`] queues — and `false`
-    /// reloads without asking, which the host honours only for a
-    /// buffer holding nothing unsaved (see that method).
-    fn reload_file(&mut self, path: Option<PathBuf>, with_alert: bool);
     /// Save the active buffer in place. Drives [`NPPM_SAVECURRENTFILE`],
     /// whose answer is this: `true` if the file was written, `false` if
     /// the save was refused or failed — an untitled buffer, a file still
@@ -1263,7 +1258,9 @@ pub trait HostServices {
     fn buffer_format(&self, id: isize) -> i32;
 
     /// Reload the buffer identified by `id` from disk, blowing away
-    /// any in-memory edits that have not been saved.
+    /// any in-memory edits that have not been saved. Drives
+    /// [`NPPM_RELOADBUFFERID`], and [`NPPM_RELOADFILE`] once the
+    /// dispatcher has found the buffer its name names.
     ///
     /// `with_alert == true` means the plugin asked for the
     /// "reload and discard unsaved edits?" confirmation prompt to
@@ -2235,29 +2232,38 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         }
 
         NPPM_RELOADFILE => {
-            // wParam is a BOOL: TRUE = alert the user before the
-            // reload discards anything, FALSE = reload silently.
-            // Passed through rather than assumed: a silent request is
-            // no licence to discard unsaved work, and only the user's
-            // answer to the alert is. lParam: optional TCHAR* path.
-            // NULL = current buffer. A path that cannot be read whole —
-            // a kernel-range pointer, the empty string, one the reader
-            // refuses — answers FALSE and reloads nothing; until Phase 5
-            // it reloaded the current buffer instead, and a path past
-            // MAX_PATH_TCHARS units was cut short.
+            // wParam is a BOOL: TRUE = alert the user before the reload
+            // discards anything, FALSE = reload silently. Passed through
+            // rather than assumed: a silent request is no licence to
+            // discard unsaved work, and only the user's answer to the
+            // alert is. lParam: TCHAR* the full path name of an open
+            // buffer, found as NPPM_SWITCHTOFILE finds one
+            // (`buffer_named`), and reloaded through the
+            // NPPM_RELOADBUFFERID path; the answer is that path's.
+            //
+            // As Notepad++ 8.9.8.1's handler does (read from its source):
+            // NULL answers FALSE, and so does a name no shown buffer has,
+            // with nothing opened or reloaded. Until Phase 5 Code++
+            // reloaded the current buffer for NULL, compared the path
+            // exactly, and opened a path no tab held. An untitled buffer
+            // is found by its name and answers FALSE: it has no file to
+            // read. A name that cannot be read whole, or a kernel-range
+            // pointer, answers FALSE without a lookup.
             let with_alert = wparam != 0;
-            let path = if lparam == 0 {
-                None
-            } else {
-                // SAFETY: plugin promises lparam is a valid wide path
-                // it owns for the duration of this call.
-                let Some(path) = (unsafe { plugin_path(lparam) }) else {
-                    return Some(0);
-                };
-                Some(path)
+            if lparam <= 0 {
+                return Some(0);
+            }
+            // SAFETY: the plugin promises a NUL-terminated wide string; the
+            // read stops at the NUL and after `MAX_PLUGIN_PATH_UNITS` units.
+            let Some(name) = (unsafe { decode_whole_wide_ptr(lparam as *const u16) }) else {
+                return Some(0);
             };
-            services.reload_file(path, with_alert);
-            1
+            if let Some((_, _, id)) = buffer_named(services, &name) {
+                isize::from(services.reload_buffer_id(id, with_alert))
+            } else {
+                tracing::debug!("NPPM_RELOADFILE: no shown buffer has that name");
+                0
+            }
         }
 
         NPPM_SWITCHTOFILE => {
@@ -2281,7 +2287,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             let Some(name) = (unsafe { decode_whole_wide_ptr(lparam as *const u16) }) else {
                 return Some(0);
             };
-            if let Some((view, pos)) = buffer_named(services, &name) {
+            if let Some((view, pos, _)) = buffer_named(services, &name) {
                 isize::from(services.activate_doc(view, pos))
             } else {
                 tracing::debug!("NPPM_SWITCHTOFILE: no shown buffer has that name");
@@ -3903,7 +3909,7 @@ fn strict_utf16(units: &[u16]) -> Option<String> {
         // Reject rather than mangle: a path with a substituted
         // U+FFFD might resolve to a different file than the plugin
         // intended, and the dispatcher routes path-typed payloads
-        // straight into open_file/reload_file/save_current_as.
+        // straight into open_file/save_current_as and the like.
         tracing::warn!(
             len = units.len(),
             "plugin-supplied wide string contained invalid surrogates; rejecting",
@@ -4617,13 +4623,6 @@ mod tests {
         fn open_file(&mut self, path: PathBuf) {
             self.record(format!("open={}", path.display()));
         }
-        fn reload_file(&mut self, path: Option<PathBuf>, with_alert: bool) {
-            self.record(format!(
-                "reload={}{}",
-                path.map_or_else(|| "<current>".into(), |p| p.display().to_string()),
-                if with_alert { " alert" } else { " silent" }
-            ));
-        }
         fn save_current_file(&mut self) -> bool {
             self.record("save");
             !self.save_fails
@@ -4695,6 +4694,12 @@ mod tests {
                 .find(|(i, _)| *i == id)
                 .map(|(_, p)| p.clone())
             else {
+                // An untitled buffer is known but has no file to read:
+                // refused, and recorded so a test can tell it was asked
+                // about from one that was never found.
+                if self.untitled_names.iter().any(|(i, _)| *i == id) {
+                    self.record(format!("reload_id[{id}] untitled refused"));
+                }
                 return false;
             };
             self.record(format!(
@@ -6267,18 +6272,82 @@ mod tests {
         assert_eq!(s.calls(), vec!["menu_cmd=41006"]);
     }
 
+    /// `NPPM_RELOADFILE` with `name` and `wparam`, answering what it
+    /// returned.
+    fn reload_named(s: &mut MockServices, wparam: usize, name: &str) -> isize {
+        let p = make_wide(name);
+        unsafe { dispatch_nppm(s, NPPM_RELOADFILE, wparam, p.as_ptr() as isize) }.unwrap()
+    }
+
     #[test]
-    fn reload_with_path_and_without() {
-        let mut s = MockServices::default();
-        unsafe { dispatch_nppm(&mut s, NPPM_RELOADFILE, 1, 0) };
-        let p = make_wide("C:/x.txt");
-        unsafe { dispatch_nppm(&mut s, NPPM_RELOADFILE, 0, p.as_ptr() as isize) };
-        // The alert flag reaches the host as sent — it decides whether
-        // unsaved work may be discarded, so it cannot be assumed.
+    fn reload_file_reloads_the_open_buffer_with_that_name() {
+        // Found as NPPM_SWITCHTOFILE finds a buffer, and reloaded through
+        // the NPPM_RELOADBUFFERID path. The alert flag reaches the host as
+        // sent: it decides whether unsaved work may be discarded, so it
+        // cannot be assumed.
+        let mut s = open_tabs(&["D:/a.txt", "D:/b.txt"], &[]);
+        assert_eq!(reload_named(&mut s, 1, "D:/b.txt"), 1);
+        assert_eq!(reload_named(&mut s, 0, "d:/A.TXT"), 1);
         assert_eq!(
             s.calls(),
-            vec!["reload=<current> alert", "reload=C:/x.txt silent"]
+            vec![
+                "reload_id[2]=D:/b.txt alert=true",
+                "reload_id[1]=D:/a.txt alert=false",
+            ]
         );
+    }
+
+    #[test]
+    fn reload_file_never_opens_or_reloads_another_buffer() {
+        // Notepad++ 8.9.8.1 answers FALSE for NULL and for a name no shown
+        // buffer has, and acts on nothing (read from its source). Until
+        // Phase 5 Code++ reloaded the current buffer for NULL, compared
+        // the path exactly, and opened a path no tab held.
+        let mut s = MockServices {
+            current_buffer: 1,
+            ..open_tabs(&["D:\\work\\a.txt"], &["new 1"])
+        };
+        // NULL, with the current buffer a file that could be reloaded.
+        for wparam in [0, 1] {
+            assert_eq!(
+                unsafe { dispatch_nppm(&mut s, NPPM_RELOADFILE, wparam, 0) },
+                Some(0)
+            );
+        }
+        for other in [
+            "D:/c.txt",
+            "D:/work/a.txt",
+            "a.txt",
+            "D:\\work\\a.txt ",
+            "D:\\work\\\u{E4}.txt",
+            "",
+        ] {
+            assert_eq!(reload_named(&mut s, 0, other), 0, "{other:?}");
+        }
+        assert!(s.calls().is_empty(), "{:?}", s.calls());
+    }
+
+    #[test]
+    fn reload_file_answers_false_for_an_untitled_buffer() {
+        // Found by its name, but with no file to read: the reload path's
+        // FALSE, and nothing opened.
+        let mut s = open_tabs(&[], &["new 1"]);
+        assert_eq!(reload_named(&mut s, 0, "NEW 1"), 0);
+        assert_eq!(s.calls(), vec!["reload_id[1] untitled refused"]);
+    }
+
+    #[test]
+    fn reload_file_searches_only_a_shown_second_view() {
+        // Code++'s second view is always hidden; a name only it holds is
+        // no buffer to reload. Shown, it is searched after the main view.
+        let mut s = MockServices::default();
+        s.buffer_paths.push((9, PathBuf::from("D:/side.txt")));
+        s.view_ids[1].push(9);
+        assert_eq!(reload_named(&mut s, 0, "D:/side.txt"), 0);
+        assert!(s.calls().is_empty(), "{:?}", s.calls());
+        s.second_view_shown = true;
+        assert_eq!(reload_named(&mut s, 0, "D:/side.txt"), 1);
+        assert_eq!(s.calls(), vec!["reload_id[9]=D:/side.txt alert=false"]);
     }
 
     /// `NPPM_SWITCHTOFILE` with `name`, answering what it returned.
@@ -8430,7 +8499,13 @@ mod tests {
                 format!("save_as={path} copy=true"),
             ),
             (NPPM_SAVEFILE, 0, format!("save_file[{path}=true]")),
-            (NPPM_RELOADFILE, 0, format!("reload={path} silent")),
+            // Buffer 7, which `path_messages_read_a_long_path_whole`
+            // opens at `path`: NPPM_RELOADFILE reloads only an open one.
+            (
+                NPPM_RELOADFILE,
+                0,
+                format!("reload_id[7]={path} alert=false"),
+            ),
             (NPPM_LOADSESSION, 0, format!("load_session={path}")),
             (
                 NPPM_SAVECURRENTSESSION,
@@ -8454,6 +8529,7 @@ mod tests {
                 buffer_paths: vec![(7, PathBuf::from(&path))],
                 ..Default::default()
             };
+            s.view_ids[0].push(7);
             for (msg, w, call) in path_message_calls(&path) {
                 let r = unsafe { dispatch_nppm(&mut s, msg, w, wide.as_ptr() as isize) };
                 assert_eq!(r, Some(1), "message {msg}, {len} units");
