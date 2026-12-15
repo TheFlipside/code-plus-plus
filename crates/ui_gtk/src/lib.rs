@@ -307,8 +307,11 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     // SCN_MODIFIED branch of `connect_sci_notify`.
     seed_horizontal_scroll(&editor);
 
-    let perf = Rc::new(perf);
-    connect_perf_probes(&sci_widget, &perf);
+    // Before any other handler of the editor's notifications, so that it
+    // runs first.
+    connect_sci_relay(&sci_widget);
+
+    let perf = connect_perf_probes(&sci_widget, perf);
 
     let st = Rc::new(RefCell::new(GtkUiState {
         window: window.clone(),
@@ -499,6 +502,24 @@ fn connect_session_persistence(window: &gtk::Window) {
         crate::at_callback_boundary("lib:autosave:timeout", glib::ControlFlow::Continue, || {
             save_session_now();
             glib::ControlFlow::Continue
+        })
+    });
+}
+
+/// Pass the editor's notifications on to the loaded plugins
+/// (`plugin::relay_sci_notification`).
+///
+/// GTK runs a signal's handlers in the order they were connected, so
+/// [`run`] calls this before it connects any other `sci-notify` handler:
+/// plugins are told of a notification before the host acts on it, as in
+/// Notepad++, and before the `--perf` probe closes a keystroke's
+/// interval at `SCN_PAINTED`, so that the interval takes in the
+/// plugins' handlers, as it does on the other two backends.
+fn connect_sci_relay(sci_widget: &gtk::Widget) {
+    sci_widget.connect_local("sci-notify", false, |values| {
+        crate::at_callback_boundary("lib:sci_notify:plugins", None, || {
+            plugin::relay_sci_notification(values);
+            None
         })
     });
 }
@@ -862,8 +883,11 @@ pub(crate) fn deliver_queued() {
 ///
 /// `Propagation::Proceed` on the key handler: it observes, it must
 /// never swallow an event.
-fn connect_perf_probes(sci_widget: &gtk::Widget, perf: &Rc<Perf>) {
-    let perf_key = Rc::clone(perf);
+///
+/// Returns the clock, shared with the handlers, for `run` to report from.
+fn connect_perf_probes(sci_widget: &gtk::Widget, perf: Perf) -> Rc<Perf> {
+    let perf = Rc::new(perf);
+    let perf_key = Rc::clone(&perf);
     sci_widget.connect_key_press_event(move |_, ev| {
         crate::at_callback_boundary(
             "lib:sci_widget:key_press_event",
@@ -889,7 +913,7 @@ fn connect_perf_probes(sci_widget: &gtk::Widget, perf: &Rc<Perf>) {
     // early. `SCN_PAINTED` fires when painting is actually done, and
     // is the same notification `ui_win32` uses — so the two platforms
     // now measure the same span rather than approximately the same one.
-    let perf_notify = Rc::clone(perf);
+    let perf_notify = Rc::clone(&perf);
     sci_widget.connect_local("sci-notify", false, move |values| {
         crate::at_callback_boundary("lib:sci_notify:perf", None, || {
             match notification_code(values) {
@@ -910,6 +934,7 @@ fn connect_perf_probes(sci_widget: &gtk::Widget, perf: &Rc<Perf>) {
             None
         })
     });
+    perf
 }
 
 /// Pull the notification code out of a `sci-notify` emission.

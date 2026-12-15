@@ -28,8 +28,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use codepp_plugin_host::{
-    dispatch_nppm, execute_load, is_plugin_cmd_id, LoadNotifications, Notification, NotifyTargets,
-    NppData, PluginCommand, PluginHost,
+    dispatch_nppm, execute_load, is_plugin_cmd_id, sci_relay, LoadNotifications, Notification,
+    NotifyTargets, NppData, PluginCommand, PluginHost,
 };
 use codepp_scintilla_sys::{
     Scintilla_RegisterClasses, SCI_ADDSELECTION, SCI_GETLENGTH, SCI_GETTEXT, SCI_SELECTALL,
@@ -45,9 +45,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetMenuState, GetMessageW, GetWindowLongPtrW, MoveWindow,
     PeekMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetMenu, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, CW_USEDEFAULT, GWLP_WNDPROC, HMENU, MF_BYCOMMAND, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_QUIT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_HSCROLL,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_NOTIFY, WM_QUIT, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN,
+    WS_HSCROLL, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::capture;
@@ -407,6 +407,7 @@ pub fn run(options: &Options) -> Run {
     settle(SETTLE);
 
     run_commands(options, &staged, sci[0], &steps, &mut report);
+    type_text(&options.typed, sci[0], &steps);
     if options.interactive {
         interact(npp);
     }
@@ -498,6 +499,33 @@ fn run_commands(
         unsafe { found.command.run() };
         settle(SETTLE);
     }
+}
+
+/// Type `--type`'s text into `view`: a `WM_CHAR` for each UTF-16 unit,
+/// sent as the message loop hands a typed character on. Scintilla
+/// inserts each at the caret and notifies `SCN_CHARADDED`, which
+/// `SCI_ADDTEXT` and its siblings do not, and the notifications reach the
+/// plugins from inside the send, the harness being free.
+fn type_text(text: &str, view: HWND, steps: &Steps<'_>) {
+    if text.is_empty() {
+        return;
+    }
+    steps.enter(format!("typing {text:?}"), true);
+    for unit in text.encode_utf16() {
+        // SAFETY: a character message to this thread's own control; no
+        // pointer travels in it. Not through `sci_send`: this is the
+        // user's typing, not the harness's own setup of the view.
+        unsafe {
+            SendMessageW(
+                view,
+                WM_CHAR,
+                Some(WPARAM(usize::from(unit))),
+                Some(LPARAM(1)),
+            );
+        }
+        flush_sci_notifications();
+    }
+    settle(SETTLE);
 }
 
 /// Make the selection `--select-all`, `--select` or `--select-rect`
@@ -696,6 +724,10 @@ fn on_host_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
             unsafe { dispatch_nppm(&mut bridge, msg, wparam.0, lparam.0) }
         });
         if let Some(result) = answered {
+            // What the message did to a view, Scintilla notified inside
+            // the borrow above. Those notifications go to the plugins
+            // now, before the plugin's `SendMessage` returns.
+            flush_sci_notifications();
             return Some(result.unwrap_or(0));
         }
         // Re-entered from plugin code the harness called while borrowed
@@ -704,6 +736,25 @@ fn on_host_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         return Some(0);
     }
     match msg {
+        WM_NOTIFY => {
+            // A view's own notification, passed on to the plugins as the
+            // editor passes it on: at once when the harness is not
+            // borrowed, so that a plugin's `NPPM_*` from its handler is
+            // answered, and from the queue otherwise.
+            //
+            // SAFETY: only a notification whose code is in Scintilla's
+            // block is read past its header, and one that is comes from
+            // a Scintilla, whose `WM_NOTIFY` carries a pointer to an
+            // `SCNotification` that is valid for the call.
+            unsafe {
+                sci_relay::relay(
+                    lparam.0 as *const codepp_plugin_host::SCNotification,
+                    None,
+                    harness_is_free(),
+                );
+            }
+            None
+        }
         WM_COMMAND => {
             let id = i32::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
             if !is_plugin_cmd_id(id) {
@@ -755,6 +806,19 @@ fn on_host_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
     }
 }
 
+/// Whether nothing on the stack has the harness borrowed.
+fn harness_is_free() -> bool {
+    STATE.with(|cell| cell.try_borrow_mut().is_ok())
+}
+
+/// Deliver the Scintilla notifications that waited for the harness to be
+/// free, if it is.
+fn flush_sci_notifications() {
+    if harness_is_free() {
+        sci_relay::flush();
+    }
+}
+
 /// The counting subclass of both Scintilla views.
 unsafe extern "system" fn sci_proc(
     hwnd: HWND,
@@ -780,8 +844,20 @@ unsafe extern "system" fn sci_proc(
 }
 
 /// Send a Scintilla message on the harness's own behalf, so it is not
-/// counted as a plugin's.
+/// counted as a plugin's, and as setup: what it makes Scintilla notify
+/// is not passed on to the plugins.
 pub(crate) fn sci_send(view: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    // The harness's own setup of a view, its `--text` and its selections,
+    // is no edit a plugin should hear of, as a file being loaded is none
+    // in the editor.
+    let _plumbing = codepp_editor::HostPlumbing::enter();
+    sci_send_heard(view, msg, wparam, lparam)
+}
+
+/// Send a Scintilla message on the harness's own behalf, so it is not
+/// counted as a plugin's, for what the editor does to the buffer in
+/// front where plugins hear of it: a save's save point.
+pub(crate) fn sci_send_heard(view: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
     let was = HARNESS_SENDING.replace(true);
     // SAFETY: `view` is one of this thread's Scintilla views, and any
     // pointer in `lparam` is the caller's, live for the call.
@@ -830,6 +906,8 @@ fn settle(duration: Duration) {
             let _ = TranslateMessage(&raw const msg);
             DispatchMessageW(&raw const msg);
         }
+        // Whatever Scintilla notified while the harness was borrowed.
+        flush_sci_notifications();
     }
 }
 

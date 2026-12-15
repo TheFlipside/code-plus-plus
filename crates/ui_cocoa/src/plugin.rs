@@ -500,6 +500,11 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // `NPPM_DMMSHOW` / `NPPM_DMMVIEWOTHERTAB` focus their panel once it
     // is on screen, as Notepad++ does; see `dock::request_panel_focus`.
     crate::dock::apply_requested_panel_focus();
+    // What the dispatch did to the editor, an EOL conversion say,
+    // Scintilla notified inside the borrow above, where no plugin could
+    // be told. Those notifications waited, and go out now, before the
+    // plugin's message returns.
+    flush_sci_notifications();
     // `Some` means the dispatch ran on the main thread with the borrow
     // now dropped, so a prompt it queued — the export Save-As, or
     // `NPPM_RELOADBUFFERID`'s reload confirmation — can be presented
@@ -507,6 +512,129 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // Notepad++ shows the same prompts.
     crate::present_deferred_dialogs();
     routed
+}
+
+// --- Scintilla's notifications, passed on to plugins ------------------------------
+//
+// The engine is `codepp_plugin_host::sci_relay`, shared with the other
+// backends. What this backend supplies is whether the host is free when
+// Scintilla notifies: whether nothing on the stack has the window's state
+// borrowed, so that a plugin's `NPPM_*` from its handler is answered. It
+// is when the notification comes from the user's typing or from a
+// plugin's own `SCI_*` message. It is not when a host command raised it
+// from inside `with_state`: then the engine queues a copy, and the queue
+// is delivered once the main run loop is back in its default mode, or as
+// the NPPM dispatch that caused it ends.
+
+thread_local! {
+    /// Set while a block is queued to deliver the notifications that
+    /// waited.
+    static SCI_FLUSH_QUEUED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Pass a notification of the main editor's on to the loaded plugins: at
+/// once if the host is free, through the queue if not. Called first in
+/// the editor's notification callback, so plugins hear before the host
+/// acts.
+///
+/// `nmhdr.hwndFrom` is replaced by the view's handle, which is what
+/// plugins know the editor by: Scintilla's Cocoa backend puts an object
+/// of its own there.
+///
+/// # Safety
+///
+/// `notification` is the `SCNotification` Scintilla passed its
+/// notification callback, live for the call.
+pub(crate) unsafe fn relay_sci_notification(notification: *const SCNotification) {
+    use codepp_plugin_host::sci_relay;
+    if !sci_relay::is_active() || crate::quitting() {
+        return;
+    }
+    let view = VALID_SCI.load(Ordering::Acquire);
+    let free = crate::state::state_is_free();
+    // SAFETY: the caller's contract is the engine's.
+    let relayed =
+        unsafe { sci_relay::relay(notification, (!view.is_null()).then_some(view), free) };
+    if relayed == sci_relay::Relayed::Queued {
+        // One a handler raised while the queue is being delivered is
+        // delivered by that same delivery; the one scheduled here is for
+        // what it leaves at its budget, and waits for the timer.
+        schedule_sci_flush(sci_relay::is_flushing());
+    }
+}
+
+/// Deliver the Scintilla notifications that waited for the host to be
+/// free, if it is now. If it is not, try again shortly.
+pub(crate) fn flush_sci_notifications() {
+    use codepp_plugin_host::sci_relay;
+    if !sci_relay::has_queued() || crate::quitting() {
+        return;
+    }
+    if !crate::state::state_is_free() {
+        schedule_sci_flush(true);
+        return;
+    }
+    sci_relay::flush();
+}
+
+/// How long a delivery that found the state borrowed waits before it
+/// tries again, in seconds. Not at once: the state is borrowed there
+/// only while a run loop runs below the borrow, and a block queued for
+/// the next turn of such a loop would be run by it at once, every turn.
+const SCI_FLUSH_RETRY_SECS: f64 = 0.05;
+
+/// Have [`flush_sci_notifications`] run once the main run loop is back in
+/// its default mode, as `dock::schedule_plugin_panel_sweep` queues its
+/// sweep and for the same reason: not inside a modal, a menu's tracking
+/// or a drag. When `later`, from a timer in that mode
+/// ([`SCI_FLUSH_RETRY_SECS`]), as `scheme::schedule` queues its retry.
+/// One delivery is scheduled at a time, so a notification queued while
+/// that timer is pending waits for it, up to those 50 ms, where it would
+/// otherwise have waited for the run loop's next turn; the end of an
+/// `NPPM_*` dispatch delivers what waits whatever is scheduled.
+fn schedule_sci_flush(later: bool) {
+    if SCI_FLUSH_QUEUED.with(|queued| queued.replace(true)) {
+        return;
+    }
+    if later {
+        let block =
+            block2::RcBlock::new(|_timer: core::ptr::NonNull<objc2_foundation::NSTimer>| {
+                crate::at_callback_boundary("plugin:sci_flush:later", (), sci_flush_tick);
+            });
+        // SAFETY: on the main thread, where every caller is; the block
+        // captures nothing. The extern static is AppKit's, initialised
+        // before any code of ours runs.
+        unsafe {
+            let timer = objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(
+                SCI_FLUSH_RETRY_SECS,
+                false,
+                &block,
+            );
+            objc2_foundation::NSRunLoop::mainRunLoop()
+                .addTimer_forMode(&timer, objc2_foundation::NSDefaultRunLoopMode);
+        }
+        return;
+    }
+    let block = block2::RcBlock::new(|| {
+        crate::at_callback_boundary("plugin:sci_flush", (), sci_flush_tick);
+    });
+    // SAFETY: an extern static AppKit initialises before any code of ours
+    // runs, read on the main thread.
+    let default_mode: &NSString = unsafe { objc2_foundation::NSDefaultRunLoopMode };
+    let modes = objc2_foundation::NSArray::from_slice(&[default_mode]);
+    // SAFETY: the block is queued on the main run loop from the main
+    // thread, so it runs there, and it captures nothing.
+    unsafe {
+        objc2_foundation::NSRunLoop::mainRunLoop().performInModes_block(&modes, &block);
+    }
+}
+
+/// What the block or timer [`schedule_sci_flush`] queued does, once.
+fn sci_flush_tick() {
+    // Cleared first, so that a notification queued while plugins are told
+    // schedules a delivery of its own.
+    SCI_FLUSH_QUEUED.with(|queued| queued.set(false));
+    flush_sci_notifications();
 }
 
 // --- plugin dock panels ------------------------------------------------------------
@@ -3797,6 +3925,10 @@ pub(crate) fn deliver_notifications() {
     }) else {
         return;
     };
+    // What Scintilla notified during the work these notifications are
+    // about was raised first, and is delivered first: a save's
+    // `SCN_SAVEPOINTREACHED` before its `NPPN_FILESAVED`, as in Notepad++.
+    flush_sci_notifications();
     if notes.is_empty() || targets.is_empty() {
         return;
     }
@@ -4223,5 +4355,159 @@ mod focus_return_guard {
             "focus must go back as the last step of the restore slot, outside \
              the restore's panic boundary"
         );
+    }
+}
+
+#[cfg(test)]
+mod sci_relay_guards {
+    //! Where Scintilla's notifications reach plugins on this backend
+    //! (`relay_sci_notification`). Each placement compiles the other way
+    //! too, and what goes wrong then needs a real plugin to show: a
+    //! plugin told while the state is borrowed has its every `NPPM_*`
+    //! declined, and one told after the host has acted hears a
+    //! notification the host already answered.
+
+    /// The body of `fn name`, comments and whitespace removed.
+    fn squashed(src: &str, name: &str) -> String {
+        let sig = format!("fn {name}(");
+        let start = src.find(&sig).unwrap_or_else(|| panic!("no fn {name}"));
+        let open = src[start..].find('{').expect("no body") + start;
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in src[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.unwrap_or_else(|| panic!("unterminated body for {name}"));
+        code_only(&src[open..=end])
+    }
+
+    /// `text` without its line comments and whitespace.
+    fn code_only(text: &str) -> String {
+        text.lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<String>()
+            .split_whitespace()
+            .collect()
+    }
+
+    /// The source up to its first test module.
+    fn production(src: &str) -> &str {
+        src.find("#[cfg(test)]").map_or(src, |i| &src[..i])
+    }
+
+    /// The relay is called before the notification callback acts on
+    /// anything, and from nowhere else.
+    #[test]
+    fn plugins_are_told_before_the_host_acts() {
+        let lib = production(include_str!("lib.rs"));
+        let body = squashed(lib, "on_sci_notify_inner");
+        let relay = body
+            .find(
+                "unsafe{plugin::relay_sci_notification(lparamas*constcodepp_plugin_host::SCNotification)};",
+            )
+            .expect("the notification callback no longer passes notifications on");
+        let acts = body.find("matchcode{").expect("no match on the code");
+        assert!(relay < acts, "plugins are told after the host has acted");
+        let all = code_only(lib) + &code_only(production(include_str!("plugin.rs")));
+        assert_eq!(
+            all.matches("relay_sci_notification(").count(),
+            2,
+            "notifications are passed on from somewhere besides that callback"
+        );
+    }
+
+    /// A plugin is told at once only while nothing has the state
+    /// borrowed, never once the quit has begun, and what is queued is
+    /// delivered only while the state is free.
+    #[test]
+    fn a_plugin_is_told_only_while_the_state_is_free() {
+        let src = production(include_str!("plugin.rs"));
+        assert_eq!(
+            squashed(src, "relay_sci_notification"),
+            "{usecodepp_plugin_host::sci_relay;if!sci_relay::is_active()||crate::quitting(){return;}\
+             letview=VALID_SCI.load(Ordering::Acquire);letfree=crate::state::state_is_free();\
+             letrelayed=unsafe{sci_relay::relay(notification,(!view.is_null()).then_some(view),free)};\
+             ifrelayed==sci_relay::Relayed::Queued{schedule_sci_flush(sci_relay::is_flushing());}}"
+        );
+        assert_eq!(
+            squashed(src, "flush_sci_notifications"),
+            "{usecodepp_plugin_host::sci_relay;if!sci_relay::has_queued()||crate::quitting(){return;}\
+             if!crate::state::state_is_free(){schedule_sci_flush(true);return;}sci_relay::flush();}"
+        );
+        let code = code_only(src);
+        assert_eq!(
+            code.matches("sci_relay::flush()").count(),
+            1,
+            "the queue is delivered from somewhere that does not ask whether the state is free"
+        );
+        assert_eq!(code.matches("sci_relay::relay(").count(), 1);
+        // The queued delivery waits for the run loop's default mode: not
+        // inside a modal, a menu's tracking or a drag.
+        // And one that found the state borrowed, for a timer there, not
+        // for the loop's next turn.
+        let schedule = squashed(src, "schedule_sci_flush");
+        let at = |needle: &str| {
+            schedule
+                .find(needle)
+                .unwrap_or_else(|| panic!("`schedule_sci_flush` no longer has `{needle}`"))
+        };
+        let later = at("iflater{");
+        let timer =
+            at("NSTimer::timerWithTimeInterval_repeats_block(SCI_FLUSH_RETRY_SECS,false,&block");
+        let armed =
+            at(".addTimer_forMode(&timer,objc2_foundation::NSDefaultRunLoopMode);}return;}");
+        let block = at("performInModes_block(&modes,&block)");
+        assert!(
+            later < timer && timer < armed && armed < block,
+            "a delivery that found the state borrowed no longer waits for a timer"
+        );
+        assert_eq!(schedule.matches("sci_flush_tick").count(), 2);
+        assert_eq!(schedule.matches("NSDefaultRunLoopMode").count(), 2);
+        // What "free" means: the state is installed and not borrowed.
+        assert_eq!(
+            squashed(production(include_str!("state.rs")), "state_is_free"),
+            "{STATE.with(|s|s.borrow().clone()).is_some_and(|state|state.try_borrow_mut().is_ok())}"
+        );
+        // The tick lowers its flag before it delivers, so a notification
+        // queued while plugins are told schedules a delivery of its own.
+        assert_eq!(
+            squashed(src, "sci_flush_tick"),
+            "{SCI_FLUSH_QUEUED.with(|queued|queued.set(false));flush_sci_notifications();}"
+        );
+    }
+
+    /// What a plugin's own message did to the editor is delivered before
+    /// that message returns, and what a host command did, before the
+    /// `NPPN_*` the command queued.
+    #[test]
+    fn what_waited_is_delivered_as_a_dispatch_ends_and_before_the_hosts_queue() {
+        let src = production(include_str!("plugin.rs"));
+        let dispatch = squashed(src, "dispatch_nppm");
+        assert!(
+            dispatch.ends_with(
+                "crate::dock::apply_requested_panel_focus();flush_sci_notifications();\
+                 crate::present_deferred_dialogs();routed}"
+            ),
+            "`dispatch_nppm` no longer delivers what its dispatch left waiting"
+        );
+        let deliver = squashed(src, "deliver_notifications");
+        let borrow = deliver.find("with_state(").expect("no state read");
+        let flush = deliver
+            .find("flush_sci_notifications();")
+            .expect("queued Scintilla notifications are no longer delivered first");
+        let empty = deliver
+            .find("ifnotes.is_empty()||targets.is_empty(){return;}")
+            .expect("no early return");
+        assert!(borrow < flush && flush < empty);
     }
 }

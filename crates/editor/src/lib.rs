@@ -70,6 +70,9 @@ pub mod theme;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod udl_paint;
 
+pub mod plumbing;
+pub use plumbing::{host_plumbing, HostPlumbing};
+
 use core::ffi::c_void;
 
 use codepp_core::{Ending, Eol, ViewPosition, MAX_KEPT_FOLDS};
@@ -1563,7 +1566,13 @@ impl EditorHandle {
     /// steps and leaves the change history as it is, so a reload would also
     /// keep the marks of edits the reload has just discarded. The reset
     /// comes after it, since tracking starts only with nothing to undo.
+    ///
+    /// None of it is an edit anybody made, so it runs as the host's own
+    /// bookkeeping ([`HostPlumbing`]): no plugin is told of the
+    /// `SCN_MODIFIED` and `SCN_SAVEPOINTREACHED` it raises, as none is in
+    /// Notepad++, which loads a file into a view of its own.
     pub fn set_loaded_text(&self, text: &str) {
+        let _plumbing = HostPlumbing::enter();
         // `SCI_SETTEXT` reads a NUL-terminated string; the buffer outlives
         // the synchronous call.
         let mut bytes = Vec::with_capacity(text.len() + 1);

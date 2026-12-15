@@ -254,11 +254,10 @@ typedef struct sessionInfo_ {
  *     (Notepad++ 8.9.8.1, measured, makes the same child, 100 by
  *     100), which goes with the main window at exit unless the
  *     plugin destroys it first. Its notifications go to the main
- *     window, which acts on none of them and does not pass them
- *     on: Notepad++ hands them to every plugin's beNotified
- *     (measured), Code++ to nobody, so drive such a control
- *     through SCI_* or give it a parent of your own (SetParent)
- *     whose window procedure hears it. On macOS and Linux, where
+ *     window, which passes them on to every plugin's beNotified
+ *     with nmhdr.hwndFrom the control, as Notepad++ does
+ *     (measured; PluginInterface.h has the contract). Until
+ *     Phase 5 Code++ passed them to nobody. On macOS and Linux, where
  *     the npp handle is no window, NULL makes a view or widget
  *     in no window or container, as described below. Until
  *     Phase 5 a NULL lParam answered 0 on every platform. A
@@ -1118,6 +1117,26 @@ typedef struct NppDarkModeColors_ {
  *             returns 7 for 0x0B and 4 for 0x0C on a dialog, 0 for
  *             a NULL HWND. */
 #define NPPM_DARKMODESUBCLASSANDTHEME     (NPPMSG + 112)
+
+/* v3: BOOL NPPM_ADDSCNMODIFIEDFLAGS(0, unsigned long flags).
+ *     Of Scintilla's SCN_MODIFIED notifications, beNotified() is
+ *     given only those whose modificationType has one of
+ *       SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT | SC_PERFORMED_UNDO |
+ *       SC_PERFORMED_REDO | SC_MOD_CHANGEINDICATOR
+ *     which is what Notepad++ itself asks Scintilla for. This message
+ *     adds `flags` (SC_MOD_* and SC_PERFORMED_* bits, in lParam) to
+ *     that set, for every plugin and for the rest of the session;
+ *     nothing takes a flag away again. Send it once, from NPPN_READY
+ *     or when the plugin first needs them. wParam is not read. Returns
+ *     TRUE. Measured against Notepad++ 8.9.9.1: no SC_MOD_BEFOREINSERT
+ *     notification arrives before the message is sent, and one
+ *     precedes every insertion after it. Notepad++ widens Scintilla's
+ *     own event mask (SCI_SETMODEVENTMASK) for its two views (read
+ *     from its source, as is its default mask above); Code++ leaves
+ *     Scintilla's mask alone and filters what it passes on, so
+ *     SCI_GETMODEVENTMASK does not show the flags. Until Phase 5
+ *     Code++ did not handle the message, and returned 0. */
+#define NPPM_ADDSCNMODIFIEDFLAGS          (NPPMSG + 117)
 
 /* v3: the directory the host keeps its own settings in. Contract as
  *     NPPM_GETPLUGINHOMEPATH. Code++ answers its configuration

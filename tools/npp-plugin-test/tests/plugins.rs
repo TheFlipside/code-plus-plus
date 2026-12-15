@@ -171,6 +171,52 @@ fn example_hello_loads_and_its_command_reaches_the_real_scintilla() {
     assert!(out.lines("declined: ").is_empty(), "{}", out.shown());
 }
 
+/// Scintilla's own notifications reach a plugin's `beNotified`: with its
+/// "Close Brackets While Typing" ticked, example-hello answers the
+/// `SCN_CHARADDED` of a typed opening bracket with the closing one, by a
+/// `SCI_INSERTTEXT` it sends from inside the notification, and leaves
+/// the caret between the two.
+#[test]
+fn example_hello_closes_a_typed_bracket_from_scn_charadded() {
+    let Some(dll) = in_tree("example_hello") else {
+        return;
+    };
+    let typed = |commands: &[&str]| {
+        let mut args: Vec<&OsStr> = vec![OsStr::new("--text"), OsStr::new("")];
+        for command in commands {
+            args.push(OsStr::new("--run"));
+            args.push(OsStr::new(command));
+        }
+        args.extend([OsStr::new("--type"), OsStr::new("f(x[\""), dll.as_os_str()]);
+        run(&args)
+    };
+
+    let out = typed(&["Close Brackets While Typing"]);
+    out.assert_pass();
+    assert!(out.has("buffer: \"f(x[\\\"\\\"])\""), "{}", out.shown());
+    // One insertion for each of the three characters that open something,
+    // and none for the two that do not.
+    assert!(out.has("sci: SCI_INSERTTEXT x3"), "{}", out.shown());
+    assert!(out.lines("unhandled: ").is_empty(), "{}", out.shown());
+    assert!(out.lines("declined: ").is_empty(), "{}", out.shown());
+
+    // Unticked, which is how it starts, and ticked and unticked again,
+    // the plugin leaves the typing as it is.
+    for commands in [
+        &[][..],
+        &["Close Brackets While Typing", "Close Brackets While Typing"],
+    ] {
+        let out = typed(commands);
+        out.assert_pass();
+        assert!(out.has("buffer: \"f(x[\\\"\""), "{}", out.shown());
+        assert!(
+            out.lines("sci: SCI_INSERTTEXT").is_empty(),
+            "{}",
+            out.shown()
+        );
+    }
+}
+
 #[test]
 fn cppmimetools_encodes_base64_and_decodes_it_back() {
     let Some(dll) = in_tree("cppmimetools") else {

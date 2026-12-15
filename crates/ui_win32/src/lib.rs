@@ -103,6 +103,7 @@ mod preferences;
 mod print;
 mod print_preview;
 mod scheme;
+mod sci_relay;
 mod tab_menu;
 mod toolbar;
 mod udl_editor;
@@ -3944,6 +3945,10 @@ impl UiPlatform for Win32Ui {
         // the active tab's caret and scroll get reset to (0, 0)
         // every auto-save tick.
         let view = self.editor.save_view();
+        // Another tab's document is in the view from here until the swap
+        // back: what Scintilla notifies meanwhile is not about the buffer
+        // plugins know as the current one, and is not passed on to them.
+        let _plumbing = codepp_editor::HostPlumbing::enter();
         // Own a reference on the document being left: a document only the
         // view still holds would be freed by the swap and re-bound dangling.
         if prior_doc != 0 {
@@ -3981,6 +3986,10 @@ impl UiPlatform for Win32Ui {
         // `SCI_SETDOCPOINTER` clears the selection, including the swap
         // back, so the active tab's caret and scroll must be restored.
         let view = self.editor.save_view();
+        // Another tab's document is in the view from here until the swap
+        // back: what Scintilla notifies meanwhile is not about the buffer
+        // plugins know as the current one, and is not passed on to them.
+        let _plumbing = codepp_editor::HostPlumbing::enter();
         if prior_doc != 0 {
             self.editor
                 .send(codepp_scintilla_sys::SCI_ADDREFDOCUMENT, 0, prior_doc);
@@ -4009,6 +4018,10 @@ impl UiPlatform for Win32Ui {
         }
         // Same view-snapshot dance as `capture_text_from_doc`.
         let view = self.editor.save_view();
+        // Another tab's document is in the view from here until the swap
+        // back: what Scintilla notifies meanwhile is not about the buffer
+        // plugins know as the current one, and is not passed on to them.
+        let _plumbing = codepp_editor::HostPlumbing::enter();
         if prior_doc != 0 {
             self.editor
                 .send(codepp_scintilla_sys::SCI_ADDREFDOCUMENT, 0, prior_doc);
@@ -4071,6 +4084,10 @@ impl UiPlatform for Win32Ui {
         // `SCI_SETDOCPOINTER` clears the selection, including the swap
         // back, so the active tab's caret and scroll must be restored.
         let view = self.editor.save_view();
+        // Another tab's document is in the view from here until the swap
+        // back: what Scintilla notifies meanwhile is not about the buffer
+        // plugins know as the current one, and is not passed on to them.
+        let _plumbing = codepp_editor::HostPlumbing::enter();
         if prior_doc != 0 {
             self.editor
                 .send(codepp_scintilla_sys::SCI_ADDREFDOCUMENT, 0, prior_doc);
@@ -4851,6 +4868,10 @@ unsafe fn fire_queued_notifications(hwnd: HWND) {
 /// the shutdown pair, with the quit already begun, where a modal would
 /// run a nested pump on a window about to go.
 ///
+/// The Scintilla notifications that waited go first, whether or not the
+/// host has anything of its own queued, except once the quit has begun
+/// (`sci_relay::flush_before_delivery`).
+///
 /// # Safety
 ///
 /// Caller must invoke from the UI thread that owns `hwnd`, with no
@@ -4865,6 +4886,9 @@ unsafe fn deliver_queued_notifications(hwnd: HWND) {
         return;
     };
     // No borrow held below this point.
+    // What Scintilla notified during the work these notifications are
+    // about was raised first, and is delivered first.
+    sci_relay::flush_before_delivery();
     if notifications.is_empty() || targets.is_empty() {
         return;
     }
@@ -4872,6 +4896,7 @@ unsafe fn deliver_queued_notifications(hwnd: HWND) {
     // from inside it, and its saves are counted together
     // (`QueueDeliveryUnderWay`).
     let _delivery = codepp_shell::QueueDeliveryUnderWay::enter();
+    sci_relay::claim_borrow_free();
     for notification in &notifications {
         targets.deliver(notification, hwnd.0);
     }
@@ -4929,6 +4954,7 @@ unsafe fn save_announced(
     // Not once the quit has begun: the plugins have heard, or are
     // hearing, that the host is shutting down. The save itself goes on.
     if !quitting() {
+        sci_relay::claim_borrow_free();
         announced.deliver(hwnd.0);
     }
     // SAFETY: caller's contract; the delivery's borrows have all ended.
@@ -5608,6 +5634,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
     // shutdown handler's own loop must not announce itself to plugins
     // that have heard `NPPN_SHUTDOWN`. The close itself goes on.
     if !quitting() {
+        sci_relay::claim_borrow_free();
         announced.deliver(hwnd.0);
     }
 
@@ -16217,6 +16244,11 @@ unsafe fn apply_fif_in_buffer_replace(
     let mut total_replacements = 0usize;
 
     for doc in &candidates {
+        // A replacement in the document the view was showing is an edit
+        // of the current buffer, which plugins are told of. One in any
+        // other tab's document is not theirs to hear: the view shows it
+        // only for this iteration.
+        let _plumbing = (*doc != original_doc).then(codepp_editor::HostPlumbing::enter);
         // Bind the candidate document to the single Scintilla view.
         // Direct-call: the function pointer on `editor` was captured
         // from this same view, so it operates on whichever document
@@ -19699,6 +19731,12 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
                             )
                         },
                     );
+                    // Nothing of the host's is borrowed from here to the
+                    // end of the iteration but what the dispatched
+                    // procedures borrow themselves: a Scintilla
+                    // notification that arrives with nothing borrowed
+                    // since is passed on to plugins at once.
+                    sci_relay::certify_top_level();
                     let mut handled = false;
                     if let Some(dlg) = dlg_handle {
                         if IsWindow(Some(dlg)).as_bool()
@@ -19780,10 +19818,15 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
                                 .retain(|h| !dead_hwnds.iter().any(|d| d.0 == h.0));
                         }
                     }
+                    // Again: the eviction above may have borrowed.
+                    sci_relay::certify_top_level();
                     if !handled && TranslateAcceleratorW(main_hwnd, haccel, &raw const msg) == 0 {
                         let _ = TranslateMessage(&raw const msg);
                         DispatchMessageW(&raw const msg);
                     }
+                    // And once the message is dealt with, which also
+                    // delivers the notifications that had to wait.
+                    sci_relay::certify_top_level();
                 }
             }
         }
@@ -20996,6 +21039,7 @@ unsafe fn load_plugins_where(hwnd: HWND, npp_data: NppData, scope: PluginLoadSco
         // No borrow held: `setInfo` and `getFuncsArray` run here, and
         // anything they send the host is answered for real.
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sci_relay::claim_borrow_free();
             codepp_plugin_host::execute_load(&pending, npp_data, None)
         }))
         .unwrap_or_else(|_| Err("plugin panicked during load".to_string()));
@@ -21091,6 +21135,7 @@ unsafe fn load_plugins_where(hwnd: HWND, npp_data: NppData, scope: PluginLoadSco
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Ended part-way by a quit asked for from inside a handler —
         // see this function's docs.
+        sci_relay::claim_borrow_free();
         notices.deliver_until(
             npp_data.npp_handle,
             || unsafe { state_from_hwnd(hwnd) }.and_then(|s| s.shell.active_buffer_id()),
@@ -26942,6 +26987,11 @@ unsafe fn tab_hit_test(tab_hwnd: HWND, x: i32, y: i32) -> Option<usize> {
 }
 
 extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // First, so that it is dropped last: it knows whether the host's
+    // state was free of borrows as this frame was entered, which decides
+    // whether a Scintilla notification is passed on to plugins at once
+    // or queued, and it delivers the queue on the way out (`sci_relay`).
+    let _frame = sci_relay::MainFrame::enter();
     unsafe {
         match msg {
             WM_NCCREATE => {
@@ -28550,6 +28600,11 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 // handles `setInfo` gave them.
                                 let _ =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        // With nothing borrowed, a
+                                        // Scintilla notification the
+                                        // command's own edit raises
+                                        // reaches the plugins inside it.
+                                        sci_relay::claim_borrow_free();
                                         command.run();
                                     }));
                                 // A plugin command can queue a deferred
@@ -29366,6 +29421,17 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // pointer for the duration of the dispatch. We
                     // read by value into a local; nothing escapes.
                     let nmhdr = *nmhdr_ptr;
+                    // Scintilla's own notifications go to the plugins
+                    // first, as in Notepad++: from the editor, and from
+                    // a Scintilla control a plugin asked for in this
+                    // window. Before any arm below takes the state.
+                    // One thread-local read when no plugin is loaded.
+                    if (codepp_plugin_host::sci_relay::SCN_FIRST
+                        ..=codepp_plugin_host::sci_relay::SCN_LAST)
+                        .contains(&nmhdr.code)
+                    {
+                        sci_relay::relay(lparam.0 as *const SCNotification);
+                    }
                     // Toolbar background custom-draw. The default
                     // `ToolbarWindow32` UxTheme paints a system-
                     // grey backdrop that reads as visually heavy
@@ -29986,6 +30052,8 @@ impl PluginCallGuard {
             "PluginCallGuard nested — Drop ordering would clear the flag too early"
         );
         PLUGIN_CALL_ACTIVE.store(true, Ordering::Release);
+        // Armed by code that holds the state: the host is not free.
+        sci_relay::note_borrow();
         Self
     }
 }
@@ -30127,6 +30195,10 @@ unsafe fn state_from_hwnd<'a>(hwnd: HWND) -> Option<&'a mut WindowState> {
     if raw == 0 {
         None
     } else {
+        // Counted, so that code about to call a plugin can tell whether
+        // a borrow has been made since the stack was last known to hold
+        // none (`sci_relay`).
+        sci_relay::note_borrow();
         Some(unsafe { &mut *(raw as *mut WindowState) })
     }
 }
@@ -33880,7 +33952,7 @@ mod drain_freeze_guards {
             )
             .expect("`save_announced` no longer begins the save under a borrow of its own");
         let deliver = body
-            .find("if!quitting(){announced.deliver(hwnd.0);}")
+            .find("if!quitting(){sci_relay::claim_borrow_free();announced.deliver(hwnd.0);}")
             .expect("`save_announced` no longer delivers, or delivers once the quit has begun");
         let second_borrow = body
             .find("letstate=unsafe{state_from_hwnd(hwnd)}?;")
@@ -34027,6 +34099,7 @@ mod drain_freeze_guards {
         assert!(
             delivery.ends_with(
                 "let_delivery=codepp_shell::QueueDeliveryUnderWay::enter();\
+                 sci_relay::claim_borrow_free();\
                  fornotificationin&notifications{targets.deliver(notification,hwnd.0);}}"
             ),
             "the queue is no longer delivered as one delivery for the whole batch"
@@ -35082,7 +35155,9 @@ mod quit_guards {
             "handle_close_active_tab_inner",
         )));
         assert!(
-            close.contains("if!quitting(){announced.deliver(hwnd.0);}"),
+            close.contains(
+                "if!quitting(){sci_relay::claim_borrow_free();announced.deliver(hwnd.0);}"
+            ),
             "a close announces itself after the quit has begun"
         );
         let hide = squashed(&code_without_strings(&fn_body(lib, "hide_plugin_panel")));
@@ -38487,5 +38562,547 @@ mod plugin_scintilla_tests {
             "`make_plugin_scintilla` no longer takes a null parent for the main window, \
              or no longer checks the window it settled on before it makes anything"
         );
+    }
+}
+
+#[cfg(test)]
+mod sci_relay_guards {
+    //! Where Scintilla's notifications are passed on to plugins
+    //! (`sci_relay`). The bookkeeping that says whether the host is free
+    //! rests on a few placements that compile either way: a borrow that
+    //! is not counted, a frame guard that is not first, a certification
+    //! where a borrow is live. Getting one wrong hands a plugin the
+    //! window's state while the host is using it, which no test without a
+    //! real plugin and the right timing would see.
+
+    use super::plugin_reentry_guards::{block_after, code_only, fn_body, production_src};
+
+    fn squashed(text: &str) -> String {
+        text.split_whitespace().collect()
+    }
+
+    /// Every borrow of the window's state is made by `state_from_hwnd`,
+    /// and it counts each one before it hands the reference out. So does
+    /// the guard that code holding the state arms.
+    #[test]
+    fn every_borrow_of_the_state_is_counted() {
+        let src = code_only(production_src());
+        assert_eq!(
+            squashed(&src)
+                .matches("&mut*(rawas*mutWindowState)")
+                .count(),
+            1,
+            "a `&mut WindowState` is made somewhere besides `state_from_hwnd`, uncounted"
+        );
+        let body = squashed(&code_only(&block_after(
+            production_src(),
+            "unsafe fn state_from_hwnd<'a>(hwnd: HWND)",
+        )));
+        assert!(
+            body.ends_with(
+                "else{sci_relay::note_borrow();Some(unsafe{&mut*(rawas*mutWindowState)})}}"
+            ),
+            "`state_from_hwnd` no longer counts the borrow it hands out: {body}"
+        );
+        let guard = squashed(&code_only(&block_after(
+            production_src(),
+            "impl PluginCallGuard {",
+        )));
+        assert!(
+            guard.contains(
+                "PLUGIN_CALL_ACTIVE.store(true,Ordering::Release);sci_relay::note_borrow();Self"
+            ),
+            "arming `PluginCallGuard` no longer counts as a borrow"
+        );
+    }
+
+    /// The frame guard is the first statement of `main_wnd_proc`, so that
+    /// it is dropped after every borrow the frame made.
+    #[test]
+    fn the_frame_guard_is_main_wnd_procs_first_statement() {
+        let body = squashed(&code_only(&fn_body(production_src(), "main_wnd_proc")));
+        assert!(
+            body.starts_with("{let_frame=sci_relay::MainFrame::enter();unsafe{matchmsg{"),
+            "`main_wnd_proc` no longer begins with its frame guard"
+        );
+        assert_eq!(
+            squashed(&code_only(production_src()))
+                .matches("sci_relay::MainFrame::enter()")
+                .count(),
+            1,
+            "a frame guard is made somewhere besides `main_wnd_proc`"
+        );
+    }
+
+    /// A Scintilla notification is passed on before any arm of
+    /// `WM_NOTIFY` takes the state, and only one whose code is in
+    /// Scintilla's block is read as an `SCNotification`.
+    #[test]
+    fn a_notification_is_passed_on_before_the_host_acts_on_it() {
+        let main = fn_body(production_src(), "main_wnd_proc");
+        let arm = squashed(&code_only(&block_after(&main, "WM_NOTIFY => {")));
+        let relay = arm
+            .find(
+                "if(codepp_plugin_host::sci_relay::SCN_FIRST..=codepp_plugin_host::sci_relay::SCN_LAST)\
+                 .contains(&nmhdr.code){sci_relay::relay(lparam.0as*constSCNotification);}",
+            )
+            .expect("the `WM_NOTIFY` arm no longer passes Scintilla's notifications on");
+        let first_borrow = arm
+            .find("state_from_hwnd(")
+            .expect("the `WM_NOTIFY` arm no longer reads the state at all");
+        assert!(
+            relay < first_borrow,
+            "the notification is passed on after an arm has borrowed the state"
+        );
+        assert_eq!(
+            squashed(&code_only(production_src()))
+                .matches("sci_relay::relay(")
+                .count(),
+            1,
+            "notifications are passed on from somewhere besides the `WM_NOTIFY` arm"
+        );
+    }
+
+    /// The top-level loop certifies before it hands a message on, again
+    /// after the one borrow it may make in between, and once the message
+    /// is dealt with.
+    #[test]
+    fn the_message_loop_certifies_around_each_dispatch() {
+        let run = squashed(&code_only(&fn_body(production_src(), "run")));
+        assert_eq!(
+            run.matches("sci_relay::certify_top_level();").count(),
+            3,
+            "the loop certifies a different number of times"
+        );
+        assert!(
+            run.contains("sci_relay::certify_top_level();letmuthandled=false;"),
+            "the loop no longer certifies before the first dialog is offered the message"
+        );
+        assert!(
+            run.contains(
+                "sci_relay::certify_top_level();if!handled&&TranslateAcceleratorW(main_hwnd,haccel,\
+                 &rawconstmsg)==0{let_=TranslateMessage(&rawconstmsg);DispatchMessageW(&rawconstmsg);}\
+                 sci_relay::certify_top_level();}"
+            ),
+            "the loop no longer certifies right before and right after the dispatch"
+        );
+        assert_eq!(
+            squashed(&code_only(production_src()))
+                .matches("sci_relay::certify_top_level()")
+                .count(),
+            3,
+            "something besides the top-level loop certifies"
+        );
+    }
+
+    /// The host claims to hold no borrow only where it calls plugin code,
+    /// and each claim is the statement before the call it is for.
+    #[test]
+    fn each_borrow_free_claim_is_right_before_a_plugin_call() {
+        let src = squashed(&code_only(production_src()));
+        let claim = "sci_relay::claim_borrow_free();";
+        for call in [
+            "fornotificationin&notifications{targets.deliver(notification,hwnd.0);}",
+            "announced.deliver(hwnd.0);",
+            "codepp_plugin_host::execute_load(&pending,npp_data,None)",
+            "notices.deliver_until(",
+            "command.run();",
+        ] {
+            assert!(
+                src.contains(&format!("{claim}{call}")),
+                "no borrow-free claim right before `{call}`"
+            );
+        }
+        assert_eq!(
+            src.matches("sci_relay::claim_borrow_free()").count(),
+            6,
+            "a borrow-free claim was added or removed: each one says the host holds no \
+             borrow there, which must be true"
+        );
+        // What waited is delivered before the host's own queue, after
+        // the borrow that read the queue has ended.
+        let deliver = squashed(&code_only(&fn_body(
+            production_src(),
+            "deliver_queued_notifications",
+        )));
+        let borrow = deliver
+            .find("state_from_hwnd(hwnd)")
+            .expect("no state read");
+        let flush = deliver
+            .find("sci_relay::flush_before_delivery();")
+            .expect("queued Scintilla notifications are no longer delivered first");
+        let empty = deliver
+            .find("ifnotifications.is_empty()||targets.is_empty(){return;}")
+            .expect("no early return");
+        assert!(borrow < flush && flush < empty);
+    }
+
+    /// Each helper that shows another tab's document for a moment marks
+    /// it as the host's own bookkeeping, from before the swap, and the
+    /// Replace in Files loop marks each document that is not the one the
+    /// view was showing.
+    #[test]
+    fn a_document_shown_only_for_a_swap_is_marked_as_bookkeeping() {
+        let src = squashed(&code_only(production_src()));
+        let saved = "letview=self.editor.save_view();";
+        assert_eq!(src.matches(saved).count(), 4);
+        assert_eq!(
+            src.matches(&format!(
+                "{saved}let_plumbing=codepp_editor::HostPlumbing::enter();"
+            ))
+            .count(),
+            4,
+            "a helper swaps the view to another document without marking it"
+        );
+        assert!(
+            src.contains(
+                "fordocin&candidates{let_plumbing=(*doc!=original_doc)\
+                 .then(codepp_editor::HostPlumbing::enter);"
+            ),
+            "the Replace in Files loop no longer marks the documents it only visits"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sci_relay_live_tests {
+    //! The relay against a real Scintilla control and real `WM_NOTIFY`:
+    //! a parent window whose procedure does what `main_wnd_proc` does for
+    //! a notification (the frame guard, the relay, then a borrow as the
+    //! host's own arms make), and a handler where a plugin's
+    //! `beNotified` runs.
+
+    use std::cell::{Cell, RefCell};
+    use std::ffi::c_void;
+
+    use codepp_editor::EditorHandle;
+    use codepp_plugin_host::ffi::SCNotification;
+    use codepp_plugin_host::sci_relay::{
+        add_test_targets, SCN_CHARADDED, SCN_FIRST, SCN_LAST, SCN_MODIFIED,
+    };
+    use codepp_scintilla_sys::{
+        ScintillaDirectFunction, SCI_GETDIRECTFUNCTION, SCI_GETDIRECTPOINTER, SCI_GETLENGTH,
+        SCI_SETCODEPAGE, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED, SC_CP_UTF8,
+    };
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SendMessageW,
+        WINDOW_EX_STYLE, WM_CHAR, WM_NOTIFY, WNDCLASSEXW, WS_CHILD, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    use super::change_history_tests::sci;
+    use crate::sci_relay;
+
+    /// What the handler saw.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Seen {
+        code: u32,
+        flags: i32,
+        text: Option<Vec<u8>>,
+        ch: i32,
+        /// Whether the host read as free while the handler ran.
+        free: bool,
+        /// The document's length as the handler ran.
+        doc_len: isize,
+    }
+
+    thread_local! {
+        static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+        static VIEW: Cell<isize> = const { Cell::new(0) };
+        /// Whether the handler answers an opening bracket with a closing
+        /// one, as a plugin does from `SCN_CHARADDED`.
+        static CLOSE_BRACKETS: Cell<bool> = const { Cell::new(false) };
+        /// Whether the handler tries to edit the document from
+        /// `SCN_MODIFIED`.
+        static EDIT_FROM_MODIFIED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "C" fn handler(n: *const SCNotification) {
+        let n = unsafe { &*n };
+        let code = n.nmhdr.code;
+        if code != SCN_MODIFIED
+            && code != SCN_CHARADDED
+            && code != SCN_SAVEPOINTLEFT
+            && code != SCN_SAVEPOINTREACHED
+        {
+            return;
+        }
+        let view = HWND(VIEW.with(Cell::get) as *mut c_void);
+        let text = (code == SCN_MODIFIED && !n.text.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts(n.text, n.length as usize) }.to_vec());
+        let doc_len = unsafe { SendMessageW(view, SCI_GETLENGTH, None, None) }.0;
+        SEEN.with(|s| {
+            s.borrow_mut().push(Seen {
+                code,
+                flags: n.modification_type,
+                text,
+                ch: n.ch,
+                free: sci_relay::is_free(),
+                doc_len,
+            });
+        });
+        if code == SCN_MODIFIED && EDIT_FROM_MODIFIED.with(Cell::get) {
+            unsafe {
+                SendMessageW(
+                    view,
+                    sci("SCI_INSERTTEXT"),
+                    Some(WPARAM(0)),
+                    Some(LPARAM(c"!".as_ptr() as isize)),
+                );
+                SendMessageW(view, sci("SCI_UNDO"), None, None);
+            }
+        }
+        if code == SCN_CHARADDED && n.ch == i32::from(b'(') && CLOSE_BRACKETS.with(Cell::get) {
+            // A plugin's own `SCI_*` message, sent from its handler.
+            unsafe {
+                SendMessageW(
+                    view,
+                    sci("SCI_INSERTTEXT"),
+                    Some(WPARAM(1)),
+                    Some(LPARAM(c")".as_ptr() as isize)),
+                );
+            }
+        }
+    }
+
+    /// The parent's procedure: `main_wnd_proc`'s shape for a notification.
+    unsafe extern "system" fn parent_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let _frame = sci_relay::MainFrame::enter();
+        if msg == WM_NOTIFY && lparam.0 != 0 {
+            let code = unsafe { (*(lparam.0 as *const super::NMHDR)).code };
+            if (SCN_FIRST..=SCN_LAST).contains(&code) {
+                unsafe { sci_relay::relay(lparam.0 as *const SCNotification) };
+                // The host's own arms take the state after it.
+                sci_relay::note_borrow();
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    struct Rig {
+        parent: HWND,
+        view: HWND,
+        editor: EditorHandle,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            // SAFETY: the windows `rig` created on this thread.
+            unsafe {
+                let _ = DestroyWindow(self.parent);
+            }
+        }
+    }
+
+    fn rig() -> Rig {
+        // Registers Scintilla's class, once a process.
+        drop(super::view_position_tests::scintilla(10, 10, b""));
+        // SAFETY: plain Win32 calls on this thread; the direct-call pair
+        // is the control's own.
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let class = w!("CodeppSciRelayTestParent");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(parent_proc),
+                hInstance: instance.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            // Zero when another test registered it already.
+            let _ = RegisterClassExW(&raw const wc);
+            let parent = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class,
+                PCWSTR::null(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                300,
+                200,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("a parent window");
+            let view = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("Scintilla"),
+                PCWSTR::null(),
+                WS_CHILD,
+                0,
+                0,
+                300,
+                200,
+                Some(parent),
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("a Scintilla control");
+            let direct_fn = SendMessageW(view, SCI_GETDIRECTFUNCTION, None, None).0;
+            let direct_ptr = SendMessageW(view, SCI_GETDIRECTPOINTER, None, None).0;
+            let direct_fn: ScintillaDirectFunction = std::mem::transmute(direct_fn);
+            let editor = EditorHandle::new(view.0, direct_fn, direct_ptr as *mut c_void);
+            editor.send(SCI_SETCODEPAGE, SC_CP_UTF8 as usize, 0);
+            VIEW.with(|v| v.set(view.0 as isize));
+            Rig {
+                parent,
+                view,
+                editor,
+            }
+        }
+    }
+
+    fn take_seen() -> Vec<Seen> {
+        SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+
+    fn type_char(view: HWND, ch: u8) {
+        // What the top-level loop does around a dispatch.
+        sci_relay::certify_top_level();
+        // SAFETY: a character message to this thread's own control.
+        unsafe {
+            SendMessageW(
+                view,
+                WM_CHAR,
+                Some(WPARAM(usize::from(ch))),
+                Some(LPARAM(1)),
+            );
+        }
+        sci_relay::certify_top_level();
+    }
+
+    /// Typing reaches the handler inside the keystroke, each notification
+    /// with the host free, in Notepad++'s order; a loaded file reaches it
+    /// not at all; and an edit the host makes with its state borrowed
+    /// reaches it once the host is free, with the text it had.
+    #[test]
+    fn typing_is_passed_on_at_once_a_load_never_and_a_hosts_edit_once_it_is_free() {
+        let rig = rig();
+        add_test_targets(&[handler]);
+
+        type_char(rig.view, b'a');
+        let seen = take_seen();
+        let codes: Vec<u32> = seen.iter().map(|s| s.code).collect();
+        assert_eq!(
+            codes,
+            [SCN_SAVEPOINTLEFT, SCN_MODIFIED, SCN_CHARADDED],
+            "{seen:?}"
+        );
+        assert!(seen.iter().all(|s| s.free), "{seen:?}");
+        assert!(seen.iter().all(|s| s.doc_len == 1), "{seen:?}");
+        assert_eq!(seen[1].flags, 0x2011);
+        assert_eq!(seen[1].text.as_deref(), Some(&b"a"[..]));
+        assert_eq!(seen[2].ch, i32::from(b'a'));
+
+        // A file's text put in: an edit to Scintilla, and nobody's.
+        rig.editor.set_loaded_text("loaded\n");
+        assert_eq!(rig.editor.send(SCI_GETLENGTH, 0, 0), 7);
+        assert_eq!(take_seen(), [], "a load was passed on to plugins");
+
+        // The host edits with its state borrowed, as Edit → Undo does.
+        sci_relay::note_borrow();
+        rig.editor
+            .send(sci("SCI_INSERTTEXT"), 0, c"host ".as_ptr() as isize);
+        assert_eq!(take_seen(), [], "a plugin was told while the host was busy");
+        // Scintilla's own text is gone by the time the host is free.
+        rig.editor.send(sci("SCI_DELETERANGE"), 0, 2);
+        sci_relay::certify_top_level();
+        let seen = take_seen();
+        let modified: Vec<&Seen> = seen.iter().filter(|s| s.code == SCN_MODIFIED).collect();
+        assert_eq!(modified.len(), 2, "{seen:?}");
+        assert_eq!(modified[0].text.as_deref(), Some(&b"host "[..]));
+        assert_eq!(modified[1].text.as_deref(), Some(&b"ho"[..]));
+        assert!(seen.iter().all(|s| s.free), "{seen:?}");
+    }
+
+    /// A plugin's own edit, made from its `SCN_CHARADDED` handler, is
+    /// passed on inside that handler, as in Notepad++: what a plugin that
+    /// closes brackets, and another that follows the text, both rest on.
+    #[test]
+    fn a_plugins_edit_from_its_handler_is_passed_on_inside_it() {
+        let rig = rig();
+        add_test_targets(&[handler]);
+        CLOSE_BRACKETS.with(|c| c.set(true));
+        type_char(rig.view, b'(');
+        let seen = take_seen();
+        let shape: Vec<(u32, isize)> = seen.iter().map(|s| (s.code, s.doc_len)).collect();
+        assert_eq!(
+            shape,
+            [
+                (SCN_SAVEPOINTLEFT, 1),
+                (SCN_MODIFIED, 1),
+                (SCN_CHARADDED, 1),
+                // Raised by the handler's own `SCI_INSERTTEXT`.
+                (SCN_MODIFIED, 2),
+            ],
+            "{seen:?}"
+        );
+        assert_eq!(seen[3].text.as_deref(), Some(&b")"[..]));
+        assert!(seen.iter().all(|s| s.free), "{seen:?}");
+        assert_eq!(rig.editor.send(SCI_GETLENGTH, 0, 0), 2);
+    }
+
+    /// Scintilla refuses a change to the document from inside its
+    /// `SCN_MODIFIED`. Every plugin is handed the same `text` pointer,
+    /// into Scintilla's own memory, and that is sound only while a
+    /// handler cannot make Scintilla move what it points at.
+    #[test]
+    fn scintilla_refuses_an_edit_from_inside_scn_modified() {
+        let rig = rig();
+        add_test_targets(&[handler]);
+        EDIT_FROM_MODIFIED.with(|e| e.set(true));
+        type_char(rig.view, b'a');
+        EDIT_FROM_MODIFIED.with(|e| e.set(false));
+        let seen = take_seen();
+        let modified = seen.iter().filter(|s| s.code == SCN_MODIFIED).count();
+        assert_eq!(modified, 1, "the handler's own edit went through: {seen:?}");
+        assert_eq!(rig.editor.send(SCI_GETLENGTH, 0, 0), 1);
+    }
+
+    /// Only a Scintilla control's `WM_NOTIFY` is read as an
+    /// `SCNotification`: any window can send the main window one with a
+    /// code in Scintilla's block, behind an `NMHDR` and nothing more.
+    #[test]
+    fn a_notification_from_a_window_that_is_no_scintilla_is_not_passed_on() {
+        let rig = rig();
+        add_test_targets(&[handler]);
+        let mut forged = SCNotification::default();
+        forged.nmhdr.code = SCN_CHARADDED;
+        forged.ch = i32::from(b'(');
+        let ask = |from: HWND| {
+            let mut n = forged;
+            n.nmhdr.hwnd_from = from.0;
+            // SAFETY: a whole `SCNotification`, sent to this thread's
+            // own window, whose procedure reads it during the call.
+            unsafe {
+                SendMessageW(
+                    rig.parent,
+                    WM_NOTIFY,
+                    None,
+                    Some(LPARAM(&raw const n as isize)),
+                );
+            }
+            take_seen().len()
+        };
+        sci_relay::certify_top_level();
+        assert_eq!(ask(rig.parent), 0, "the parent is no Scintilla");
+        assert_eq!(ask(rig.parent), 0, "nor the second time it is asked");
+        assert_eq!(ask(HWND(std::ptr::null_mut())), 0, "no sender at all");
+        assert_eq!(ask(HWND(0x7fff_fff0usize as *mut c_void)), 0, "no window");
+        assert_eq!(ask(rig.view), 1, "the control's own is passed on");
+        // Its class is remembered by now, and only its class.
+        assert_eq!(ask(rig.view), 1);
+        assert_eq!(ask(rig.parent), 0);
     }
 }

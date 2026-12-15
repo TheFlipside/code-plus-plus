@@ -768,6 +768,12 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
     // Valid only for this synchronous call, which is all it is used for.
     let code = unsafe { (*(lparam as *const codepp_scintilla_sys::Sci_NotifyHeader)).code };
 
+    // Plugins are told first, as in Notepad++, before anything below
+    // acts on the notification.
+    //
+    // SAFETY: `lparam` is the live `SCNotification` of this call.
+    unsafe { plugin::relay_sci_notification(lparam as *const codepp_plugin_host::SCNotification) };
+
     match code {
         // Both, not just `SCN_UPDATEUI`. `SCN_MODIFIED` is emitted
         // synchronously from the edit itself, whereas `SCN_UPDATEUI`

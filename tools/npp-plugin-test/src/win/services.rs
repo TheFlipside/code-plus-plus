@@ -277,7 +277,9 @@ impl Bridge<'_> {
         if std::fs::write(&self.0.env.buffer_path, text.as_bytes()).is_err() {
             return false;
         }
-        super::sci_send(self.main_view(), SCI_SETSAVEPOINT, 0, 0);
+        // Heard by the plugins, as the editor's save of the buffer in
+        // front is: `SCN_SAVEPOINTREACHED` follows `NPPN_FILEBEFORESAVE`.
+        super::sci_send_heard(self.main_view(), SCI_SETSAVEPOINT, 0, 0);
         true
     }
 

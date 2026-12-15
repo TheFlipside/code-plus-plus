@@ -241,6 +241,15 @@ pub const NPPM_DARKMODESUBCLASSANDTHEME: u32 = NPPMSG + 112;
 /// directory, `%APPDATA%\Notepad++` or its own folder, whichever is in
 /// use); Code++ has one, its configuration directory.
 pub const NPPM_GETNPPSETTINGSDIRPATH: u32 = NPPMSG + 119;
+/// wparam: unused. lparam: `SC_MOD_*` / `SC_PERFORMED_*` flags to add.
+/// Returns TRUE.
+/// Plugins are passed an `SCN_MODIFIED` only when it carries one of the
+/// flags in a mask, which starts as Notepad++'s five
+/// ([`crate::sci_relay::DEFAULT_MODIFIED_MASK`]). This adds to the mask,
+/// for every plugin and for the rest of the session, as in Notepad++
+/// (measured against 8.9.9.1: after `SC_MOD_BEFOREINSERT` is added, each
+/// insertion is preceded by a `0x410` notification, and it answers 1).
+pub const NPPM_ADDSCNMODIFIEDFLAGS: u32 = NPPMSG + 117;
 
 /// `NPPM_SETLINENUMBERWIDTHMODE` / `GETLINENUMBERWIDTHMODE`
 /// values. Match the upstream `LineNumberWidthMode` enum so
@@ -961,6 +970,11 @@ impl NotifyTargets {
     /// plugin must not block notifications to its peers (parity with
     /// Notepad++).
     pub fn deliver(&self, notification: &Notification, npp_hwnd: Hwnd) {
+        // Nothing of Scintilla's is passed on once the shutdown is
+        // announced, as Notepad++ tells its plugins nothing after it.
+        if matches!(notification, Notification::Shutdown) {
+            crate::sci_relay::close();
+        }
         let sci = SCNotification {
             nmhdr: crate::ffi::SciNotifyHeader {
                 // Default `hwndFrom = npp_hwnd` lets plugins identify
@@ -3328,6 +3342,13 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             unsafe { answer_dir(wparam, lparam, dir.as_deref(), DirWritten::Length) }
         }
 
+        NPPM_ADDSCNMODIFIEDFLAGS => {
+            // The flags are an `unsigned long` in Notepad++'s header:
+            // the low 32 bits of lparam.
+            crate::sci_relay::add_modified_flags(lparam as i32);
+            1
+        }
+
         NPPM_GETBOOKMARKID => services.bookmark_marker_id() as isize,
 
         CODEPPM_GETZOOMLEVEL => services.editor_zoom_level() as isize,
@@ -5210,6 +5231,47 @@ mod tests {
         assert!(unsafe { dispatch_nppm(&mut s, NPPMSG + 1000, 0, 0) }.is_none());
     }
 
+    /// `NPPM_ADDSCNMODIFIEDFLAGS` reads its flags from lParam, adds them
+    /// to what `SCN_MODIFIED` is passed on for, and answers TRUE, as
+    /// Notepad++ 8.9.9.1 does (measured). The flags only ever grow.
+    #[test]
+    fn add_scn_modified_flags_widens_what_is_passed_on() {
+        use crate::sci_relay::{modified_mask, DEFAULT_MODIFIED_MASK};
+        const SC_MOD_BEFOREINSERT: i32 = 0x400;
+        const SC_MOD_BEFOREDELETE: i32 = 0x800;
+        let mut s = MockServices::default();
+        assert_eq!(modified_mask(), DEFAULT_MODIFIED_MASK);
+        // wParam is not read.
+        let r = unsafe {
+            dispatch_nppm(
+                &mut s,
+                NPPM_ADDSCNMODIFIEDFLAGS,
+                0xFFFF,
+                SC_MOD_BEFOREINSERT as isize,
+            )
+        };
+        assert_eq!(r, Some(1));
+        assert_eq!(modified_mask(), DEFAULT_MODIFIED_MASK | SC_MOD_BEFOREINSERT);
+        let r = unsafe {
+            dispatch_nppm(
+                &mut s,
+                NPPM_ADDSCNMODIFIEDFLAGS,
+                0,
+                SC_MOD_BEFOREDELETE as isize,
+            )
+        };
+        assert_eq!(r, Some(1));
+        // Nothing takes a flag away again, zero included.
+        assert_eq!(
+            unsafe { dispatch_nppm(&mut s, NPPM_ADDSCNMODIFIEDFLAGS, 0, 0) },
+            Some(1)
+        );
+        assert_eq!(
+            modified_mask(),
+            DEFAULT_MODIFIED_MASK | SC_MOD_BEFOREINSERT | SC_MOD_BEFOREDELETE
+        );
+    }
+
     #[test]
     fn unknown_in_range_returns_zero_and_logs() {
         let mut s = MockServices::default();
@@ -6826,6 +6888,7 @@ mod tests {
         assert_eq!(NPPM_GETDARKMODECOLORS, NPPMSG + 108);
         assert_eq!(NPPM_GETBOOKMARKID, NPPMSG + 111);
         assert_eq!(NPPM_GETNPPSETTINGSDIRPATH, NPPMSG + 119);
+        assert_eq!(NPPM_ADDSCNMODIFIEDFLAGS, NPPMSG + 117);
         assert_eq!(NPPM_GETNPPDIRECTORY, RUNCOMMAND_USER + 7);
         assert_eq!(NPPM_GETNPPFULLFILEPATH, RUNCOMMAND_USER + 10);
         // The cursor messages, added in Phase 5 and checked against

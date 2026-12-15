@@ -43,4 +43,6 @@ mod imp;
 #[cfg(target_os = "macos")]
 mod objc;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+mod pairs;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod trim;

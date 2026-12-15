@@ -437,12 +437,22 @@ target\debug\npp-plugin-test.exe target\debug\example_hello.dll --interactive
 It stages each DLL in Notepad++'s layout (a DLL that already sits in a
 folder named after it brings that folder along), loads it through the
 same three-phase load the editor uses, delivers `NPPN_TBMODIFICATION`,
-`NPPN_BUFFERACTIVATED` and `NPPN_READY`, runs any `--run` commands, sends
+`NPPN_BUFFERACTIVATED` and `NPPN_READY`, runs any `--run` commands, types
+any `--type` text into the main view, sends
 `NPPN_BEFORESHUTDOWN` and `NPPN_SHUTDOWN`, destroys the host window, and
 prints a line-oriented report: the plugin's name and menu items, every `NPPM_*` and `SCI_*`
 message it sent, the ones Code++ does not handle (`unhandled:`), the dock
 panels, toolbar buttons, status texts and clipboard payloads it offered,
 and the buffer's final text. `--help` lists the options.
+
+What its two Scintilla views notify (`SCN_*`) is passed on to the
+plugins' `beNotified`, as the editor passes it on. `--type` is for a
+plugin that answers `SCN_CHARADDED`, which only a typed character raises:
+
+```powershell
+target\debug\npp-plugin-test.exe target\debug\example_hello.dll `
+    --text "" --run "Close Brackets While Typing" --type "f(x"
+```
 
 A dialog that comes up during the load, a notification or the teardown —
 a plugin refusing its host, as NppExec did when it could not read the

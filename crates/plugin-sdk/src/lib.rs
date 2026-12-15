@@ -110,6 +110,32 @@ pub use codepp_plugin_host::ffi::{ToolbarIcons, ToolbarIconsWithDarkMode};
 /// Re-exported from the dispatcher, as the block above is.
 pub use codepp_plugin_host::dispatch::{NPPM_GETCURRENTBUFFERID, NPPN_FILEBEFORESAVE};
 
+/// Scintilla's own notifications, which the host passes on to
+/// `beNotified` as Notepad++ does: `nmhdr.code` is the `SCN_*` code and
+/// `nmhdr.hwndFrom` the Scintilla that sent it, the editor's handle for
+/// the editor. Most arrive inside whatever raised them, before the host
+/// acts on them: the user's typing, or a `SCI_*` message of the plugin's
+/// own, whose notifications arrive nested inside the handler that sent
+/// it. One the host's own work raised, an Undo from its menu say,
+/// arrives as that work ends, in the order raised and with its text
+/// copied. The structure is the plugin's own copy, and its to write.
+///
+/// Of `SCN_MODIFIED`, only those carrying one of five modification flags
+/// are passed on (`SC_MOD_INSERTTEXT`, `SC_MOD_DELETETEXT`,
+/// `SC_PERFORMED_UNDO`, `SC_PERFORMED_REDO`, `SC_MOD_CHANGEINDICATOR`),
+/// until a plugin asks for more with [`NPPM_ADDSCNMODIFIEDFLAGS`].
+///
+/// Re-exported from the host's relay, whose numbers are checked against
+/// the vendored `Scintilla.h`.
+pub use codepp_plugin_host::sci_relay::{SCN_CHARADDED, SCN_MODIFIED, SCN_UPDATEUI};
+
+/// `NPPM_ADDSCNMODIFIEDFLAGS(0, flags)`: have `SCN_MODIFIED`
+/// notifications that carry any of `flags` passed on too, for the rest of
+/// the session (`SC_MOD_BEFOREINSERT`, say). Send it once, from
+/// `NPPN_READY` or when the plugin first needs them. Re-exported from the
+/// dispatcher, as the messages above are.
+pub use codepp_plugin_host::dispatch::NPPM_ADDSCNMODIFIEDFLAGS;
+
 // ---- SendMessageW transport -------------------------------------
 //
 // On Windows this is the Win32 `#[link(name = "user32")]` import; the

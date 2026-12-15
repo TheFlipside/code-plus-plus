@@ -835,6 +835,9 @@ impl PluginHost {
                 let be_notified = loaded.be_notified;
                 plugin.name = Some(loaded.name.clone());
                 plugin.state = PluginState::Loaded(loaded);
+                // From here on the plugin hears Scintilla's own
+                // notifications too, as it does every `NPPN_*`.
+                crate::sci_relay::add_target(pending.idx, be_notified);
                 Ok(Some(PluginReady {
                     idx: pending.idx,
                     path: pending.path.clone(),
@@ -3061,6 +3064,24 @@ mod commit_tests {
             PLUGIN_CMD_ID_BASE + 3,
             "the commit did not reserve the ids of alpha's items"
         );
+    }
+
+    /// A plugin whose load is committed is one Scintilla's notifications
+    /// are passed on to from then on (`sci_relay`); one whose load failed
+    /// is not.
+    #[test]
+    fn a_committed_plugin_becomes_a_sci_relay_target() {
+        let (_dir, mut host) = host_with_two_plugins();
+        assert_eq!(crate::sci_relay::target_count(), 0);
+        assert!(!crate::sci_relay::is_active());
+        let alpha = host.next_pending_load().expect("alpha, pending");
+        let _ = host.commit_load(&alpha, Err("alpha's own error".to_string()));
+        assert_eq!(crate::sci_relay::target_count(), 0);
+        let beta = host.next_pending_load().expect("beta, pending");
+        host.commit_load(&beta, Ok(loaded_without_a_library(&beta, 1)))
+            .expect("a load that succeeded was refused");
+        assert_eq!(crate::sci_relay::target_count(), 1);
+        assert!(crate::sci_relay::is_active());
     }
 
     /// The outcome committed must be the load's own. Another load's,

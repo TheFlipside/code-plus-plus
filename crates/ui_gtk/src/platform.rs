@@ -66,6 +66,10 @@ impl GtkUi {
             return f(self);
         }
         let view = self.editor.save_view();
+        // Another tab's document is in the view from here until the swap
+        // back: what Scintilla notifies meanwhile is not about the buffer
+        // plugins know as the current one, and is not passed on to them.
+        let _plumbing = codepp_editor::HostPlumbing::enter();
         // Hold a reference of our own on the document being swapped away
         // from. `SCI_SETDOCPOINTER` releases the view's reference, and a
         // document the view alone still holds (one a tab has `release_doc`'d)

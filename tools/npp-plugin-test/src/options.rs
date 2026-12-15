@@ -25,15 +25,18 @@ Each plugin is staged into a scratch folder in Notepad++'s layout
 (plugins/<name>/<name>.dll; a DLL already in a folder named after it
 brings that whole folder along) and loaded the way Code++ loads it:
 isUnicode, getName, setInfo, getFuncsArray, then NPPN_TBMODIFICATION,
-NPPN_BUFFERACTIVATED and NPPN_READY, then any --run commands, then
-NPPN_BEFORESHUTDOWN and NPPN_SHUTDOWN, then the host window is destroyed.
+NPPN_BUFFERACTIVATED and NPPN_READY, then any --run commands, then any
+--type text, then NPPN_BEFORESHUTDOWN and NPPN_SHUTDOWN, then the host
+window is destroyed.
 The host window, its menus and both Scintilla views are real; every host
 message a plugin sends goes through Code++'s own dispatcher and is
-recorded, answered or not. What a plugin asks the host to
-do outside the scratch folder (open a file, save elsewhere, set the
-clipboard) is recorded, not done. A plugin's own code is another matter:
-a --run command may call Windows directly — the upstream NppExport writes
-the clipboard itself — so run third-party commands with that in mind.
+recorded, answered or not, and what the views notify (SCN_*) is passed
+on to the plugins' beNotified, as the editor passes it on. What a plugin
+asks the host to do outside the scratch folder (open a file, save
+elsewhere, set the clipboard) is recorded, not done. A plugin's own code
+is another matter: a --run command may call Windows directly — the
+upstream NppExport writes the clipboard itself — so run third-party
+commands with that in mind.
 A dialog that interrupts the load, a notification or the teardown is
 closed and fails the run; one a --run command opens is closed and only
 reported. Closing escalates from Close to Cancel, No and finally OK, so
@@ -55,6 +58,14 @@ OPTIONS:
                        at C before each --run command. A position past
                        the end of the buffer is its end. Only one of
                        --select-all, --select and --select-rect.
+    --type <TEXT>      After the --run commands, type TEXT into the main
+                       view, a character message for each character, at
+                       the caret the commands left (the buffer's start,
+                       if none moved it): what a plugin that answers
+                       SCN_CHARADDED needs. A character is inserted as
+                       it is, a line break or tab included: no key is
+                       pressed, so Enter's own handling does not run.
+                       Repeatable; typed in order.
     --strict           Fail when a plugin sends a message Code++ does not
                        handle (by default these are only reported).
     --timeout <SECS>   Give up when one step takes longer (default 30, at
@@ -88,6 +99,8 @@ pub struct Options {
     pub text: String,
     /// `--select-all`, `--select` or `--select-rect`.
     pub select: Select,
+    /// `--type`, in order, as one text.
+    pub typed: String,
     /// `--strict`.
     pub strict: bool,
     /// `--timeout`.
@@ -107,6 +120,7 @@ impl Default for Options {
             run: Vec::new(),
             text: DEFAULT_TEXT.to_string(),
             select: Select::Nothing,
+            typed: String::new(),
             strict: false,
             timeout: DEFAULT_TIMEOUT,
             interactive: false,
@@ -188,6 +202,7 @@ pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Parse
             "--" => only_paths = true,
             "--run" => options.run.push(value("--run")?),
             "--text" => options.text = value("--text")?,
+            "--type" => options.typed.push_str(&value("--type")?),
             "--select-all" => options.select = combine(&options.select, Select::All)?,
             "--select" => {
                 let range = positions("--select", &value("--select")?)?;
@@ -264,6 +279,20 @@ mod tests {
         assert!(options.strict);
         assert_eq!(options.timeout, Duration::from_secs(5));
         assert_eq!(options.text, DEFAULT_TEXT);
+        assert_eq!(options.typed, "");
+    }
+
+    #[test]
+    fn typed_text_is_read_in_order() {
+        let Ok(Parsed::Run(options)) = parse_strs(&["--type", "(a", "x.dll", "--type", "[b"])
+        else {
+            panic!("should parse");
+        };
+        assert_eq!(options.typed, "(a[b");
+        assert_eq!(
+            parse_strs(&["x.dll", "--type"]).unwrap_err(),
+            "--type needs a value"
+        );
     }
 
     #[test]

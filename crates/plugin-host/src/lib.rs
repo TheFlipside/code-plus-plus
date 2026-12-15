@@ -43,6 +43,7 @@ pub mod host;
 pub mod idm;
 pub mod menu_checks;
 pub mod plugin_limits;
+pub mod sci_relay;
 
 pub use caller::{
     calling_plugin, plugin_route, CallingPlugin, PluginCommand, PluginMessageProc,

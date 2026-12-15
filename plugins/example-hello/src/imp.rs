@@ -45,7 +45,7 @@ const fn make_plugin_name() -> [u16; 14] {
 /// host indexes the array with the number we report — so a literal
 /// left stale after adding an item is an out-of-bounds read on the
 /// host's side.
-const FUNCS_COUNT: usize = 7;
+const FUNCS_COUNT: usize = 8;
 
 /// Index of "Show Dock Panel" in [`FUNCS`] — the first panel's
 /// `tTbData.dlgID`.
@@ -66,6 +66,10 @@ pub(crate) const CMD_SHOW_SECOND_DOCK_PANEL: i32 = 3;
 /// Index of "Trim Trailing Spaces on Save" in [`FUNCS`], whose item is
 /// ticked while the plugin trims ([`crate::trim`]).
 pub(crate) const CMD_TRIM_ON_SAVE: i32 = 6;
+
+/// Index of "Close Brackets While Typing" in [`FUNCS`], whose item is
+/// ticked while the plugin closes them ([`crate::pairs`]).
+pub(crate) const CMD_CLOSE_BRACKETS: i32 = 7;
 
 /// The command id the host gave the item at `index` in [`FUNCS`] when it
 /// loaded the plugin — what `NPPM_SETMENUITEMCHECK` and
@@ -143,6 +147,13 @@ static FUNCS: SyncCell<[FuncItem; FUNCS_COUNT]> = SyncCell::new([
         init2_check: 0,
         p_sh_key: core::ptr::null_mut(),
     },
+    FuncItem {
+        item_name: sdk::menu_label(b"Close Brackets While Typing"),
+        p_func: Some(plugin_cmd_close_brackets),
+        cmd_id: 0,
+        init2_check: 0,
+        p_sh_key: core::ptr::null_mut(),
+    },
 ]);
 
 #[no_mangle]
@@ -179,6 +190,10 @@ pub extern "C" fn getFuncsArray(nb: *mut i32) -> *mut FuncItem {
 /// reads the buffer, so the trimmed text is what the save writes
 /// ([`crate::trim`]).
 ///
+/// `SCN_CHARADDED` is one of Scintilla's own notifications, which the
+/// host passes on as Notepad++ does. "Close Brackets While Typing"
+/// answers it, when the user has ticked it ([`crate::pairs`]).
+///
 /// The other event example-hello handles is `NPPN_FILEBEFORECLOSE`,
 /// and it handles it the way real Notepad++ plugins do — by calling
 /// **back into the host from inside the notification** to resolve
@@ -207,6 +222,9 @@ pub extern "C" fn beNotified(notification: *const SCNotification) {
         }
         sdk::NPPN_SHUTDOWN => crate::dialog::shutdown(),
         sdk::NPPN_FILEBEFORESAVE => crate::trim::before_save(header.id_from),
+        // SAFETY: as for `header`: the whole `SCNotification` is valid
+        // for the call.
+        sdk::SCN_CHARADDED => crate::pairs::char_added(unsafe { &*notification }),
         sdk::NPPN_FILEBEFORECLOSE => match sdk::buffer_path(header.id_from) {
             Some(path) => sdk::set_status(&format!("Closing: {path}")),
             None => sdk::set_status("Closing: (unknown buffer)"),
@@ -293,6 +311,11 @@ extern "C" fn plugin_cmd_trim_on_save() {
     crate::trim::toggle();
 }
 
+/// Menu callback: turn "close a bracket as it is typed" on or off.
+extern "C" fn plugin_cmd_close_brackets() {
+    crate::pairs::toggle();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +344,11 @@ mod tests {
     #[test]
     fn the_trim_command_ticks_its_own_item() {
         assert_eq!(name_at(CMD_TRIM_ON_SAVE), "Trim Trailing Spaces on Save");
+    }
+
+    /// And so is the item the bracket command ticks.
+    #[test]
+    fn the_bracket_command_ticks_its_own_item() {
+        assert_eq!(name_at(CMD_CLOSE_BRACKETS), "Close Brackets While Typing");
     }
 }

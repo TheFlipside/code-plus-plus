@@ -81,8 +81,8 @@ fn example_hello_loads_and_publishes_its_func_items() {
     let funcs = info.func_items().expect("loaded plugin has func items");
     assert_eq!(
         funcs.len(),
-        7,
-        "example-hello publishes the seven commands listed below"
+        8,
+        "example-hello publishes the eight commands listed below"
     );
     assert_eq!(
         funcs[0].cmd_id, PLUGIN_CMD_ID_BASE,
@@ -133,6 +133,7 @@ fn example_hello_loads_and_publishes_its_func_items() {
             "Switch To Other Dock Panel",
             "Show Modeless Dialog",
             "Trim Trailing Spaces on Save",
+            "Close Brackets While Typing",
         ]
     );
 }

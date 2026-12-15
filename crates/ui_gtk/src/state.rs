@@ -244,6 +244,17 @@ pub fn with_state<R>(f: impl FnOnce(&mut GtkUiState) -> R) -> Option<R> {
     Some(f(&mut guard))
 }
 
+/// Whether [`with_state`] would run its closure right now: the state is
+/// installed and nothing on this thread's stack has it borrowed. So a
+/// plugin called at this moment has its `NPPM_*` messages answered, not
+/// declined. Unlike a `with_state` that is declined, asking logs nothing.
+#[must_use]
+pub fn state_is_free() -> bool {
+    STATE
+        .with(|s| s.borrow().clone())
+        .is_some_and(|state| state.try_borrow_mut().is_ok())
+}
+
 /// Drop the installed state. Called as the main loop exits so the
 /// `Shell` — and the worker threads its channels keep alive — are torn
 /// down deterministically rather than at process teardown.

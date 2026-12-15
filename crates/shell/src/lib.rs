@@ -5169,6 +5169,13 @@ impl Shell {
             // `get_buffer_text` and writes it to disk, so binding a
             // document whose tab has been loaded into in the background
             // would overwrite the file with stale bytes.
+            //
+            // A tab that was not in front is in the view only for this
+            // visit: what Scintilla notifies meanwhile, its save point
+            // among it, is not about the buffer plugins know as current,
+            // and is not passed on to them (`HostPlumbing`).
+            let visiting = self.tabs.get(idx).map(|t| t.id) != original_active_id;
+            let _plumbing = visiting.then(codepp_editor::HostPlumbing::enter);
             self.bind_and_fill(ui, idx);
             self.active_tab = Some(idx);
 
@@ -7952,6 +7959,13 @@ impl Shell {
             || self
                 .active()
                 .is_some_and(|t| t.scintilla_doc == 0 || t.doc_needs_text);
+        // Until the view is back on the tab in front, what Scintilla
+        // notifies is the host's own bookkeeping and no plugin's to hear:
+        // Notepad++ saves a buffer behind the front through a view of its
+        // own (`HostPlumbing`). That takes in the tab in front saved
+        // while the view showed another document, which a handler's
+        // switch can leave: its save point is not passed on either.
+        let _plumbing = codepp_editor::HostPlumbing::enter();
         // Through `bind_and_fill`, never a bare `activate_tab`: the save
         // reads this document straight back out and writes it to disk.
         self.bind_and_fill(ui, idx);
@@ -14294,6 +14308,11 @@ mod tests {
         /// Save All cleared its dirty glyph (one `mark_saved` per
         /// successful tab).
         mark_saved_calls: usize,
+        /// For each `mark_saved`, whether the shell had marked the work
+        /// as its own bookkeeping (`codepp_editor::host_plumbing`): a
+        /// real view's `SCN_SAVEPOINTREACHED` is then not passed on to
+        /// plugins.
+        mark_saved_as_bookkeeping: Vec<bool>,
         /// Tab-strip visibility shadow. Default `false` (visible)
         /// matches the real UI's startup state.
         tabbar_hidden: bool,
@@ -14664,6 +14683,8 @@ mod tests {
         }
         fn mark_saved(&mut self) {
             self.mark_saved_calls += 1;
+            self.mark_saved_as_bookkeeping
+                .push(codepp_editor::host_plumbing());
         }
         fn apply_lang(&mut self, lang: LangType) {
             self.styled_docs.insert(self.current_doc);
@@ -18928,6 +18949,47 @@ mod tests {
         assert_eq!(ui.buffer_text, "old B\n");
         let _ = shell.take_notifications();
         (shell, ui, dir, a, b)
+    }
+
+    /// A buffer saved from behind the front is in the view only for its
+    /// write, and what Scintilla notifies then, its save point among it,
+    /// is the host's bookkeeping: no plugin is told, as none is in
+    /// Notepad++, which saves such a buffer through a view of its own. The
+    /// buffer in front is saved in the view the user sees, and plugins
+    /// hear its save point.
+    #[test]
+    fn a_save_behind_the_front_is_the_hosts_bookkeeping_and_one_in_front_is_not() {
+        let (mut shell, mut ui, _dir, _a, _b) = shell_with_two_files();
+        let a_id = shell.tabs[0].id;
+
+        let (result, _) = announced_save(
+            &mut shell,
+            &mut ui,
+            &SaveRequest::Tab(a_id),
+            OnBeforeSave::Append(""),
+        );
+        result.unwrap();
+        assert_eq!(ui.mark_saved_as_bookkeeping, [true]);
+        assert!(
+            !codepp_editor::host_plumbing(),
+            "the mark outlived the save"
+        );
+
+        let (result, _) = announced_save(
+            &mut shell,
+            &mut ui,
+            &SaveRequest::Active,
+            OnBeforeSave::Append(""),
+        );
+        result.unwrap();
+        assert_eq!(ui.mark_saved_as_bookkeeping, [true, false]);
+
+        // The unannounced Save All visits the first tab and saves the
+        // second where it is.
+        ui.mark_saved_as_bookkeeping.clear();
+        assert!(shell.save_all(&mut ui).is_empty());
+        assert_eq!(ui.mark_saved_as_bookkeeping, [true, false]);
+        assert!(!codepp_editor::host_plumbing());
     }
 
     #[test]

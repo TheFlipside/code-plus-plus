@@ -479,6 +479,11 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // `NPPM_DMMSHOW` / `NPPM_DMMVIEWOTHERTAB` focus their panel once it
     // is on screen, as Notepad++ does; see `dock::request_panel_focus`.
     crate::dock::apply_requested_panel_focus();
+    // What the dispatch did to the editor, an EOL conversion say,
+    // Scintilla notified inside the borrow above, where no plugin could
+    // be told. Those notifications waited, and go out now, before the
+    // plugin's `SendMessage` returns.
+    flush_sci_notifications();
     // `Some` means the dispatch ran on the main thread with the borrow
     // now dropped, so a prompt it queued — the export Save-As, or
     // `NPPM_RELOADBUFFERID`'s reload confirmation — can be presented
@@ -486,6 +491,114 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // Notepad++ shows the same prompts.
     crate::present_deferred_dialogs();
     routed
+}
+
+// --- Scintilla's notifications, passed on to plugins ------------------------------
+//
+// The engine is `codepp_plugin_host::sci_relay`, shared with the other
+// backends. What this backend supplies is whether the host is free when
+// Scintilla notifies: whether nothing on the stack has the window's state
+// borrowed, so that a plugin's `NPPM_*` from its handler is answered. It
+// is when the notification comes from the user's typing or from a
+// plugin's own `SCI_*` message. It is not when a host command raised it
+// from inside `with_state`: then the engine queues a copy, and the queue
+// is delivered from a high-priority idle, or as the NPPM dispatch that
+// caused it ends.
+
+thread_local! {
+    /// Set while an idle or a timeout is queued to deliver the
+    /// notifications that waited.
+    static SCI_FLUSH_QUEUED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The `SCNotification` a `sci-notify` emission carries, or null.
+fn sci_notification_of(values: &[glib::Value]) -> *const codepp_plugin_host::SCNotification {
+    let Some(payload) = values.last() else {
+        return std::ptr::null();
+    };
+    // SAFETY: the value belongs to a `sci-notify` emission, whose payload
+    // Scintilla declares as a boxed `SCNotification*`; `g_value_get_boxed`
+    // returns that pointer or null.
+    unsafe { glib::gobject_ffi::g_value_get_boxed(payload.as_ptr()) }
+        .cast::<codepp_plugin_host::SCNotification>()
+        .cast_const()
+}
+
+/// Pass a notification of the main editor's on to the loaded plugins: at
+/// once if the host is free, through the queue if not. The first of the
+/// editor's `sci-notify` handlers, so plugins hear before the host acts.
+///
+/// `nmhdr.hwndFrom` is the widget, as Scintilla's GTK backend sets it,
+/// which is the handle plugins know the editor by.
+pub(crate) fn relay_sci_notification(values: &[glib::Value]) {
+    use codepp_plugin_host::sci_relay;
+    if !sci_relay::is_active() || crate::quitting() {
+        return;
+    }
+    let notification = sci_notification_of(values);
+    let free = crate::state::state_is_free();
+    // SAFETY: null, or the `SCNotification` of this emission, which
+    // Scintilla owns and keeps for the length of the handler.
+    if unsafe { sci_relay::relay(notification, None, free) } == sci_relay::Relayed::Queued {
+        // One a handler raised while the queue is being delivered is
+        // delivered by that same delivery. The one scheduled here is for
+        // what it leaves at its budget, and is not urgent: an idle ahead
+        // of input for every such notification would keep input and
+        // redraw waiting for as long as a plugin kept raising them.
+        schedule_sci_flush(sci_relay::is_flushing());
+    }
+}
+
+/// Deliver the Scintilla notifications that waited for the host to be
+/// free, if it is now. If it is not, try again shortly.
+pub(crate) fn flush_sci_notifications() {
+    use codepp_plugin_host::sci_relay;
+    if !sci_relay::has_queued() || crate::quitting() {
+        return;
+    }
+    if !crate::state::state_is_free() {
+        schedule_sci_flush(true);
+        return;
+    }
+    sci_relay::flush();
+}
+
+/// Have [`flush_sci_notifications`] run from the main loop: from an idle
+/// ahead of input and redraw, or, when `later`, from a timeout. The
+/// timeout is for a flush that found the state borrowed, which happens
+/// only in a main loop some host call runs with the borrow held; an idle
+/// would spin in that loop.
+///
+/// One delivery is scheduled at a time. So while a timeout is pending, a
+/// notification queued in the ordinary way waits for it, up to 50 ms,
+/// where it would otherwise have waited for the next idle; the end of
+/// an `NPPM_*` dispatch delivers what waits whatever is scheduled.
+fn schedule_sci_flush(later: bool) {
+    if SCI_FLUSH_QUEUED.with(|queued| queued.replace(true)) {
+        return;
+    }
+    if later {
+        glib::timeout_add_local(std::time::Duration::from_millis(50), || {
+            crate::at_callback_boundary("plugin:sci_flush:later", glib::ControlFlow::Break, || {
+                sci_flush_tick()
+            })
+        });
+    } else {
+        glib::idle_add_local_full(glib::Priority::HIGH, || {
+            crate::at_callback_boundary("plugin:sci_flush", glib::ControlFlow::Break, || {
+                sci_flush_tick()
+            })
+        });
+    }
+}
+
+/// What the idle or timeout [`schedule_sci_flush`] queued does, once.
+fn sci_flush_tick() -> glib::ControlFlow {
+    // Cleared first, so that a notification queued while plugins are told
+    // schedules a delivery of its own.
+    SCI_FLUSH_QUEUED.with(|queued| queued.set(false));
+    flush_sci_notifications();
+    glib::ControlFlow::Break
 }
 
 // --- plugin dock panels ------------------------------------------------------------
@@ -3149,6 +3262,10 @@ pub(crate) fn deliver_notifications() {
     }) else {
         return;
     };
+    // What Scintilla notified during the work these notifications are
+    // about was raised first, and is delivered first: a save's
+    // `SCN_SAVEPOINTREACHED` before its `NPPN_FILESAVED`, as in Notepad++.
+    flush_sci_notifications();
     if notes.is_empty() || targets.is_empty() {
         return;
     }
@@ -5531,4 +5648,192 @@ pub(crate) mod host_made_tests {
     /// A plugin command that is never run: the scenario loads no plugin,
     /// so `on_plugin_command` resolves nothing.
     extern "C" fn smoke_command() {}
+}
+
+#[cfg(test)]
+mod sci_relay_guards {
+    //! Where Scintilla's notifications reach plugins on this backend
+    //! (`relay_sci_notification`). Each placement compiles the other way
+    //! too, and what goes wrong then needs a real plugin to show: a
+    //! plugin told while the state is borrowed has its every `NPPM_*`
+    //! declined, and one told after the host has acted hears a
+    //! notification the host already answered.
+
+    use crate::source_scan::{code_only, fn_body, strip_test_modules};
+
+    fn squashed(src: &str, name: &str) -> String {
+        code_only(&fn_body(src, name)).split_whitespace().collect()
+    }
+
+    /// The relay is the first of the editor's `sci-notify` handlers, so
+    /// it runs first, and does nothing but relay: `run` connects it
+    /// before it connects any other signal handler of its own, calls
+    /// any function known to connect one to the editor, or hands the
+    /// editor's widget to anything but the pane it sits in.
+    #[test]
+    fn plugins_are_told_before_the_host_acts() {
+        let lib = include_str!("lib.rs");
+        assert_eq!(
+            squashed(lib, "connect_sci_relay"),
+            concat!(
+                "{sci_widget.connect_local(,false,|values|{crate::at_callback_boundary(,None,||",
+                "{plugin::relay_sci_notification(values);None})});}"
+            )
+        );
+        let run = squashed(lib, "run");
+        let relay = run
+            .find("connect_sci_relay(&sci_widget);")
+            .expect("`run` no longer connects the relay");
+        for later in [
+            "connect_perf_probes(",
+            "connect_sci_notify(",
+            "connect_file_drop(",
+        ] {
+            let at = run
+                .find(later)
+                .unwrap_or_else(|| panic!("`run` no longer has `{later}`"));
+            assert!(
+                relay < at,
+                "`{later}` comes before the relay, so a handler of the editor's notifications \
+                 may run ahead of the plugins'"
+            );
+        }
+        // Every other `sci-notify` handler of the editor is connected in
+        // one of the three functions above.
+        let code = strip_test_modules(&code_only(lib));
+        for name in [
+            "connect_perf_probes",
+            "connect_sci_notify",
+            "connect_file_drop",
+        ] {
+            assert!(
+                squashed(lib, name).contains("sci_widget.connect_local(,false,"),
+                "`{name}` no longer connects a `sci-notify` handler: update this guard"
+            );
+        }
+        // Whatever the widget's binding is called: every handler this
+        // file connects by a signal's name is in one of the four.
+        let connects = code.matches(".connect_local(").count();
+        let known: usize = [
+            "connect_sci_relay",
+            "connect_perf_probes",
+            "connect_sci_notify",
+            "connect_file_drop",
+        ]
+        .iter()
+        .map(|name| {
+            code_only(&fn_body(lib, name))
+                .matches(".connect_local(")
+                .count()
+        })
+        .sum();
+        assert_eq!(
+            connects, known,
+            "a `sci-notify` handler of the editor is connected somewhere this guard does not know"
+        );
+        // And nothing `run` does before it connects the relay connects
+        // anything at all, to the editor or otherwise.
+        assert!(
+            !run[..relay].contains("connect"),
+            "`run` connects a handler before the relay's"
+        );
+        // Nor does it hand the editor's widget to anything that might,
+        // out of this guard's sight: before the relay the widget is made
+        // and packed into its pane, and named nowhere else.
+        let before = &run[..relay];
+        assert!(before.contains("letsci_widget="));
+        assert!(before.contains("editor_dock_paned.pack1(&sci_widget,true,false);"));
+        assert_eq!(
+            before.matches("sci_widget").count(),
+            2,
+            "`run` uses the editor's widget before it connects the relay: if that connects \
+             a `sci-notify` handler, it runs ahead of the plugins'"
+        );
+        // Counted in production code: a test module's strings run over
+        // line ends, which `code_only` does not follow.
+        let src = strip_test_modules(&code_only(include_str!("lib.rs")))
+            + &strip_test_modules(&code_only(include_str!("plugin.rs")));
+        assert_eq!(
+            src.matches("relay_sci_notification(").count(),
+            2,
+            "notifications are passed on from somewhere besides that handler"
+        );
+    }
+
+    /// A plugin is told at once only while nothing has the state
+    /// borrowed, never once the quit has begun, and what is queued is
+    /// delivered only while the state is free.
+    #[test]
+    fn a_plugin_is_told_only_while_the_state_is_free() {
+        let src = include_str!("plugin.rs");
+        assert_eq!(
+            squashed(src, "relay_sci_notification"),
+            concat!(
+                "{usecodepp_plugin_host::sci_relay;",
+                "if!sci_relay::is_active()||crate::quitting(){return;}",
+                "letnotification=sci_notification_of(values);",
+                "letfree=crate::state::state_is_free();",
+                "ifunsafe{sci_relay::relay(notification,None,free)}==sci_relay::Relayed::Queued",
+                "{schedule_sci_flush(sci_relay::is_flushing());}}"
+            )
+        );
+        assert_eq!(
+            squashed(src, "flush_sci_notifications"),
+            concat!(
+                "{usecodepp_plugin_host::sci_relay;",
+                "if!sci_relay::has_queued()||crate::quitting(){return;}",
+                "if!crate::state::state_is_free(){schedule_sci_flush(true);return;}",
+                "sci_relay::flush();}"
+            )
+        );
+        let code = strip_test_modules(&code_only(src));
+        assert_eq!(
+            code.matches("sci_relay::flush()").count(),
+            1,
+            "the queue is delivered from somewhere that does not ask whether the state is free"
+        );
+        assert_eq!(code.matches("sci_relay::relay(").count(), 1);
+        // What "free" means: the state is installed and not borrowed.
+        assert_eq!(
+            squashed(include_str!("state.rs"), "state_is_free"),
+            concat!(
+                "{STATE.with(|s|s.borrow().clone())",
+                ".is_some_and(|state|state.try_borrow_mut().is_ok())}"
+            )
+        );
+        // The tick lowers its flag before it delivers, so a notification
+        // queued while plugins are told schedules a delivery of its own.
+        assert_eq!(
+            squashed(src, "sci_flush_tick"),
+            concat!(
+                "{SCI_FLUSH_QUEUED.with(|queued|queued.set(false));",
+                "flush_sci_notifications();glib::ControlFlow::Break}"
+            )
+        );
+    }
+
+    /// What a plugin's own message did to the editor is delivered before
+    /// that message returns, and what a host command did, before the
+    /// `NPPN_*` the command queued.
+    #[test]
+    fn what_waited_is_delivered_as_a_dispatch_ends_and_before_the_hosts_queue() {
+        let src = include_str!("plugin.rs");
+        let dispatch = squashed(src, "dispatch_nppm");
+        assert!(
+            dispatch.ends_with(concat!(
+                "crate::dock::apply_requested_panel_focus();flush_sci_notifications();",
+                "crate::present_deferred_dialogs();routed}"
+            )),
+            "`dispatch_nppm` no longer delivers what its dispatch left waiting"
+        );
+        let deliver = squashed(src, "deliver_notifications");
+        let borrow = deliver.find("with_state(").expect("no state read");
+        let flush = deliver
+            .find("flush_sci_notifications();")
+            .expect("queued Scintilla notifications are no longer delivered first");
+        let empty = deliver
+            .find("ifnotes.is_empty()||targets.is_empty(){return;}")
+            .expect("no early return");
+        assert!(borrow < flush && flush < empty);
+    }
 }

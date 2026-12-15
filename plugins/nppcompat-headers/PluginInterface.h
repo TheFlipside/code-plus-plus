@@ -177,11 +177,53 @@ typedef struct FuncItem_ {
  *      Windows and Linux, not at all if the host is asked to quit
  *      meanwhile (6).
  *   4. beNotified() is called for every NPPN_ notification delivered
- *      while the plugin is loaded. Code++ does not yet pass Scintilla's
- *      own SCN_ notifications on to it, as Notepad++ does: not the
- *      editor's, and not those of a Scintilla control made in the
- *      host's own window (NPPM_CREATESCINTILLAHANDLE with a NULL
- *      lParam or the npp handle).
+ *      while the plugin is loaded, and for Scintilla's own SCN_
+ *      notifications (nmhdr.code 2000 to 2999), as in Notepad++:
+ *        - Whose. The editor's, with nmhdr.hwndFrom the editor's
+ *          handle. On Windows also those of a Scintilla control made
+ *          in the host's own window (NPPM_CREATESCINTILLAHANDLE with a
+ *          NULL lParam or the npp handle), with hwndFrom that control,
+ *          so compare hwndFrom before acting on "the editor". On Linux
+ *          and macOS a plugin's own Scintilla notifies its
+ *          messageProc (5).
+ *        - Which. Every code, SCN_PAINTED and SCN_UPDATEUI included,
+ *          with the exceptions below, so a handler returns at once
+ *          for a code it does not use.
+ *          Of SCN_MODIFIED only those carrying an inserted or deleted
+ *          text, an undo or redo step or an indicator change, until a
+ *          plugin asks for more (NPPM_ADDSCNMODIFIEDFLAGS).
+ *        - When. One raised by the user's typing, or by a SCI_
+ *          message a plugin sent, arrives inside it and before the
+ *          host acts on it, as in Notepad++: the handler's own NPPM_
+ *          and SCI_ messages are answered, and a notification they
+ *          raise arrives nested inside the handler, so before the
+ *          plugins after this one hear the outer one. One raised by
+ *          the host's own work (Undo from its menu, a line-ending
+ *          conversion, a save's save point) arrives when that work is
+ *          done, in the order raised: before the NPPM_ message that
+ *          asked for it returns, and before the NPPN_ notifications
+ *          of the same command. On Windows NPPM_MENUCOMMAND posts its
+ *          command, so what that command raises follows the
+ *          message's return.
+ *          The text of one that waited (SCN_MODIFIED's, and the
+ *          string of an autocompletion, user-list or URI-dropped
+ *          notification) is a copy; position and the other numbers
+ *          are as they were when it was raised, and the document may
+ *          have changed since. The text of one passed on at once is
+ *          Scintilla's own memory, which every plugin is handed.
+ *          Either is valid for the call only: copy what you keep,
+ *          and do not write to it.
+ *        - What is not passed on. What the host does to a document
+ *          for its own bookkeeping: a file's text being put in as it
+ *          is opened or reloaded, and a document shown for a moment
+ *          to save it or read it from behind the tab in front.
+ *          Notepad++ does that work in a view of its own, and plugins
+ *          hear nothing of it there either (measured for a file
+ *          being opened). Nothing is passed on once the host has
+ *          begun to quit, and what was still waiting then is dropped.
+ *      A plugin is loaded when it is first needed (2), and hears
+ *      nothing before that. Until Phase 5 Code++ passed no SCN_
+ *      notification on at all.
  *   5. messageProc() is called for plugin-targeted Win32 messages
  *      that aren't NPPN/SCN notifications. On Linux and macOS it also
  *      receives the DMN_* notifications about the plugin's dock panels,
@@ -202,8 +244,10 @@ typedef struct FuncItem_ {
  *      loop. So NPPN_BEFORESHUTDOWN and NPPN_SHUTDOWN never arrive
  *      inside plugin code that is still running, and once they have
  *      been sent no NPPN_ or DMN_ notification follows and no plugin
- *      command runs; notifications from a plugin's own Scintilla
- *      controls are not affected. A quit asked for while plugins are
+ *      command runs. SCN_ notifications to beNotified stop when the
+ *      quit begins (4); those a Scintilla control of the plugin's own
+ *      sends to its messageProc, or to a window of the plugin's, are
+ *      not affected. A quit asked for while plugins are
  *      loading stops the load at its next step: a plugin loaded by then
  *      may hear the shutdown pair without having heard NPPN_READY — or
  *      NPPN_TBMODIFICATION, if the stop came before its turn — no
