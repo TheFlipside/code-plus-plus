@@ -1174,13 +1174,12 @@ pub trait HostServices {
     /// [`codepp_editor::EditorHandle::caret_line_column`] reads them.
     /// Drives [`NPPM_GETCURRENTLINE`] and [`NPPM_GETCURRENTCOLUMN`].
     fn caret_line_column(&self) -> (isize, isize);
-    /// Lang-type for buffer `id`, as Notepad++ numbers it (up to
-    /// `L_TYPESCRIPT`; from 86 up Code++'s numbers disagree with
-    /// Notepad++'s, DESIGN.md §7.4), or `-1` for an unknown id,
-    /// Notepad++'s answer. A built-in language answers its own
-    /// `LangType`, and a buffer in any User Defined Language answers
-    /// [`L_USER`]: the ids Code++ gives its UDLs follow the order of a
-    /// directory listing and never leave the process.
+    /// Lang-type for buffer `id`, as Notepad++ numbers it, or `-1`
+    /// for an unknown id, Notepad++'s answer. A built-in language
+    /// answers its own `LangType`, and a buffer in any User Defined
+    /// Language answers [`L_USER`]: the ids Code++ gives its UDLs
+    /// follow the order of a directory listing and never leave the
+    /// process.
     fn buffer_lang_type(&self, id: isize) -> i32;
     /// Short language name for `lang` (`NPPM_GETLANGUAGENAME`). N++
     /// uses the same string the user sees in the Language menu —

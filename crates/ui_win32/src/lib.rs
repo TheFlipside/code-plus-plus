@@ -527,7 +527,7 @@ const ID_ENCODING_UTF16_LE: u16 = 1403;
 const ID_ENCODING_UTF16_BE: u16 = 1404;
 
 // Language (1500-1599) — *dynamic*: cmd id = ID_LANGUAGE_BASE +
-// LangType numeric id. LangType ids run 0..=93 in the N++ ABI; we
+// LangType numeric id. LangType ids run 0..=97 in the N++ ABI; we
 // reserve a 100-wide window so the full set fits. `_END` is the
 // last valid id (inclusive), giving 100 slots [BASE, END].
 const ID_LANGUAGE_BASE: u16 = 1500;

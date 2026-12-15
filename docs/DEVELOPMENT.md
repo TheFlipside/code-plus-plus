@@ -651,7 +651,7 @@ Code++:
 of its last check is `updater.xml` in the configuration folder; delete
 it to make a check due at the next start.
 
-### Add or change an `NPPM_*` / `NPPN_*` / docking constant or menu id
+### Add or change an `NPPM_*` / `NPPN_*` / docking constant, menu id or language number
 
 Verify the number against Notepad++'s published headers, mechanically:
 
@@ -670,10 +670,22 @@ disagrees. A second pass fetches upstream's `Docking.h` and
 third pass fetches upstream's `menuCmdID.h` and diffs the `IDM_*` menu
 command ids in `plugins/nppcompat-headers/menuCmdID.h` and
 `crates/plugin-host/src/idm.rs`, which is where `ui_win32` takes the ids
-it maps for `NPPM_MENUCOMMAND`. In every pass a name of ours that
-upstream does not define fails (a message upstream renamed while keeping
-its number is only listed as renamed, as long as upstream's new name
-keeps that number), and so does a declaration in a form the check does
+it maps for `NPPM_MENUCOMMAND`. A fourth pass reads the `enum LangType`
+in upstream's `Notepad_plus_msgs.h`, which numbers the languages by
+position, and diffs the enum in our header of that name and the
+`lang_ids!` list in `crates/core/src/lang.rs`. There a language
+upstream has and ours lacks fails too, since a plugin may send its
+number, and so does an enumerator of upstream's the pass cannot number,
+and a language our header declares as a `#define`, other than an older
+name for an enumerator. The pass expands no macro, so it refuses an
+upstream header where a compiler could read another enum than it does:
+one that names `LangType` anywhere but where the enum opens, opens it
+inside a brace, uses `<%` for a brace, or defines a macro named like a
+language or holding `enum`, `LangType`, a language's name or a brace.
+In every pass a name of ours that upstream does not define fails (a
+message upstream renamed while keeping its number is only listed as
+renamed, as long as upstream's new name keeps that number), and so does
+a declaration in a form the check does
 not read: a Code++ addition needs a name of its own outside Notepad++'s,
 as `CODEPPM_*` messages have. The message pass compares the bases the
 messages count from, `NPPMSG`, `RUNCOMMAND_USER` and `NPPN_FIRST`, too,
@@ -693,8 +705,8 @@ its parentheses, which a compiler substitutes as text, fails as one the
 check could not evaluate. For an offline run pass local copies with
 `--header`, `--docking-header`, `--docking-resource` and
 `--menu-header`. Run it by its path, as above: it imports
-`abi_sources.py`, beside it, and `python -I` or `-P` leaves that folder
-off the import path.
+`abi_sources.py` and `abi_enums.py`, beside it, and `python -I` or `-P`
+leaves that folder off the import path.
 
 This is not optional diligence. Six message numbers were wrong for
 two phases, three of them landing on *other* real Notepad++ messages,
@@ -705,20 +717,23 @@ then turned out to have drifted the same way — `DMN_FIRST` was
 recognisable — because the checker did not read the docking headers
 yet. The menu ids were worse again: eleven of the 32 Win32 mapped were
 wrong, several on other Notepad++ commands, and so were 27 in the
-compat `menuCmdID.h`. An in-tree plugin compiled against the same
+compat `menuCmdID.h`. And the language numbers from 86 up were Code++'s
+own until the checker read the enum: a plugin asking about a Go buffer
+was told GDScript's number. An in-tree plugin compiled against the same
 constants cannot catch this; only a comparison with upstream (or a
 probe plugin loaded into a real Notepad++) can. A wrong number is not
 an unanswered message — it is a different message answered
 confidently. See DESIGN.md §7.4.
 
-When changing the checker itself, keep both its files clean under black,
-isort, flake8, pylint and `mypy --strict`, all at their default
+When changing the checker itself, keep its three files clean under
+black, isort, flake8, pylint and `mypy --strict`, all at their default
 settings, as `check.py`'s docstring asks. `abi_sources.py` reads the
-sources and `check.py` runs the passes, which keeps each under pylint's
-1000-line limit. pylint would have caught a bug in the first draft of
-the menu pass that, after one mismatch, hid the rest of the pass's
-report. And keep its work linear in the size of what it reads: half of
-that comes off the network, and a backtracking regular expression, a
+sources, `abi_enums.py` reads an enum's list, and `check.py` runs the
+passes, which keeps each under pylint's 1000-line limit. pylint would
+have caught a bug in the first draft of the menu pass that, after one
+mismatch, hid the rest of the pass's report. And keep its work linear
+in the size of what it reads: half of that comes off the network, and a
+backtracking regular expression, a list built of every match of one, a
 resolution by repeated passes and Python's own parser, handed a long
 f-string, each turned a crafted header under the 1 MiB cap into a minute
 or more of CPU until they were replaced or screened. So it hands the

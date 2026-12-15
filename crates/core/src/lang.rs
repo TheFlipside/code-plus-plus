@@ -11,10 +11,11 @@
 //! which names no particular User Defined Language; and the numbers it
 //! gives its User Defined Languages, which plugins never see.
 //!
-//! The set of `pub const`s below covers the entire `LangType_` from
-//! `plugins/nppcompat-headers/Notepad_plus_msgs.h`. Numeric values
-//! must stay aligned with that header — the static asserts in
-//! `tests` catch a drift.
+//! The constants below ([`LANG_IDS`]) cover the whole of Notepad++'s
+//! `enum LangType`, with its numbers. `tools/npp-abi-check` compares
+//! them, and the enum in
+//! `plugins/nppcompat-headers/Notepad_plus_msgs.h`, with upstream's
+//! published header; the tests here pin them against themselves.
 //!
 //! # Phase 4 m6 — table-driven design
 //!
@@ -35,12 +36,11 @@ use std::path::Path;
 pub struct LangType(pub i32);
 
 impl LangType {
-    /// The number itself, as Notepad++ numbers languages up to
-    /// `L_TYPESCRIPT` (85); from 86 up Code++'s numbers disagree with
-    /// Notepad++'s (DESIGN.md §7.4). Plugins are told this for a built-in
-    /// language. A User Defined Language's number,
-    /// which this returns too, never reaches a plugin: the shell answers
-    /// `L_USER` for every User Defined Language buffer.
+    /// The number itself, which for a built-in language is its number
+    /// in Notepad++'s `enum LangType`. Plugins are told this for a
+    /// built-in language. A User Defined Language's number, which this
+    /// returns too, never reaches a plugin: the shell answers `L_USER`
+    /// for every User Defined Language buffer.
     #[inline]
     #[must_use]
     pub fn as_npp_id(self) -> i32 {
@@ -143,6 +143,70 @@ impl LangType {
     #[must_use]
     pub fn language_desc(self) -> Option<&'static str> {
         LANG_TABLE.iter().find(|e| e.lang == self).map(|e| e.desc)
+    }
+
+    /// The name `session.xml` keeps this language under: its identifier
+    /// in [`LANG_IDS`], such as `L_CPP`.
+    ///
+    /// A session keeps a name and not the number because the number is
+    /// only as stable as the list it indexes: Code++'s own numbers from
+    /// 86 up named other languages until they were made Notepad++'s, and
+    /// a session written before then would have been read wrongly after.
+    /// These names are Code++'s to keep: a constant renamed here keeps
+    /// answering to the name sessions already hold
+    /// ([`Self::from_session_name`]).
+    ///
+    /// `None` for what a session cannot name: `L_USER`, which is no
+    /// particular language; `L_EXTERNAL` and every number past it, which
+    /// Notepad++ hands to plugins' lexers in the order they load; and
+    /// any other number [`LANG_IDS`] does not hold, a User Defined
+    /// Language's among them, which is kept by its own name.
+    #[must_use]
+    pub fn session_name(self) -> Option<&'static str> {
+        if self == L_USER || self.0 >= L_EXTERNAL.0 {
+            return None;
+        }
+        LANG_IDS
+            .iter()
+            .find(|(_, lang)| *lang == self)
+            .map(|(name, _)| *name)
+    }
+
+    /// The language [`Self::session_name`] gave `name`, compared exactly.
+    /// `None` for any other text, including the name of a language this
+    /// build does not have.
+    #[must_use]
+    pub fn from_session_name(name: &str) -> Option<Self> {
+        LANG_IDS
+            .iter()
+            .find(|(id, _)| *id == name)
+            .map(|(_, lang)| *lang)
+            .filter(|lang| lang.session_name().is_some())
+    }
+
+    /// The language a `session.xml` written before languages were kept
+    /// by name meant by `number`, its `lang` attribute.
+    ///
+    /// Up to `L_TYPESCRIPT` (85) the numbers were Notepad++'s, as they
+    /// are now. From 86 up they were Code++'s own: 86 was `GDScript`,
+    /// where Notepad++ and Code++ now have JSON5, and JSON5 was 94.
+    /// Those are mapped to the language Code++ showed for them. `None`
+    /// for 93, the old `L_EXTERNAL`, and for every other number, which
+    /// named no language Code++ had.
+    #[must_use]
+    pub fn from_legacy_session_number(number: i32) -> Option<Self> {
+        match number {
+            0..=85 => Some(Self(number)),
+            86 => Some(L_GDSCRIPT),
+            87 => Some(L_HOLLYWOOD),
+            88 => Some(L_GOLANG),
+            89 => Some(L_RAKU),
+            90 => Some(L_TOML),
+            91 => Some(L_SAS),
+            92 => Some(L_ERRORLIST),
+            94 => Some(L_JSON5),
+            _ => None,
+        }
     }
 }
 
@@ -1018,9 +1082,13 @@ pub const LANG_TABLE: &[LangEntry] = &[
     },
 ];
 
-// --- Numeric ids must match `LangType_` in
-// plugins/nppcompat-headers/Notepad_plus_msgs.h verbatim. The header
-// is the public ABI; this module mirrors it.
+// --- Numeric ids are Notepad++'s `enum LangType`, which its published
+// `Notepad_plus_msgs.h` numbers by position and only ever appends to,
+// before `L_EXTERNAL`. `tools/npp-abi-check` compares the block below,
+// and the enum in plugins/nppcompat-headers/Notepad_plus_msgs.h, with
+// upstream's. Until Phase 5 the numbers from 86 up were Code++'s own
+// and named other languages than Notepad++'s do
+// ([`LangType::from_legacy_session_number`]).
 //
 // **Variants intentionally absent from `LANG_TABLE`** (so
 // `language_name`/`lexer_name`/`language_desc` return `None`):
@@ -1032,123 +1100,152 @@ pub const LANG_TABLE: &[LangEntry] = &[
 //   `codepp_udl::UDL_LANG_TYPE_BASE`).
 // - `L_FLASH` (id 27) — ActionScript / Flash; no Lexilla lexer
 //   that maps to N++'s `LexFlash` registration. Out of menu scope.
-// - `L_JS` (id 19) — N++ keeps two JavaScript ids: this older
-//   `L_JS` and the newer `L_JAVASCRIPT` (id 58). Code++ resolves
-//   `.js` extensions to `L_JAVASCRIPT` (the canonical entry); a
-//   plugin can still set `L_JS` via `NPPM_SETBUFFERLANGTYPE` and
-//   it round-trips through the i32 boundary.
+// - `L_JS_EMBEDDED` (id 19) — N++ keeps two JavaScript ids: this
+//   older one, which it called `L_JS`, and the newer `L_JAVASCRIPT`
+//   (id 58). Code++ resolves `.js` extensions to `L_JAVASCRIPT` (the
+//   canonical entry); a plugin can still set this one via
+//   `NPPM_SETBUFFERLANGTYPE` and it round-trips through the i32
+//   boundary.
 // - `L_SEARCHRESULT` (id 47) — N++ uses this for its own search-
 //   results panel; Code++'s FIF dock has its own model. Not a
 //   user-pickable language.
-// - `L_EXTERNAL` (id 93) — placeholder for plugin-defined external
-//   lexers; no built-in mapping.
+// - `L_MSSQL` (id 87), `L_ESCSEQ` (id 95), `L_STTXT` (id 96) —
+//   languages Notepad++ has and Code++ does not yet: the numbers are
+//   here so that a plugin's are understood, and nothing more.
+// - `L_EXTERNAL` (id 97) — where plugin-defined external lexers
+//   begin; no built-in mapping.
 //
 // A future contributor adding a row for one of these should
 // double-check the menu / detector implications before bringing
 // it back into scope.
 
-pub const L_TEXT: LangType = LangType(0);
-pub const L_PHP: LangType = LangType(1);
-pub const L_C: LangType = LangType(2);
-pub const L_CPP: LangType = LangType(3);
-pub const L_CS: LangType = LangType(4);
-pub const L_OBJC: LangType = LangType(5);
-pub const L_JAVA: LangType = LangType(6);
-pub const L_RC: LangType = LangType(7);
-pub const L_HTML: LangType = LangType(8);
-pub const L_XML: LangType = LangType(9);
-pub const L_MAKEFILE: LangType = LangType(10);
-pub const L_PASCAL: LangType = LangType(11);
-pub const L_BATCH: LangType = LangType(12);
-pub const L_INI: LangType = LangType(13);
-pub const L_ASCII: LangType = LangType(14);
-pub const L_USER: LangType = LangType(15);
-pub const L_ASP: LangType = LangType(16);
-pub const L_SQL: LangType = LangType(17);
-pub const L_VB: LangType = LangType(18);
-pub const L_JS: LangType = LangType(19);
-pub const L_CSS: LangType = LangType(20);
-pub const L_PERL: LangType = LangType(21);
-pub const L_PYTHON: LangType = LangType(22);
-pub const L_LUA: LangType = LangType(23);
-pub const L_TEX: LangType = LangType(24);
-pub const L_FORTRAN: LangType = LangType(25);
-pub const L_BASH: LangType = LangType(26);
-pub const L_FLASH: LangType = LangType(27);
-pub const L_NSIS: LangType = LangType(28);
-pub const L_TCL: LangType = LangType(29);
-pub const L_LISP: LangType = LangType(30);
-pub const L_SCHEME: LangType = LangType(31);
-pub const L_ASM: LangType = LangType(32);
-pub const L_DIFF: LangType = LangType(33);
-pub const L_PROPS: LangType = LangType(34);
-pub const L_PS: LangType = LangType(35);
-pub const L_RUBY: LangType = LangType(36);
-pub const L_SMALLTALK: LangType = LangType(37);
-pub const L_VHDL: LangType = LangType(38);
-pub const L_KIX: LangType = LangType(39);
-pub const L_AU3: LangType = LangType(40);
-pub const L_CAML: LangType = LangType(41);
-pub const L_ADA: LangType = LangType(42);
-pub const L_VERILOG: LangType = LangType(43);
-pub const L_MATLAB: LangType = LangType(44);
-pub const L_HASKELL: LangType = LangType(45);
-pub const L_INNO: LangType = LangType(46);
-pub const L_SEARCHRESULT: LangType = LangType(47);
-pub const L_CMAKE: LangType = LangType(48);
-pub const L_YAML: LangType = LangType(49);
-pub const L_COBOL: LangType = LangType(50);
-pub const L_GUI4CLI: LangType = LangType(51);
-pub const L_D: LangType = LangType(52);
-pub const L_POWERSHELL: LangType = LangType(53);
-pub const L_R: LangType = LangType(54);
-pub const L_JSP: LangType = LangType(55);
-pub const L_COFFEESCRIPT: LangType = LangType(56);
-pub const L_JSON: LangType = LangType(57);
-pub const L_JAVASCRIPT: LangType = LangType(58);
-pub const L_FORTRAN_77: LangType = LangType(59);
-pub const L_BAANC: LangType = LangType(60);
-pub const L_SREC: LangType = LangType(61);
-pub const L_IHEX: LangType = LangType(62);
-pub const L_TEHEX: LangType = LangType(63);
-pub const L_SWIFT: LangType = LangType(64);
-pub const L_ASN1: LangType = LangType(65);
-pub const L_AVS: LangType = LangType(66);
-pub const L_BLITZBASIC: LangType = LangType(67);
-pub const L_PUREBASIC: LangType = LangType(68);
-pub const L_FREEBASIC: LangType = LangType(69);
-pub const L_CSOUND: LangType = LangType(70);
-pub const L_ERLANG: LangType = LangType(71);
-pub const L_ESCRIPT: LangType = LangType(72);
-pub const L_FORTH: LangType = LangType(73);
-pub const L_LATEX: LangType = LangType(74);
-pub const L_MMIXAL: LangType = LangType(75);
-pub const L_NIM: LangType = LangType(76);
-pub const L_NNCRONTAB: LangType = LangType(77);
-pub const L_OSCRIPT: LangType = LangType(78);
-pub const L_REBOL: LangType = LangType(79);
-pub const L_REGISTRY: LangType = LangType(80);
-pub const L_RUST: LangType = LangType(81);
-pub const L_SPICE: LangType = LangType(82);
-pub const L_TXT2TAGS: LangType = LangType(83);
-pub const L_VISUALPROLOG: LangType = LangType(84);
-pub const L_TYPESCRIPT: LangType = LangType(85);
-pub const L_GDSCRIPT: LangType = LangType(86);
-pub const L_HOLLYWOOD: LangType = LangType(87);
-pub const L_GOLANG: LangType = LangType(88);
-pub const L_RAKU: LangType = LangType(89);
-pub const L_TOML: LangType = LangType(90);
-pub const L_SAS: LangType = LangType(91);
-pub const L_ERRORLIST: LangType = LangType(92);
-pub const L_EXTERNAL: LangType = LangType(93);
-/// Notepad++ added JSON5 as a distinct language id in a recent
-/// release. **Its number there is 86, not 94**: Code++ placed it past
-/// `L_EXTERNAL`, and its numbers from 86 up disagree with Notepad++'s
-/// (DESIGN.md §7.4). Kept distinct from [`L_JSON`] so the menu can show two
-/// alphabetically-adjacent entries (`JSON` / `JSON5`) and a
-/// plugin can address either independently via
-/// `NPPM_SETBUFFERLANGTYPE`.
-pub const L_JSON5: LangType = LangType(94);
+/// Declares every language constant with its number, and
+/// [`LANG_IDS`], which names each: one list, so that a constant cannot
+/// be added without its name. `tools/npp-abi-check` reads the
+/// `NAME = number,` lines of the one invocation below.
+macro_rules! lang_ids {
+    ($($(#[$doc:meta])* $name:ident = $id:literal,)*) => {
+        $(
+            $(#[$doc])*
+            pub const $name: LangType = LangType($id);
+        )*
+
+        /// Every language constant, by its identifier in Notepad++'s
+        /// `enum LangType`, in the enum's order.
+        pub const LANG_IDS: &[(&str, LangType)] = &[$((stringify!($name), $name)),*];
+    };
+}
+
+lang_ids! {
+    L_TEXT = 0,
+    L_PHP = 1,
+    L_C = 2,
+    L_CPP = 3,
+    L_CS = 4,
+    L_OBJC = 5,
+    L_JAVA = 6,
+    L_RC = 7,
+    L_HTML = 8,
+    L_XML = 9,
+    L_MAKEFILE = 10,
+    L_PASCAL = 11,
+    L_BATCH = 12,
+    L_INI = 13,
+    L_ASCII = 14,
+    L_USER = 15,
+    L_ASP = 16,
+    L_SQL = 17,
+    L_VB = 18,
+    /// JavaScript embedded in HTML. Notepad++ called it `L_JS` until it
+    /// renamed it; use [`L_JAVASCRIPT`] for a JavaScript file.
+    L_JS_EMBEDDED = 19,
+    L_CSS = 20,
+    L_PERL = 21,
+    L_PYTHON = 22,
+    L_LUA = 23,
+    L_TEX = 24,
+    L_FORTRAN = 25,
+    L_BASH = 26,
+    L_FLASH = 27,
+    L_NSIS = 28,
+    L_TCL = 29,
+    L_LISP = 30,
+    L_SCHEME = 31,
+    L_ASM = 32,
+    L_DIFF = 33,
+    L_PROPS = 34,
+    L_PS = 35,
+    L_RUBY = 36,
+    L_SMALLTALK = 37,
+    L_VHDL = 38,
+    L_KIX = 39,
+    L_AU3 = 40,
+    L_CAML = 41,
+    L_ADA = 42,
+    L_VERILOG = 43,
+    L_MATLAB = 44,
+    L_HASKELL = 45,
+    L_INNO = 46,
+    L_SEARCHRESULT = 47,
+    L_CMAKE = 48,
+    L_YAML = 49,
+    L_COBOL = 50,
+    L_GUI4CLI = 51,
+    L_D = 52,
+    L_POWERSHELL = 53,
+    L_R = 54,
+    L_JSP = 55,
+    L_COFFEESCRIPT = 56,
+    L_JSON = 57,
+    L_JAVASCRIPT = 58,
+    L_FORTRAN_77 = 59,
+    L_BAANC = 60,
+    L_SREC = 61,
+    L_IHEX = 62,
+    L_TEHEX = 63,
+    L_SWIFT = 64,
+    L_ASN1 = 65,
+    L_AVS = 66,
+    L_BLITZBASIC = 67,
+    L_PUREBASIC = 68,
+    L_FREEBASIC = 69,
+    L_CSOUND = 70,
+    L_ERLANG = 71,
+    L_ESCRIPT = 72,
+    L_FORTH = 73,
+    L_LATEX = 74,
+    L_MMIXAL = 75,
+    L_NIM = 76,
+    L_NNCRONTAB = 77,
+    L_OSCRIPT = 78,
+    L_REBOL = 79,
+    L_REGISTRY = 80,
+    L_RUST = 81,
+    L_SPICE = 82,
+    L_TXT2TAGS = 83,
+    L_VISUALPROLOG = 84,
+    L_TYPESCRIPT = 85,
+    /// JSON5, kept distinct from [`L_JSON`] so the menu can show two
+    /// alphabetically adjacent entries (`JSON` / `JSON5`) and a plugin can
+    /// address either through `NPPM_SETBUFFERLANGTYPE`.
+    L_JSON5 = 86,
+    /// Microsoft Transact-SQL. No row in [`LANG_TABLE`] yet.
+    L_MSSQL = 87,
+    L_GDSCRIPT = 88,
+    L_HOLLYWOOD = 89,
+    L_GOLANG = 90,
+    L_RAKU = 91,
+    L_TOML = 92,
+    L_SAS = 93,
+    L_ERRORLIST = 94,
+    /// ANSI escape sequences. No row in [`LANG_TABLE`] yet.
+    L_ESCSEQ = 95,
+    /// IEC 61131-3 Structured Text. No row in [`LANG_TABLE`] yet.
+    L_STTXT = 96,
+    /// The end of Notepad++'s enumerated languages: it numbers a plugin's
+    /// external lexers from here up. Always the last.
+    L_EXTERNAL = 97,
+}
 
 /// Space-separated primary keyword list for C, installed via
 /// `SCI_SETKEYWORDS(0, ...)` (the `LexCPP` lexer's `SCE_C_WORD` class).
@@ -15727,14 +15824,110 @@ mod tests {
         assert_eq!(L_CPP.as_npp_id(), 3);
         assert_eq!(L_PYTHON.as_npp_id(), 22);
         assert_eq!(L_RUST.as_npp_id(), 81);
-        assert_eq!(L_EXTERNAL.as_npp_id(), 93);
-        // L_JSON5 sits one past L_EXTERNAL — pin the value here so
-        // the compat header's implicit enum sequencing
-        // (`L_EXTERNAL = 93`, `L_JSON5` next) and this constant
-        // stay aligned. Drift between the two would mean a plugin
-        // compiled against the C header sees a different value
-        // than the Rust dispatcher resolves.
-        assert_eq!(L_JSON5.as_npp_id(), 94);
+        assert_eq!(L_TYPESCRIPT.as_npp_id(), 85);
+        // From here up the numbers were Code++'s own until Phase 5:
+        // these are Notepad++'s, as its published header's enum gives
+        // them by position.
+        assert_eq!(L_JSON5.as_npp_id(), 86);
+        assert_eq!(L_MSSQL.as_npp_id(), 87);
+        assert_eq!(L_GDSCRIPT.as_npp_id(), 88);
+        assert_eq!(L_HOLLYWOOD.as_npp_id(), 89);
+        assert_eq!(L_GOLANG.as_npp_id(), 90);
+        assert_eq!(L_RAKU.as_npp_id(), 91);
+        assert_eq!(L_TOML.as_npp_id(), 92);
+        assert_eq!(L_SAS.as_npp_id(), 93);
+        assert_eq!(L_ERRORLIST.as_npp_id(), 94);
+        assert_eq!(L_ESCSEQ.as_npp_id(), 95);
+        assert_eq!(L_STTXT.as_npp_id(), 96);
+        assert_eq!(L_EXTERNAL.as_npp_id(), 97);
+    }
+
+    /// The constants number the enum by position, with no gap and no
+    /// repeat, and `L_EXTERNAL` is the last, as in Notepad++'s header.
+    #[test]
+    fn lang_ids_count_up_from_zero_and_end_at_l_external() {
+        for (at, (name, lang)) in LANG_IDS.iter().enumerate() {
+            assert_eq!(lang.as_npp_id(), i32::try_from(at).unwrap(), "{name}");
+            assert!(name.starts_with("L_"), "{name}");
+        }
+        assert_eq!(LANG_IDS.last(), Some(&("L_EXTERNAL", L_EXTERNAL)));
+        // Every row of the table is one of them, and below `L_EXTERNAL`.
+        for entry in LANG_TABLE {
+            assert!(
+                entry.lang.as_npp_id() < L_EXTERNAL.as_npp_id(),
+                "{}",
+                entry.menu_label
+            );
+            assert!(LANG_IDS.iter().any(|(_, lang)| *lang == entry.lang));
+        }
+    }
+
+    /// A session keeps a built-in language by the name of its constant,
+    /// which reads back as the same language; and it has no name for
+    /// what it cannot keep.
+    #[test]
+    fn session_names_round_trip_and_leave_out_what_a_session_cannot_name() {
+        assert_eq!(L_CPP.session_name(), Some("L_CPP"));
+        assert_eq!(L_GOLANG.session_name(), Some("L_GOLANG"));
+        assert_eq!(L_JS_EMBEDDED.session_name(), Some("L_JS_EMBEDDED"));
+        for (name, lang) in LANG_IDS {
+            if *lang == L_USER || *lang == L_EXTERNAL {
+                assert_eq!(lang.session_name(), None, "{name}");
+                assert_eq!(LangType::from_session_name(name), None, "{name}");
+            } else {
+                assert_eq!(lang.session_name(), Some(*name));
+                assert_eq!(LangType::from_session_name(name), Some(*lang));
+            }
+        }
+        // Every language a tab can be given from the menu has a name.
+        for entry in LANG_TABLE {
+            assert!(entry.lang.session_name().is_some(), "{}", entry.menu_label);
+        }
+        // Past the enum, a User Defined Language's range included, and
+        // below it: no name.
+        for number in [-1, 98, 1024, 9999] {
+            assert_eq!(LangType(number).session_name(), None, "{number}");
+        }
+        // Compared exactly, and nothing else is a name.
+        for text in ["", "l_cpp", "L_CPP ", "CPP", "C++", "3", "L_NOPE"] {
+            assert_eq!(LangType::from_session_name(text), None, "{text:?}");
+        }
+    }
+
+    /// A number from a session written before languages were kept by
+    /// name is read as the language Code++ meant by it then.
+    #[test]
+    fn a_legacy_session_number_is_the_language_it_named_then() {
+        let legacy = LangType::from_legacy_session_number;
+        // Notepad++'s numbers then as now.
+        assert_eq!(legacy(0), Some(L_TEXT));
+        assert_eq!(legacy(3), Some(L_CPP));
+        assert_eq!(legacy(81), Some(L_RUST));
+        assert_eq!(legacy(85), Some(L_TYPESCRIPT));
+        // Code++'s own, each another number now.
+        assert_eq!(legacy(86), Some(L_GDSCRIPT));
+        assert_eq!(legacy(87), Some(L_HOLLYWOOD));
+        assert_eq!(legacy(88), Some(L_GOLANG));
+        assert_eq!(legacy(89), Some(L_RAKU));
+        assert_eq!(legacy(90), Some(L_TOML));
+        assert_eq!(legacy(91), Some(L_SAS));
+        assert_eq!(legacy(92), Some(L_ERRORLIST));
+        assert_eq!(legacy(94), Some(L_JSON5));
+        for (number, lang) in (86..=92).zip([
+            L_GDSCRIPT,
+            L_HOLLYWOOD,
+            L_GOLANG,
+            L_RAKU,
+            L_TOML,
+            L_SAS,
+            L_ERRORLIST,
+        ]) {
+            assert_ne!(lang.as_npp_id(), number, "the number moved");
+        }
+        // The old `L_EXTERNAL`, and what named nothing.
+        for number in [93, 95, 96, 97, 1024, -1, i32::MIN, i32::MAX] {
+            assert_eq!(legacy(number), None, "{number}");
+        }
     }
 
     #[test]

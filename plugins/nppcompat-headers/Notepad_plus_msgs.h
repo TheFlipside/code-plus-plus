@@ -1342,18 +1342,28 @@ typedef int EolType;
 #endif
 
 /*
- * Lang-type IDs returned by NPPM_GETCURRENTLANGTYPE etc. These match
- * Notepad++'s `LangType` enum in numeric order up to L_TYPESCRIPT (85).
- * From 86 up they do not yet: Notepad++ has L_JSON5 and L_MSSQL there,
- * and two more before its L_EXTERNAL (97); see DESIGN.md §7.4. Phase 3
- * ships the txt/cpp/rust/python entries; the rest land with Phase 4's
- * lexer wiring. A buffer in any User Defined Language reports L_USER.
+ * Lang-type IDs returned by NPPM_GETCURRENTLANGTYPE etc.: Notepad++'s
+ * `LangType` enum, with its numbers, which it gives by position and
+ * only ever appends to, before L_EXTERNAL. tools/npp-abi-check compares
+ * this enum with Notepad++'s published header.
+ *
+ * Until Phase 5 the numbers from 86 up were Code++'s own and named
+ * other languages than Notepad++'s do (L_GOLANG was 88, which is
+ * L_GDSCRIPT); a plugin built against that header needs a rebuild
+ * (DESIGN.md §7.4).
+ *
+ * Code++ has no language yet for L_MSSQL, L_ESCSEQ and L_STTXT, nor for
+ * a few older ones (L_ASCII, L_FLASH, L_JS_EMBEDDED, L_SEARCHRESULT): a
+ * buffer may be set to one and reports it, and is shown as plain text.
+ * A buffer in any User Defined Language reports L_USER. L_EXTERNAL is
+ * where Notepad++ begins numbering plugins' external lexers, which
+ * Code++ does not load.
  */
 typedef enum LangType_ {
     L_TEXT = 0,
     L_PHP, L_C, L_CPP, L_CS, L_OBJC, L_JAVA, L_RC, L_HTML, L_XML,
     L_MAKEFILE, L_PASCAL, L_BATCH, L_INI, L_ASCII, L_USER, L_ASP,
-    L_SQL, L_VB, L_JS, L_CSS, L_PERL, L_PYTHON, L_LUA, L_TEX,
+    L_SQL, L_VB, L_JS_EMBEDDED, L_CSS, L_PERL, L_PYTHON, L_LUA, L_TEX,
     L_FORTRAN, L_BASH, L_FLASH, L_NSIS, L_TCL, L_LISP, L_SCHEME,
     L_ASM, L_DIFF, L_PROPS, L_PS, L_RUBY, L_SMALLTALK, L_VHDL,
     L_KIX, L_AU3, L_CAML, L_ADA, L_VERILOG, L_MATLAB, L_HASKELL,
@@ -1363,14 +1373,16 @@ typedef enum LangType_ {
     L_SWIFT, L_ASN1, L_AVS, L_BLITZBASIC, L_PUREBASIC, L_FREEBASIC,
     L_CSOUND, L_ERLANG, L_ESCRIPT, L_FORTH, L_LATEX, L_MMIXAL,
     L_NIM, L_NNCRONTAB, L_OSCRIPT, L_REBOL, L_REGISTRY, L_RUST,
-    L_SPICE, L_TXT2TAGS, L_VISUALPROLOG, L_TYPESCRIPT, L_GDSCRIPT,
-    L_HOLLYWOOD, L_GOLANG, L_RAKU, L_TOML, L_SAS, L_ERRORLIST,
-    L_EXTERNAL,
-    /* JSON5 — distinct from L_JSON so plugins can address either
-       independently via NPPM_SETBUFFERLANGTYPE. Same lexer
-       backing (LexJSON parses both flavours). */
-    L_JSON5
+    L_SPICE, L_TXT2TAGS, L_VISUALPROLOG, L_TYPESCRIPT, L_JSON5,
+    L_MSSQL, L_GDSCRIPT, L_HOLLYWOOD, L_GOLANG, L_RAKU, L_TOML,
+    L_SAS, L_ERRORLIST, L_ESCSEQ, L_STTXT,
+    /* The end of the enumerated languages: always the last. */
+    L_EXTERNAL
 } LangType;
+
+/* Notepad++'s name for L_JS_EMBEDDED until it renamed it: JavaScript
+ * embedded in HTML. Use L_JAVASCRIPT for a JavaScript file. */
+#define L_JS L_JS_EMBEDDED
 
 /* ------------------------------------------------------------------ */
 /* NPPN_* — notification codes (Code++ -> plugin via beNotified())     */

@@ -16,13 +16,11 @@ use crate::UdlDefinition;
 
 /// Base `LangType` numeric id for dynamically-registered UDLs.
 ///
-/// The built-in language constant range tops out at `L_EXTERNAL`:
-/// 93 in Code++'s compat header
-/// (`plugins/nppcompat-headers/Notepad_plus_msgs.h`) and 97 in
-/// Notepad++'s, whose numbers from 86 up Code++ does not match yet
-/// (DESIGN.md §7.4). Starting UDL ids at `1024` leaves ~930 slots for
-/// future N++ additions (well past N++'s ~1-per-year growth rate)
-/// before any collision.
+/// The built-in language constant range tops out at `L_EXTERNAL`, 97
+/// in Notepad++'s header and in Code++'s
+/// (`plugins/nppcompat-headers/Notepad_plus_msgs.h`). Starting UDL ids
+/// at `1024` leaves ~925 slots for future N++ additions (well past
+/// N++'s ~1-per-year growth rate) before any collision.
 ///
 /// **These ids never leave Code++'s process.** A plugin asking a UDL
 /// buffer's language gets `L_USER = 15`, Notepad++'s public API contract
@@ -697,7 +695,7 @@ mod tests {
     fn is_udl_lang_id_boundary_checks() {
         // Below the range.
         assert!(!is_udl_lang_id(0));
-        assert!(!is_udl_lang_id(93)); // L_EXTERNAL — last built-in
+        assert!(!is_udl_lang_id(97)); // L_EXTERNAL — last built-in
         assert!(!is_udl_lang_id(1023));
         // Inside the range.
         assert!(is_udl_lang_id(UDL_LANG_TYPE_BASE));

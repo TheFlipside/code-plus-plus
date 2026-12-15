@@ -111,48 +111,60 @@ pub struct Tab {
         default
     )]
     pub custom_name: Option<String>,
-    /// N++-compatible `LangType` id for this buffer. Persisted as
-    /// the raw `i32` so the wire format matches what plugins see
-    /// over `NPPM_GETBUFFERLANGTYPE` — including unknown future
-    /// values that Code++'s `LANG_TABLE` doesn't recognise yet.
-    /// `None` means "no stored override" — the load path falls
-    /// back to extension-based auto-detection for path-bound tabs
-    /// or `L_TEXT` for untitled. On save the value comes from
-    /// `shell::Tab.lang`, which the Language menu writes when the
-    /// user picks a different language; the next restore brings
-    /// the choice back so manual overrides survive relaunches.
-    /// Older session.xml files round-trip cleanly thanks to
-    /// `default`.
+    /// The built-in language of this buffer, by name:
+    /// `LangType::session_name`, such as `L_CPP`. `None` means "no stored
+    /// override": the load path falls back to extension-based
+    /// auto-detection for path-bound tabs, or `L_TEXT` for untitled. On
+    /// save the value comes from `shell::Tab.lang`, which the Language
+    /// menu writes when the user picks a different language; the next
+    /// restore brings the choice back, so manual overrides survive
+    /// relaunches.
     ///
-    /// **Never carries a User Defined Language the host recognises.**
-    /// Those are written to [`Self::udl`] by name instead, because a
-    /// UDL's numeric id is assigned in directory-scan order and so
-    /// names a different language once the `userDefineLangs/` set
-    /// changes. Two things can still put a UDL-range *number* here: a
-    /// session.xml written before that split; and an id no UDL claims,
-    /// which a tab holds only when the host's registry changed under it
-    /// (plugins are never given these ids, and nothing may set one the
-    /// registry does not hold), and which is written verbatim under this
-    /// field's stated "unknown values survive" contract. The load path
-    /// declines both and replaces them with extension detection, as it
-    /// does `L_USER` and a negative number, which name no language a tab
-    /// may have. See [`Self::udl`].
-    #[serde(rename = "@lang", skip_serializing_if = "Option::is_none", default)]
-    pub lang: Option<i32>,
+    /// A name and not Notepad++'s number for the language, which is what
+    /// plugins see: a number is only as stable as the list it indexes, and
+    /// Code++'s own list was renumbered once ([`Self::legacy_lang`]). A
+    /// name no language of this build has, as a session written by a
+    /// newer one may hold, resolves to nothing, and the tab takes its
+    /// extension's language. Longer than [`MAX_LANG_NAME_CHARS`] it is
+    /// dropped as it is read. A Code++ from before this attribute does
+    /// not know it and passes over it, so it shows each tab of a session
+    /// this build wrote in its extension's language.
+    ///
+    /// Never set for a User Defined Language, which [`Self::udl`] keeps
+    /// by its own name, nor for a language with no name: `L_USER`, and
+    /// the numbers a plugin's external lexer or a newer Notepad++ may
+    /// have set.
+    #[serde(rename = "@language", skip_serializing_if = "Option::is_none", default)]
+    pub language: Option<String>,
+    /// The language as a number, the `lang` attribute of a session
+    /// written before languages were kept by name. Read only: never
+    /// written, and [`Session::read_from`] moves it into
+    /// [`Self::language`] as it reads, so it is `None` in every session
+    /// the reader hands back.
+    ///
+    /// The number is read as Code++ numbered languages then
+    /// (`LangType::from_legacy_session_number`), which from 86 up is not
+    /// how it numbers them now. One that named no language a tab may
+    /// have is dropped, and the tab takes its extension's language: a
+    /// negative number, `L_USER`, a User Defined Language's scan-order
+    /// id from before those were kept by name, and a number past the
+    /// languages Code++ had.
+    #[serde(rename = "@lang", skip_serializing, default)]
+    pub legacy_lang: Option<i32>,
     /// `<UserLang name="...">` of the User Defined Language this
     /// buffer uses — the durable identity of a UDL, as opposed to
-    /// the dynamic `LangType` id in [`Self::lang`], which is
-    /// assigned in scan order at every startup and therefore means
-    /// nothing across a change to the `userDefineLangs/` directory.
+    /// its dynamic `LangType` id, which is assigned in scan order at
+    /// every startup and therefore means nothing across a change to
+    /// the `userDefineLangs/` directory.
     ///
     /// Set only for an *explicit* UDL choice, on the same "diverges
     /// from the extension-derived default" rule that governs
-    /// [`Self::lang`] — a `.md` file auto-detected as the Markdown
+    /// [`Self::language`] — a `.md` file auto-detected as the Markdown
     /// UDL re-detects by extension on the next load and stores
     /// nothing here.
     ///
     /// **Authoritative when present**: the load path resolves the
-    /// name against the live registry and ignores [`Self::lang`]
+    /// name against the live registry and ignores [`Self::language`]
     /// entirely, so the two can never disagree about which language
     /// a tab restores under. A name no longer in the registry (the
     /// UDL was deleted or renamed) resolves to nothing and the tab
@@ -662,6 +674,12 @@ pub const MAX_CUSTOM_NAME_CHARS: usize = 255;
 /// installed. The shell writes no longer name.
 pub const MAX_UDL_NAME_CHARS: usize = 1024;
 
+/// Longest built-in language name, in characters, a record's
+/// [`Tab::language`] keeps: well past any `LangType::session_name`. A
+/// longer one is dropped, and the tab takes its extension's language, as
+/// for a name no language has.
+pub const MAX_LANG_NAME_CHARS: usize = 64;
+
 /// What [`Session::retire_paths`] did with a path it retired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetiredPath {
@@ -869,6 +887,10 @@ impl Session {
     ///     [`MAX_SESSION_PATH_UNITS`] is retired ([`Self::retire_paths`]);
     ///   * a [`Tab::custom_name`] is cut to [`MAX_CUSTOM_NAME_CHARS`];
     ///   * a [`Tab::udl`] longer than [`MAX_UDL_NAME_CHARS`] is dropped;
+    ///   * a [`Tab::language`] longer than [`MAX_LANG_NAME_CHARS`] is
+    ///     dropped, and a [`Tab::legacy_lang`], the number an older session
+    ///     holds, becomes the name of the language it meant, or nothing
+    ///     ([`Self::name_legacy_langs`]);
     ///   * the contracted folds are limited to [`crate::MAX_SESSION_FOLDS`]
     ///     ([`Self::limit_folds`]), as a save limits them;
     ///   * in the dock layout, a panel whose key is longer than any panel's
@@ -886,7 +908,16 @@ impl Session {
         let mut backups = 0usize;
         let mut labels = 0usize;
         let mut udls = 0usize;
+        let mut langs = self.name_legacy_langs();
         for tab in &mut self.tabs {
+            if tab
+                .language
+                .as_deref()
+                .is_some_and(|n| n.chars().count() > MAX_LANG_NAME_CHARS)
+            {
+                tab.language = None;
+                langs += 1;
+            }
             if tab
                 .backup
                 .as_deref()
@@ -930,17 +961,54 @@ impl Session {
         };
         let folds = self.limit_folds(crate::MAX_SESSION_FOLDS);
         let dock = self.dock.as_mut().map_or(0, clamp_dock);
-        if backups + labels + udls + paths + folds + dock > 0 {
+        if backups + labels + udls + langs + paths + folds + dock > 0 {
             tracing::warn!(
                 backups,
                 labels,
                 udls,
+                langs,
                 paths,
                 folds,
                 dock,
                 "session.xml held values past their bounds; they were not kept as written",
             );
         }
+    }
+
+    /// Give every record that holds a language as a number, from a
+    /// session written before languages were kept by name, the name of
+    /// the language the number meant then, and take the number away.
+    /// Returns how many numbers named no language a session keeps; those
+    /// records keep no language.
+    ///
+    /// A record that already names its language, or a User Defined
+    /// Language, keeps that: the name is the newer statement.
+    fn name_legacy_langs(&mut self) -> usize {
+        let (mut named, mut dropped) = (0_usize, 0_usize);
+        for tab in &mut self.tabs {
+            let Some(number) = tab.legacy_lang.take() else {
+                continue;
+            };
+            if tab.language.is_some() || tab.udl.is_some() {
+                continue;
+            }
+            let name = crate::lang::LangType::from_legacy_session_number(number)
+                .and_then(crate::lang::LangType::session_name);
+            match name {
+                Some(name) => {
+                    tab.language = Some(name.to_owned());
+                    named += 1;
+                }
+                None => dropped += 1,
+            }
+        }
+        if named > 0 {
+            tracing::info!(
+                named,
+                "session: read languages kept as numbers, by an older Code++, as names",
+            );
+        }
+        dropped
     }
 
     /// Read a session in Code++'s own format from `reader`: `session.xml`,
@@ -1089,7 +1157,7 @@ mod tests {
                     untitled_seq: None,
                     backup: None,
                     custom_name: None,
-                    lang: None,
+                    language: None,
                     udl: None,
                     pinned: false,
                     ..Tab::default()
@@ -1102,7 +1170,7 @@ mod tests {
                     untitled_seq: None,
                     backup: None,
                     custom_name: None,
-                    lang: None,
+                    language: None,
                     udl: None,
                     pinned: false,
                     ..Tab::default()
@@ -1313,7 +1381,7 @@ mod tests {
                 untitled_seq: None,
                 backup: None,
                 custom_name: None,
-                lang: None,
+                language: None,
                 udl: None,
                 pinned: false,
                 ..Tab::default()
@@ -1379,7 +1447,7 @@ mod tests {
                 untitled_seq: Some(1),
                 backup: Some("new 1@2026-05-04_215750".into()),
                 custom_name: None,
-                lang: None,
+                language: None,
                 udl: None,
                 pinned: false,
                 ..Tab::default()
@@ -1414,7 +1482,7 @@ mod tests {
                     untitled_seq: None,
                     backup: None,
                     custom_name: None,
-                    lang: None,
+                    language: None,
                     udl: None,
                     pinned: false,
                     ..Tab::default()
@@ -1427,7 +1495,7 @@ mod tests {
                     untitled_seq: Some(1),
                     backup: Some("new 1@2026-05-04_215800".into()),
                     custom_name: None,
-                    lang: None,
+                    language: None,
                     udl: None,
                     pinned: false,
                     ..Tab::default()
@@ -1440,7 +1508,7 @@ mod tests {
                     untitled_seq: Some(2),
                     backup: Some("new 2@2026-05-04_215800".into()),
                     custom_name: None,
-                    lang: None,
+                    language: None,
                     udl: None,
                     pinned: false,
                     ..Tab::default()
@@ -1476,7 +1544,7 @@ mod tests {
                 untitled_seq: Some(3),
                 backup: Some("new 3@2026-05-09_141500".into()),
                 custom_name: Some("release notes".into()),
-                lang: None,
+                language: None,
                 udl: None,
                 pinned: false,
                 ..Tab::default()
@@ -1488,11 +1556,11 @@ mod tests {
         assert_eq!(loaded.tabs[0].custom_name.as_deref(), Some("release notes"));
     }
 
-    /// `lang` round-trips on a saved-file tab. Verifies a user's
-    /// Language-menu override (`tab.lang` written by
-    /// `NPPM_SETBUFFERLANGTYPE`) survives the session save/load
-    /// cycle so the manual choice persists across relaunches
-    /// instead of reverting to extension-based auto-detection.
+    /// `language` round-trips on a saved-file tab. Verifies a user's
+    /// Language-menu override survives the session save/load cycle so
+    /// the manual choice persists across relaunches instead of
+    /// reverting to extension-based auto-detection, and that it is
+    /// written by name, with no number beside it.
     #[test]
     fn round_trip_tab_with_manual_lang() {
         let (_dir, path) = temp_session_path();
@@ -1512,20 +1580,90 @@ mod tests {
                 untitled_seq: None,
                 backup: None,
                 custom_name: None,
-                // 81 is L_RUST. The point of the test is that the
-                // user manually picked Rust for a `.txt` file —
-                // extension-based detection would yield Text, so
-                // the persisted override must dominate on restore.
-                lang: Some(81),
+                // The point of the test is that the user manually
+                // picked Rust for a `.txt` file — extension-based
+                // detection would yield Text, so the persisted
+                // override must dominate on restore.
+                language: Some("L_RUST".to_string()),
                 udl: None,
                 pinned: false,
                 ..Tab::default()
             }],
         };
         session.save_to_xml(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("language=\"L_RUST\""), "{raw}");
+        assert!(!raw.contains(" lang="), "no number is written: {raw}");
         let loaded = read_file(&path).unwrap();
         assert_eq!(session, loaded);
-        assert_eq!(loaded.tabs[0].lang, Some(81));
+        assert_eq!(loaded.tabs[0].language.as_deref(), Some("L_RUST"));
+        assert_eq!(loaded.tabs[0].legacy_lang, None);
+    }
+
+    /// A session written before languages were kept by name holds a
+    /// number, which is read as the language Code++ meant by it then,
+    /// named, and never written back as a number.
+    #[test]
+    fn a_legacy_lang_number_is_read_as_a_name_and_not_written_back() {
+        let (_dir, path) = temp_session_path();
+        // 88 was Go and is GDScript's number now; 94 was JSON5; 3 is C++
+        // then and now. 15 (`L_USER`), 93 (the old `L_EXTERNAL`), a User
+        // Defined Language's scan-order id and a negative number name
+        // nothing a session keeps. A name beside a number wins, and so
+        // does a User Defined Language's.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<session active="0">
+<tab path="a.txt" cursor="0" encoding="UTF-8" eol="LF" lang="88"/>
+<tab path="b.txt" cursor="0" encoding="UTF-8" eol="LF" lang="94"/>
+<tab path="c.txt" cursor="0" encoding="UTF-8" eol="LF" lang="3"/>
+<tab path="d.txt" cursor="0" encoding="UTF-8" eol="LF" lang="15"/>
+<tab path="e.txt" cursor="0" encoding="UTF-8" eol="LF" lang="93"/>
+<tab path="f.txt" cursor="0" encoding="UTF-8" eol="LF" lang="1024"/>
+<tab path="g.txt" cursor="0" encoding="UTF-8" eol="LF" lang="-3"/>
+<tab path="h.txt" cursor="0" encoding="UTF-8" eol="LF" lang="88" language="L_PYTHON"/>
+<tab path="i.txt" cursor="0" encoding="UTF-8" eol="LF" lang="88" udl="Mine"/>
+</session>"#;
+        std::fs::write(&path, xml).unwrap();
+        let loaded = read_file(&path).unwrap();
+        let languages: Vec<_> = loaded.tabs.iter().map(|t| t.language.as_deref()).collect();
+        assert_eq!(
+            languages,
+            [
+                Some("L_GOLANG"),
+                Some("L_JSON5"),
+                Some("L_CPP"),
+                None,
+                None,
+                None,
+                None,
+                Some("L_PYTHON"),
+                None,
+            ]
+        );
+        assert_eq!(loaded.tabs[8].udl.as_deref(), Some("Mine"));
+        assert!(loaded.tabs.iter().all(|t| t.legacy_lang.is_none()));
+
+        loaded.save_to_xml(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(" lang="), "{raw}");
+        assert!(raw.contains("language=\"L_GOLANG\""), "{raw}");
+        assert_eq!(read_file(&path).unwrap(), loaded);
+    }
+
+    /// A number set on a record in memory is not written: the attribute
+    /// is for reading older sessions only.
+    #[test]
+    fn a_legacy_lang_number_is_never_written() {
+        let session = Session {
+            tabs: vec![Tab {
+                path: Some(PathBuf::from("a.txt")),
+                legacy_lang: Some(3),
+                ..Tab::default()
+            }],
+            ..Session::default()
+        };
+        let xml = crate::xml::to_document(&session).unwrap();
+        assert!(!xml.contains("lang"), "{xml}");
     }
 
     /// `pinned` round-trips on a saved-file tab. Confirms the
@@ -1550,7 +1688,7 @@ mod tests {
                 untitled_seq: None,
                 backup: None,
                 custom_name: None,
-                lang: None,
+                language: None,
                 udl: None,
                 pinned: true,
                 ..Tab::default()
@@ -1625,7 +1763,7 @@ mod tests {
                 untitled_seq: None,
                 backup: None,
                 custom_name: None,
-                lang: None,
+                language: None,
                 udl: None,
                 pinned: false,
                 ..Tab::default()
@@ -1658,9 +1796,10 @@ mod tests {
         );
     }
 
-    /// A session.xml written before the `@lang` and `@udl` attributes
-    /// shipped must still parse — the load path falls back to extension
-    /// detection (or `L_TEXT` for untitled) when both are `None`.
+    /// A session.xml written before any language attribute shipped
+    /// (`@lang`, then `@language`, and `@udl`) must still parse — the
+    /// load path falls back to extension detection (or `L_TEXT` for
+    /// untitled) when none is there.
     #[test]
     fn pre_lang_session_xml_loads_with_none_lang() {
         let (_dir, path) = temp_session_path();
@@ -1669,7 +1808,8 @@ mod tests {
         std::fs::write(&path, xml).unwrap();
         let loaded = read_file(&path).unwrap();
         assert_eq!(loaded.tabs.len(), 1);
-        assert_eq!(loaded.tabs[0].lang, None);
+        assert_eq!(loaded.tabs[0].language, None);
+        assert_eq!(loaded.tabs[0].legacy_lang, None);
         assert_eq!(loaded.tabs[0].udl, None);
     }
 
@@ -1677,9 +1817,9 @@ mod tests {
     /// test below pins the wire name rather than re-deriving it from serde.
     const UDL_ATTR: &str = "udl=\"Markdown (preinstalled)\"";
 
-    /// `udl` round-trips, and is independent of `lang` on the wire — the
-    /// two attributes carry different kinds of identity (a User Defined
-    /// Language by name, everything else by its numeric id) and the reader
+    /// `udl` round-trips, and is independent of `language` on the wire:
+    /// the two attributes carry different kinds of name (a User Defined
+    /// Language's own, and a built-in language's constant) and the reader
     /// has to be able to tell which one a tab used.
     #[test]
     fn round_trip_tab_with_udl_name() {
@@ -1696,14 +1836,14 @@ mod tests {
 
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains(UDL_ATTR), "{raw}");
-        assert!(!raw.contains("lang="), "a UDL tab writes no @lang: {raw}");
+        assert!(!raw.contains("lang"), "a UDL tab writes no language: {raw}");
 
         let loaded = read_file(&path).unwrap();
         assert_eq!(
             loaded.tabs[0].udl.as_deref(),
             Some("Markdown (preinstalled)")
         );
-        assert_eq!(loaded.tabs[0].lang, None);
+        assert_eq!(loaded.tabs[0].language, None);
     }
 
     /// A session.xml written before the untitled-buffer feature
@@ -2413,17 +2553,20 @@ mod tests {
                     ..Tab::default()
                 },
                 // 2: a label past the cap, cut at a character; a UDL name
-                //    past the cap, dropped.
+                //    and a language name past their caps, dropped.
                 Tab {
                     untitled_seq: Some(3),
                     custom_name: Some("é".repeat(MAX_CUSTOM_NAME_CHARS + 5)),
                     udl: Some(at(MAX_UDL_NAME_CHARS + 1)),
+                    language: Some(at(MAX_LANG_NAME_CHARS + 1)),
                     ..Tab::default()
                 },
-                // 3 (active): a UDL name at its cap: kept.
+                // 3 (active): a UDL name and a language name at their
+                //    caps: kept.
                 Tab {
                     path: Some(PathBuf::from("a.md")),
                     udl: Some(at(MAX_UDL_NAME_CHARS)),
+                    language: Some(at(MAX_LANG_NAME_CHARS)),
                     ..Tab::default()
                 },
             ],
@@ -2445,6 +2588,8 @@ mod tests {
         );
         assert_eq!(read.tabs[2].udl, None);
         assert_eq!(read.tabs[3].udl, Some(at(MAX_UDL_NAME_CHARS)));
+        assert_eq!(read.tabs[2].language, None);
+        assert_eq!(read.tabs[3].language, Some(at(MAX_LANG_NAME_CHARS)));
         assert_eq!(read.active, Some(3));
     }
 

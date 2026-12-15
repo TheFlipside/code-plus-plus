@@ -8243,7 +8243,7 @@ impl Shell {
     /// "default" the save path compares against is the same language the open
     /// path would derive.
     ///
-    /// Split into the raw id and the UDL name by
+    /// Split into a built-in language's name and a UDL's name by
     /// [`Self::persisted_lang_fields`], which is what the two session
     /// attributes actually carry.
     fn lang_to_persist(
@@ -8255,37 +8255,48 @@ impl Shell {
         (tab_lang != extension_default).then(|| tab_lang.as_npp_id())
     }
 
-    /// The `(@lang, @udl)` pair to write for a tab — at most one of which is
-    /// ever `Some`, because a UDL is persisted by name and everything else by
-    /// id.
+    /// The `(@language, @udl)` pair to write for a tab — at most one of
+    /// which is ever `Some`: a built-in language is persisted by the name
+    /// of its constant (`LangType::session_name`), and a User Defined
+    /// Language by its own.
     ///
-    /// **Why a UDL never writes its id.** The dynamic `LangType` ids
-    /// `UdlRegistry::scan_dir` hands out are positions in a sorted directory
-    /// listing, so adding, removing or renaming one file in
-    /// `userDefineLangs/` renumbers every UDL that sorts after it. An id
-    /// stored across that event names a *different* UDL on the way back, and
-    /// the buffer restores under someone else's rules with nothing to signal
-    /// it. The `<UserLang name>` is the identity that survives, so that is
-    /// what goes to disk; see [`Self::resolve_persisted_lang`] for the other
-    /// half.
+    /// **Why no number reaches disk.** A number is only as stable as the
+    /// list it indexes. The dynamic `LangType` ids `UdlRegistry::scan_dir`
+    /// hands out are positions in a sorted directory listing, so adding,
+    /// removing or renaming one file in `userDefineLangs/` renumbers every
+    /// UDL that sorts after it; and Code++'s own numbers for the built-in
+    /// languages from 86 up were changed once, to Notepad++'s. A number
+    /// stored across either event names a *different* language on the way
+    /// back, and the buffer restores under someone else's rules with
+    /// nothing to signal it. The name is the identity that survives, so
+    /// that is what goes to disk; see [`Self::resolve_persisted_lang`] for
+    /// the other half.
     ///
-    /// A UDL-range id with no registry entry keeps the id, as
-    /// `core::session::Tab::lang` round-trips values Code++ does not
-    /// recognise rather than discard them; the next load declines it, as it
-    /// declines every bare UDL-range id. No tab should hold one:
-    /// [`Self::set_tab_lang`] refuses a UDL id the registry does not hold,
-    /// and [`Self::replace_udl_registry`] carries every tab over when the
-    /// registry is scanned again.
+    /// A language with no name writes nothing, and the tab takes its
+    /// extension's language at the next start: a number past Notepad++'s
+    /// enumerated languages, which a plugin may have set for an external
+    /// lexer, and a UDL-range id with no registry entry. No tab should
+    /// hold the second: [`Self::set_tab_lang`] refuses a UDL id the
+    /// registry does not hold, and [`Self::replace_udl_registry`] carries
+    /// every tab over when the registry is scanned again.
     fn persisted_lang_fields(
         tab_lang: LangType,
         path: Option<&Path>,
         registry: &codepp_udl::UdlRegistry,
-    ) -> (Option<i32>, Option<String>) {
+    ) -> (Option<String>, Option<String>) {
         let Some(id) = Self::lang_to_persist(tab_lang, path, registry) else {
             return (None, None);
         };
         if !codepp_udl::is_udl_lang_id(id) {
-            return (Some(id), None);
+            let name = LangType(id).session_name();
+            if name.is_none() {
+                tracing::debug!(
+                    lang = id,
+                    path = ?path,
+                    "a language with no name a session keeps is not persisted"
+                );
+            }
+            return (name.map(str::to_owned), None);
         }
         if let Some(entry) = registry.find_by_lang_type_id(id) {
             let name = &entry.definition.name;
@@ -8304,49 +8315,38 @@ impl Shell {
             tracing::debug!(
                 lang = id,
                 path = ?path,
-                "tab holds a UDL-range language id with no registry entry; persisting the raw id"
+                "tab holds a UDL-range language id with no registry entry; not persisted"
             );
-            (Some(id), None)
+            (None, None)
         }
     }
 
-    /// Resolve the `(@lang, @udl)` pair read back from `session.xml` into a
-    /// language, or `None` for "nothing stored" — which every caller answers
-    /// with extension detection (path-bound tabs) or `L_TEXT` (untitled).
+    /// Resolve the `(@language, @udl)` pair read back from `session.xml`
+    /// into a language, or `None` for "nothing stored" — which every caller
+    /// answers with extension detection (path-bound tabs) or `L_TEXT`
+    /// (untitled).
     ///
-    /// `@udl` is authoritative when present and `@lang` is not consulted at
-    /// all, so the two cannot disagree about which language a tab restores
-    /// under. A name the registry no longer knows resolves to `None`: the UDL
-    /// was deleted or renamed, and falling back to detection is the honest
-    /// answer where resolving something else is the bug this pair exists to
-    /// prevent.
+    /// `@udl` is authoritative when present and `@language` is not
+    /// consulted at all, so the two cannot disagree about which language a
+    /// tab restores under. A name the registry no longer knows resolves to
+    /// `None`: the UDL was deleted or renamed, and falling back to
+    /// extension detection is the honest answer. A built-in language's
+    /// name that this build has no language for, as a session written by a
+    /// newer Code++ may hold, resolves to `None` the same way.
     ///
-    /// **A bare UDL-range id in `@lang` is declined**, not honoured. It is a
-    /// session written before the split, and the id means whatever the
-    /// directory ordering happened to be when it was saved — so "resolve it
-    /// once, as a migration" reads as the kind thing to do and is the one
-    /// branch that could still restore a buffer under the wrong UDL's rules.
-    ///
-    /// The deciding fact is *when* it would fire. `Shell::new` runs
-    /// `copy_preinstalled_udls` immediately before `UdlRegistry::scan_dir`,
-    /// so a release that bundles one more preinstalled UDL adds a file, and
-    /// renumbers every id that sorts after it, **on the very boot that would
-    /// perform the migration**. The hazard is correlated with the upgrade
-    /// rather than independent of it, which is the opposite of what a
-    /// one-shot migration assumes. Validating the id against the registry
-    /// does not help either: a renumbered id resolves to a live entry — the
-    /// wrong one — so the check would pass.
-    ///
-    /// The cost is that an explicit pre-split UDL choice reverts to
-    /// extension detection once and the user re-picks it. That is visible
-    /// and two clicks; being styled by a different UDL is neither.
-    ///
-    /// A bare `L_USER` or negative number is declined the same way: neither
-    /// names a language a tab may have ([`Self::names_a_language`]), and
-    /// both could be in a session.xml written before Phase 5, when plugins
-    /// could set them.
+    /// **No number is read here.** A session written before languages were
+    /// kept by name holds one, which `Session::read_from` has already
+    /// turned into the name of the language it meant, or dropped
+    /// (`core::session::Tab::legacy_lang`): a User Defined Language's
+    /// scan-order id among the dropped, since the id is a position in a
+    /// directory listing, and `Shell::new` seeds the preinstalled UDLs
+    /// immediately before the scan, so a release that bundles one more
+    /// renumbers them on the very boot that would read the old session.
+    /// The cost is that such a choice reverts to extension detection once
+    /// and the user re-picks it. That is visible and two clicks; being
+    /// styled by a different UDL is neither.
     fn resolve_persisted_lang(
-        lang: Option<i32>,
+        language: Option<&str>,
         udl: Option<&str>,
         registry: &codepp_udl::UdlRegistry,
     ) -> Option<LangType> {
@@ -8360,22 +8360,15 @@ impl Shell {
             }
             return resolved.map(|entry| LangType(entry.lang_type_id));
         }
-        let id = lang?;
-        if codepp_udl::is_udl_lang_id(id) {
+        let name = language?;
+        let resolved = LangType::from_session_name(name);
+        if resolved.is_none() {
             tracing::warn!(
-                lang = id,
-                "session.xml carries a User Defined Language as a scan-order id, which no longer identifies one; falling back to extension detection"
+                language = ?name,
+                "session.xml names a language this build does not have; falling back to extension detection"
             );
-            return None;
         }
-        if !Self::names_a_language(LangType(id)) {
-            tracing::warn!(
-                lang = id,
-                "session.xml carries a language number that names none; falling back to extension detection"
-            );
-            return None;
-        }
-        Some(LangType(id))
+        resolved
     }
 
     /// Whether `lang` can be a tab's language at all, whoever asks: not a
@@ -8416,7 +8409,7 @@ impl Shell {
         registry: &codepp_udl::UdlRegistry,
     ) -> (Option<i32>, Option<TabColor>) {
         (
-            Self::resolve_persisted_lang(t.lang, t.udl.as_deref(), registry)
+            Self::resolve_persisted_lang(t.language.as_deref(), t.udl.as_deref(), registry)
                 .map(LangType::as_npp_id),
             t.color.and_then(TabColor::from_number),
         )
@@ -8435,7 +8428,9 @@ impl Shell {
         registry: &codepp_udl::UdlRegistry,
     ) -> (LangType, bool, Option<TabColor>) {
         let lang = stored
-            .and_then(|t| Self::resolve_persisted_lang(t.lang, t.udl.as_deref(), registry))
+            .and_then(|t| {
+                Self::resolve_persisted_lang(t.language.as_deref(), t.udl.as_deref(), registry)
+            })
             .unwrap_or_else(|| Self::detect_lang(path, registry));
         (
             lang,
@@ -9425,7 +9420,7 @@ impl Shell {
         let mut rejected_nonlocal = 0usize;
         // Cap BEFORE the per-entry clone so an adversarial n-way `<File>`
         // list can't eat unbounded allocations before the truncation.
-        let entries: Vec<(PathBuf, u64, Option<i32>, bool)> = doc
+        let entries: Vec<(PathBuf, u64, Option<String>, bool)> = doc
             .session
             .main_view
             .files
@@ -9443,8 +9438,13 @@ impl Shell {
                     rejected_nonlocal += 1;
                     return None;
                 }
-                let lang_id = lang_type_from_npp_name(&f.lang).map(|l| l.0);
-                Some((f.filename, f.start_pos, lang_id, f.tab_pinned.as_bool()))
+                // By name, as a session record keeps a language; one with
+                // no name (none of Notepad++'s menu names has none) is left
+                // to the file's extension.
+                let language = lang_type_from_npp_name(&f.lang)
+                    .and_then(LangType::session_name)
+                    .map(str::to_owned);
+                Some((f.filename, f.start_pos, language, f.tab_pinned.as_bool()))
             })
             .collect();
         let dropped_over_cap = raw_count.saturating_sub(MAX_SESSION_TABS);
@@ -9452,7 +9452,7 @@ impl Shell {
         let mut opened = 0usize;
         let mut deduped = false;
         let mut recorded_active_target_id: Option<i32> = None;
-        for (file_path, cursor, lang, pinned) in entries {
+        for (file_path, cursor, language, pinned) in entries {
             let is_recorded_active = recorded_active_path.as_deref() == Some(file_path.as_path());
             // The record the open hands its first load, for the landing to
             // apply the caret / lang / pin. Built fresh from the N++ file,
@@ -9464,7 +9464,7 @@ impl Shell {
             let record = codepp_core::session::Tab {
                 path: Some(file_path.clone()),
                 cursor,
-                lang,
+                language,
                 pinned,
                 ..codepp_core::session::Tab::default()
             };
@@ -9838,9 +9838,9 @@ impl Shell {
             None
         };
         // Split the tab's language into the two attributes that carry
-        // it: a built-in lexer by id, a UDL by name. See
-        // `persisted_lang_fields` for why a UDL id must never reach disk.
-        let (lang, udl) =
+        // it: a built-in language by its constant's name, a UDL by its
+        // own. See `persisted_lang_fields` for why no number reaches disk.
+        let (language, udl) =
             Self::persisted_lang_fields(tab.lang, tab.path.as_deref(), &self.udl_registry);
         let mut record = codepp_core::Tab {
             path: tab.path.clone(),
@@ -9857,9 +9857,9 @@ impl Shell {
             custom_name: tab.custom_name.clone(),
             // Persisted only when it diverges from the extension-derived
             // default (built-in lexers + UDL associations), so older
-            // session.xml files don't gain a no-op `@lang` and the user's
-            // explicit Language-menu choice still survives a restart.
-            lang,
+            // session.xml files don't gain a no-op `@language` and the
+            // user's explicit Language-menu choice still survives a restart.
+            language,
             udl,
             // Persist the user's pin choice so pinned tabs come
             // back pinned (and at the left edge) on next launch.
@@ -9917,7 +9917,7 @@ impl Shell {
                     Self::backup_text_for(tab, ui)
                 })
                 .or_else(|| self.last_good_backup(tab.id, pass));
-            let (lang, udl) = Self::persisted_lang_fields(tab.lang, None, &self.udl_registry);
+            let (language, udl) = Self::persisted_lang_fields(tab.lang, None, &self.udl_registry);
             backup.map(|backup| {
                 let mut record = codepp_core::Tab {
                     path: None,
@@ -9926,7 +9926,7 @@ impl Shell {
                     untitled_seq: Some(seq),
                     backup: Some(backup),
                     custom_name: tab.custom_name.clone(),
-                    lang,
+                    language,
                     udl,
                     // A pin set before the load stays with the work, as the
                     // landing keeps it, and one asked for during the load goes
@@ -9949,16 +9949,16 @@ impl Shell {
         // apply, copied as it is so the next start resolves it as the
         // landing would have.
         let stored = first.record.as_ref();
-        let (lang, udl) = if tab.lang_requested_during_load == load {
+        let (language, udl) = if tab.lang_requested_during_load == load {
             Self::persisted_lang_fields(tab.lang, Some(path), &self.udl_registry)
         } else {
-            stored.map_or((None, None), |t| (t.lang, t.udl.clone()))
+            stored.map_or((None, None), |t| (t.language.clone(), t.udl.clone()))
         };
         let mut file = codepp_core::Tab {
             path: Some(path.to_path_buf()),
             encoding: tab.encoding.clone(),
             eol: tab.eol,
-            lang,
+            language,
             udl,
             pinned: if pin_moves {
                 tab.pinned
@@ -10400,7 +10400,7 @@ impl Shell {
         let new_idx = self.tabs.len();
         let byte_len = text.len() as u64;
         // Untitled buffers have no extension to detect from, so
-        // the persisted `@lang` is the only signal — fall back to
+        // the persisted language is the only signal — fall back to
         // `L_TEXT` when nothing is stored, or when what is stored is no
         // language a tab may have. The entries `load_session_entries`
         // builds are already resolved; this keeps the rule for any
@@ -15730,30 +15730,38 @@ mod tests {
         );
 
         // Save: an explicit UDL choice on a `.txt` file (so it diverges from
-        // the extension default and is persisted at all) writes the name and
-        // no id.
-        let (lang, udl) = Shell::persisted_lang_fields(
+        // the extension default and is persisted at all) writes the UDL's
+        // name and no built-in language.
+        let (language, udl) = Shell::persisted_lang_fields(
             LangType(md_before.lang_type_id),
             Some(Path::new("notes.txt")),
             &reg_before,
         );
-        assert_eq!(lang, None, "a UDL id must never reach disk");
+        assert_eq!(language, None, "a UDL is kept by its own name alone");
         assert_eq!(udl.as_deref(), Some("Markdown (preinstalled)"));
 
         // Restore against the changed directory: still Markdown.
         assert_eq!(
-            Shell::resolve_persisted_lang(lang, udl.as_deref(), &reg_after),
+            Shell::resolve_persisted_lang(language.as_deref(), udl.as_deref(), &reg_after),
             Some(LangType(md_after.lang_type_id)),
         );
 
         // The counterfactual: had the choice been stored as an id, that id
         // now belongs to "Sorts First" (asserted above), so reading it back
-        // would restore the buffer under the wrong UDL's rules. The load
-        // path therefore refuses a bare UDL-range id outright and lets the
-        // caller re-detect, rather than trusting a number whose meaning is
-        // a directory listing.
+        // would restore the buffer under the wrong UDL's rules. A session
+        // from before UDLs were kept by name holds such an id, and the
+        // reader drops it, so the caller re-detects, rather than trusting
+        // a number whose meaning is a directory listing.
+        let xml = format!(
+            "<session><tab path=\"notes.txt\" cursor=\"0\" encoding=\"UTF-8\" eol=\"LF\" \
+             lang=\"{}\"/></session>",
+            md_before.lang_type_id
+        );
+        let read = Session::read_from(xml.as_bytes()).unwrap();
+        assert_eq!(read.tabs[0].language, None);
+        assert_eq!(read.tabs[0].legacy_lang, None);
         assert_eq!(
-            Shell::resolve_persisted_lang(Some(md_before.lang_type_id), None, &reg_after),
+            Shell::resolve_persisted_lang(read.tabs[0].language.as_deref(), None, &reg_after),
             None,
         );
     }
@@ -15821,16 +15829,35 @@ mod tests {
     }
 
     #[test]
-    fn persisted_lang_fields_writes_ids_for_builtins_and_nothing_for_defaults() {
-        use codepp_core::lang::{L_CPP, L_PYTHON};
+    fn persisted_lang_fields_writes_names_for_builtins_and_nothing_for_defaults() {
+        use codepp_core::lang::{L_CPP, L_EXTERNAL, L_GOLANG, L_PYTHON};
         let (_before_dir, _after_dir, reg, _) = renumbering_udl_registries();
         let md = LangType(reg.find_by_extension("md").unwrap().lang_type_id);
 
-        // A built-in override keeps the id path — only UDLs go by name.
+        // A built-in override is written by the name of its constant.
         assert_eq!(
             Shell::persisted_lang_fields(L_PYTHON, Some(Path::new("a.md")), &reg),
-            (Some(L_PYTHON.as_npp_id()), None),
+            (Some("L_PYTHON".to_string()), None),
         );
+        // One of the languages whose number changed in Phase 5: the name
+        // says which, whatever its number is.
+        assert_eq!(
+            Shell::persisted_lang_fields(L_GOLANG, Some(Path::new("a.txt")), &reg),
+            (Some("L_GOLANG".to_string()), None),
+        );
+        // A language with no name, as a plugin may set for an external
+        // lexer or from a newer Notepad++'s list, writes nothing.
+        for unnamed in [
+            L_EXTERNAL,
+            LangType(L_EXTERNAL.as_npp_id() + 3),
+            LangType(500),
+        ] {
+            assert_eq!(
+                Shell::persisted_lang_fields(unnamed, Some(Path::new("a.txt")), &reg),
+                (None, None),
+                "{unnamed:?}"
+            );
+        }
         // The extension-derived default is not persisted at all, in either
         // field — a `.md` tab auto-detected as the Markdown UDL re-detects.
         assert_eq!(
@@ -15847,14 +15874,13 @@ mod tests {
             Shell::persisted_lang_fields(md, None, &reg),
             (None, Some("Markdown (preinstalled)".to_string())),
         );
-        // A UDL-range id the registry does not know keeps its raw value —
-        // `core::session::Tab::lang` round-trips values we don't recognise.
-        // Win32's UDL editor can leave a tab holding one when it rescans.
+        // A UDL-range id the registry does not know writes nothing: it
+        // names no language, and the next start would decline it anyway.
         let unknown = LangType(codepp_udl::UDL_LANG_TYPE_END);
         assert!(reg.find_by_lang_type_id(unknown.as_npp_id()).is_none());
         assert_eq!(
             Shell::persisted_lang_fields(unknown, None, &reg),
-            (Some(unknown.as_npp_id()), None),
+            (None, None),
         );
     }
 
@@ -15866,11 +15892,20 @@ mod tests {
 
         // Nothing stored.
         assert_eq!(Shell::resolve_persisted_lang(None, None, &reg), None);
-        // A built-in id reads back verbatim.
+        // A built-in language's name reads back as the language.
         assert_eq!(
-            Shell::resolve_persisted_lang(Some(L_PYTHON.as_npp_id()), None, &reg),
+            Shell::resolve_persisted_lang(Some("L_PYTHON"), None, &reg),
             Some(L_PYTHON),
         );
+        // A name no language of this build has, as a newer Code++ may
+        // have written, and a number where a name belongs: nothing.
+        for text in ["L_FROM_THE_FUTURE", "22", "", "l_python"] {
+            assert_eq!(
+                Shell::resolve_persisted_lang(Some(text), None, &reg),
+                None,
+                "{text:?}"
+            );
+        }
         // A name the registry no longer knows (the UDL was deleted or
         // renamed) resolves to nothing, so the caller falls back to
         // extension detection rather than to somebody else's rules.
@@ -15878,31 +15913,18 @@ mod tests {
             Shell::resolve_persisted_lang(None, Some("Deleted Lang"), &reg),
             None,
         );
-        // The name is authoritative: a contradictory `@lang` alongside it —
-        // hand-edited, or written by a version that stored both — is ignored
-        // rather than blended.
+        // The UDL's name is authoritative: a contradictory `@language`
+        // alongside it, hand-edited, is ignored rather than blended.
         assert_eq!(
-            Shell::resolve_persisted_lang(
-                Some(L_PYTHON.as_npp_id()),
-                Some("Markdown (preinstalled)"),
-                &reg,
-            ),
+            Shell::resolve_persisted_lang(Some("L_PYTHON"), Some("Markdown (preinstalled)"), &reg,),
             Some(LangType(md_id)),
         );
-        // ...including when the name is the one that is gone, which must not
-        // silently fall through to the stale id.
+        // ...including when the UDL is the one that is gone, which must not
+        // silently fall through to the built-in language beside it.
         assert_eq!(
-            Shell::resolve_persisted_lang(Some(L_PYTHON.as_npp_id()), Some("Deleted Lang"), &reg),
+            Shell::resolve_persisted_lang(Some("L_PYTHON"), Some("Deleted Lang"), &reg),
             None,
         );
-        // A session written before the split carries a bare UDL id, which
-        // is declined even though it happens to name a live entry here —
-        // the id is a position in a directory listing, and `Shell::new`
-        // seeds preinstalled UDLs immediately before the scan, so the very
-        // boot that would migrate it is the one most likely to have
-        // renumbered it.
-        assert!(reg.find_by_lang_type_id(md_id).is_some());
-        assert_eq!(Shell::resolve_persisted_lang(Some(md_id), None, &reg), None);
     }
 
     #[test]
@@ -21853,25 +21875,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_l_user_or_negative_language_is_declined_at_restore() {
-        // Neither names a language a tab may have, so a session.xml
-        // carrying one, hand-edited or written before Phase 5, falls back
-        // to extension detection as a bare UDL id does.
-        use codepp_core::lang::{L_RUST, L_USER};
+    fn a_stored_language_no_tab_may_have_is_declined_at_restore() {
+        // `L_USER` names no particular language and `L_EXTERNAL` none at
+        // all, so a session.xml naming one, hand-edited, falls back to
+        // extension detection, as a number where a name belongs does.
+        use codepp_core::lang::L_RUST;
         let reg = udl_registry_with(&[]);
-        let resolve = |lang| Shell::resolve_persisted_lang(Some(lang), None, &reg);
-        assert_eq!(resolve(L_USER.as_npp_id()), None);
-        assert_eq!(resolve(-1), None);
-        assert_eq!(resolve(-3), None);
-        assert_eq!(resolve(L_RUST.as_npp_id()), Some(L_RUST));
+        let resolve = |name| Shell::resolve_persisted_lang(Some(name), None, &reg);
+        assert_eq!(resolve("L_USER"), None);
+        assert_eq!(resolve("L_EXTERNAL"), None);
+        assert_eq!(resolve("-1"), None);
+        assert_eq!(resolve("15"), None);
+        assert_eq!(resolve("L_RUST"), Some(L_RUST));
     }
 
     #[test]
-    fn a_first_load_takes_no_stored_l_user_or_negative_language() {
+    fn a_first_load_takes_no_stored_language_a_tab_may_not_have() {
         // The landing reads the record through `resolve_persisted_lang`,
         // so the file gets its extension's language instead.
         use codepp_core::lang::L_RUST;
-        for stored in [15, -1, -3] {
+        for stored in ["L_USER", "L_EXTERNAL", "-3"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("plain.rs");
             std::fs::write(&path, "fn main() {}\n").unwrap();
@@ -21880,7 +21903,7 @@ mod tests {
             let mut ui = FakeUi::default();
             shell.session.tabs.push(codepp_core::session::Tab {
                 path: Some(path.clone()),
-                lang: Some(stored),
+                language: Some(stored.to_string()),
                 ..codepp_core::session::Tab::default()
             });
             shell.open_file(path);
@@ -21890,7 +21913,7 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_backup_takes_no_stored_l_user_or_negative_language() {
+    fn a_restored_backup_takes_no_stored_language_a_tab_may_not_have() {
         // Both kinds of backed-up record resolve their language through
         // `resolve_persisted_lang` too.
         let dir = tempfile::tempdir().unwrap();
@@ -21902,9 +21925,9 @@ mod tests {
         std::fs::write(backups.join("a.rs@2026-10-09_110000"), "fn edited() {}\n").unwrap();
         let mut session = Session::new();
         let mut untitled = record(None, Some(1), "new 1@2026-10-09_110000");
-        untitled.lang = Some(15);
+        untitled.language = Some("L_USER".to_string());
         let mut edited = record(Some(&file), None, "a.rs@2026-10-09_110000");
-        edited.lang = Some(-3);
+        edited.language = Some("-3".to_string());
         session.tabs.extend([untitled, edited]);
         let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
         let mut shell = Shell::new(wake).unwrap();
@@ -22238,7 +22261,7 @@ mod tests {
                     untitled_seq: None,
                     backup: None,
                     custom_name: None,
-                    lang: None,
+                    language: None,
                     udl: None,
                     pinned: false,
                     ..CoreTab::default()
@@ -22251,7 +22274,7 @@ mod tests {
                     untitled_seq: None,
                     backup: None,
                     custom_name: None,
-                    lang: None,
+                    language: None,
                     udl: None,
                     pinned: false,
                     ..CoreTab::default()
@@ -25161,7 +25184,7 @@ mod tests {
         if let Some(lang) = session_lang {
             shell.session.tabs.push(codepp_core::session::Tab {
                 path: Some(path.to_path_buf()),
-                lang: Some(lang.as_npp_id()),
+                language: lang.session_name().map(str::to_owned),
                 ..codepp_core::session::Tab::default()
             });
         }
@@ -25612,7 +25635,7 @@ mod tests {
     fn normal_text_pinned_record(path: &Path) -> codepp_core::Tab {
         let mut record = codepp_core::Tab {
             path: Some(path.to_path_buf()),
-            lang: Some(codepp_core::lang::L_TEXT.as_npp_id()),
+            language: Some("L_TEXT".to_string()),
             pinned: true,
             ..codepp_core::Tab::default()
         };
@@ -27511,7 +27534,6 @@ mod tests {
     /// recorded for it.
     #[test]
     fn a_file_still_loading_is_saved_with_what_the_session_recorded_for_it() {
-        use codepp_core::lang::L_PYTHON;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("late.txt");
         std::fs::write(&path, "late\n").unwrap();
@@ -27522,7 +27544,7 @@ mod tests {
         shell.session.tabs.push(codepp_core::session::Tab {
             path: Some(path.clone()),
             cursor: 3,
-            lang: Some(L_PYTHON.0),
+            language: Some("L_PYTHON".to_string()),
             pinned: true,
             ..codepp_core::session::Tab::default()
         });
@@ -27535,10 +27557,10 @@ mod tests {
             (
                 record.path.as_deref(),
                 record.cursor,
-                record.lang,
+                record.language.as_deref(),
                 record.pinned
             ),
-            (Some(path.as_path()), 3, Some(L_PYTHON.0), true)
+            (Some(path.as_path()), 3, Some("L_PYTHON"), true)
         );
     }
 
@@ -27766,13 +27788,13 @@ mod tests {
         let summary: Vec<_> = session
             .tabs
             .iter()
-            .map(|t| (t.path.is_some(), t.lang, t.pinned))
+            .map(|t| (t.path.is_some(), t.language.as_deref(), t.pinned))
             .collect();
         assert_eq!(
             summary,
             vec![
-                (false, Some(L_PYTHON.0), false),
-                (true, Some(L_PYTHON.0), true)
+                (false, Some("L_PYTHON"), false),
+                (true, Some("L_PYTHON"), true)
             ]
         );
     }
@@ -27991,7 +28013,11 @@ mod tests {
         let SavedSession { session, .. } =
             shell.session_to_save(&mut ui, Some(backups.path()), "ts");
         assert_eq!(
-            session.tabs.iter().map(|t| t.lang).collect::<Vec<_>>(),
+            session
+                .tabs
+                .iter()
+                .map(|t| t.language.as_deref())
+                .collect::<Vec<_>>(),
             vec![None]
         );
     }
@@ -28585,8 +28611,8 @@ mod tests {
     /// opens, and its `lang` attribute is a *built-in* language name — the
     /// format has no way to name a UDL. So a `@udl` left over from a Code++
     /// session record for the same file would silently outrank the language
-    /// the N++ file actually asked for, because the name wins over `@lang`
-    /// on the way back.
+    /// the N++ file actually asked for, because a UDL's name wins over
+    /// `@language` on the way back.
     #[test]
     fn load_npp_session_drops_the_record_a_code_session_held_for_the_file() {
         use codepp_core::npp_session::{NppFile, NppSession, NppSessionDoc, NppView};
@@ -31890,7 +31916,7 @@ mod tests {
     }
 
     /// `restore_dirty_with_text` honours a persisted language
-    /// override — when the session.xml entry carries `@lang`, the
+    /// override — when the session.xml entry names a language, the
     /// restored tab's `lang` is the stored value, not the
     /// extension-derived default, AND the editor's lexer is
     /// applied so first-paint highlighting matches the override.
@@ -33631,8 +33657,8 @@ mod tests {
             shell.session_to_save(&mut ui, Some(backups.path()), "ts");
         assert_eq!(session.tabs[0].path, None, "the first record is the work");
         assert_eq!(
-            session.tabs[0].lang,
-            Some(L_RUST.0),
+            session.tabs[0].language.as_deref(),
+            Some("L_RUST"),
             "the work lost its language"
         );
     }

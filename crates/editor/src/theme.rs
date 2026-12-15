@@ -1133,7 +1133,7 @@ const FORTRAN_THEME: LangTheme = LangTheme {
 
 // --- LexGDScript ---
 // LexGDScript serves Godot Engine's GDScript source (extension `.gd`).
-// `L_GDSCRIPT` (id 86) is the only language row using this lexer.
+// `L_GDSCRIPT` (id 88) is the only language row using this lexer.
 // Dispatches `SCLEX_GDSCRIPT` (= 135) via a two-class wordlist
 // descriptor at `LexGDScript.cxx:171-175` ("Keywords" and
 // "Highlighted identifiers"). See the SCE_GD_* banner in
@@ -1217,7 +1217,7 @@ const GDSCRIPT_THEME: LangTheme = LangTheme {
 // --- LexHollywood ---
 // LexHollywood serves Hollywood — a proprietary Lua-inspired
 // multimedia programming language by Andreas Falkenhahn. `L_HOLLYWOOD`
-// (id 87) is the only language row using this lexer. Dispatches
+// (id 89) is the only language row using this lexer. Dispatches
 // `SCLEX_HOLLYWOOD` (= 130) via a four-class wordlist descriptor at
 // `LexHollywood.cxx:235-241` — "Hollywood keywords" / "Hollywood
 // standard API functions" / "Hollywood plugin API functions" /
@@ -1309,7 +1309,7 @@ const HOLLYWOOD_THEME: LangTheme = LangTheme {
 
 // --- LexRaku ---
 // LexRaku serves Raku (the current name of what was previously
-// called "Perl 6"). `L_RAKU` (id 89) is the only language row
+// called "Perl 6"). `L_RAKU` (id 91) is the only language row
 // using this lexer. Dispatches `SCLEX_RAKU` (= 131) via a
 // **seven-class** wordlist descriptor at `LexRaku.cxx:106-115`.
 // Extensions `.raku` / `.rakumod`. See the SCE_RAKU_* banner in
@@ -3915,7 +3915,7 @@ const TXT2TAGS_THEME: LangTheme = LangTheme {
 
 // --- LexTOML ---
 // TOML (Tom's Obvious, Minimal Language) — configuration file
-// format (extension `.toml`). `L_TOML` (id 90) is the only
+// format (extension `.toml`). `L_TOML` (id 92) is the only
 // language row using this lexer. Single-wordlist descriptor (just
 // bareword literals `true` / `false` / `inf` / `nan`) with a
 // complex state machine covering four string flavours, ISO date-
@@ -4022,7 +4022,7 @@ const TOML_THEME: LangTheme = LangTheme {
 // --- LexSAS ---
 // SAS (Statistical Analysis System) — proprietary statistical
 // programming language and analytics platform from SAS Institute
-// Inc. (extension `.sas`). `L_SAS` (id 91) is the only language
+// Inc. (extension `.sas`). `L_SAS` (id 93) is the only language
 // row using this lexer. Four-class wordlist descriptor per
 // `LexSAS.cxx:41-44` (macro keywords / block keywords / macro
 // functions / statements — despite the upstream header at
@@ -4140,7 +4140,7 @@ const SAS_THEME: LangTheme = LangTheme {
 // compiler / linter / interpreter diagnostic output line-by-line
 // via pattern matching in `RecogniseErrorListLine`
 // (`LexErrorList.cxx:232-452`). Notepad++ (and Code++) expose it
-// for viewing captured tool output. `L_ERRORLIST` (id 92) is the
+// for viewing captured tool output. `L_ERRORLIST` (id 94) is the
 // only language row using this lexer. See the `LexErrorList`
 // banner in `scintilla-sys/src/lib.rs` for the state-space
 // enumeration and slot-routing rationale.

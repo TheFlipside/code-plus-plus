@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Check Code++'s plugin-ABI numbers against Notepad++'s.
 
-Three families: the NPPM_*/NPPN_* message numbers; the docking
+Four families: the NPPM_*/NPPN_* message numbers; the docking
 constants — DMN_* notification codes, DWS_* style flags and the CONT_*
-container numbers; and the IDM_* menu command ids a plugin passes to
-NPPM_MENUCOMMAND.
+container numbers; the IDM_* menu command ids a plugin passes to
+NPPM_MENUCOMMAND; and the L_* language numbers of `enum LangType`.
 
 Code++ declares the Notepad++ plugin ABI by hand, in the Rust
 dispatcher, the C header plugin authors include and the plugin SDK, and
@@ -22,9 +22,9 @@ copyrightable, which is the same basis the clean-room headers rest on.
         --docking-header <path> --docking-resource <path> \\
         --menu-header <path>                                # offline
 
-Run it by its path, as above: it imports `abi_sources`, beside it, which
-reads the sources as their compilers do, and `python -I` or `-P` leaves
-that folder off the import path.
+Run it by its path, as above: it imports `abi_sources` and
+`abi_enums`, beside it, which read the sources as their compilers do,
+and `python -I` or `-P` leaves that folder off the import path.
 
 Exit status is 1 when a number or a base Code++ declares (NPPMSG,
 RUNCOMMAND_USER, NPPN_FIRST, and a WM_USER of ours) differs from
@@ -34,19 +34,21 @@ ours that upstream does not define, or defines twice or in a form this
 cannot evaluate, unless upstream renamed it keeping its number
 (KNOWN_RENAMES, listed as renamed while the new name carries our
 number); for one of ours declared in a form this cannot read, or
-defined twice; and when a source of ours, or an upstream docking or
-menu header, holds none of its family's names. So a header cut short
-before one of our names fails. It is 1 too, with a message naming the
-header, for one that cannot be read, is over 1 MiB, or holds what
-`abi_sources.preprocessed` refuses (a comment or a literal never
-closed, a `%:` directive, or what compilers read differently), or, for
-upstream's, a conditional directive; and for a download that fails, is
-cut short or runs out of time. An upstream messages header with no
-message in it ends the run with status 2, as argparse does a command
-line it refuses.
+defined twice; for a language upstream's enum has and ours lacks, an
+enumerator of upstream's that cannot be numbered, and a language of
+ours declared outside its list; and when a source of ours, or an
+upstream docking or menu header, holds none of its family's names. So
+a header cut short before one of our names fails. It is 1 too, with a
+message naming the header, for one that cannot be read, is over 1 MiB,
+or holds what `abi_sources.preprocessed` refuses (a comment or a
+literal never closed, a `%:` directive, or what compilers read
+differently), or, for upstream's, a conditional directive; and for a
+download that fails, is cut short or runs out of time. An upstream
+messages header with no message in it ends the run with status 2, as
+argparse does a command line it refuses.
 
-Both files pass black, isort, flake8, pylint and `mypy --strict` at
-their default settings; keep every line within flake8's 79 columns.
+All three files pass black, isort, flake8, pylint and `mypy --strict`
+at their default settings; keep every line within flake8's 79 columns.
 """
 
 from __future__ import annotations
@@ -65,6 +67,7 @@ import time
 import urllib.request
 from typing import BinaryIO
 
+import abi_enums
 import abi_sources
 
 UPSTREAM_BASE = (
@@ -115,6 +118,7 @@ PLUGIN_HOST = REPO / "crates" / "plugin-host" / "src"
 RUST = PLUGIN_HOST / "dispatch.rs"
 HEADER = HEADERS / "Notepad_plus_msgs.h"
 SDK = REPO / "crates" / "plugin-sdk" / "src" / "lib.rs"
+CORE_LANG = REPO / "crates" / "core" / "src" / "lang.rs"
 
 # Whitespace within a line, and the start of a `#define` directive.
 BLANK = abi_sources.BLANK
@@ -814,8 +818,69 @@ def check_messages(up_text: str) -> bool:
     return failed
 
 
+NO_UPSTREAM_ENUM = "could not parse the upstream language enum"
+# The names the compat header keeps for an enumerator upstream has
+# renamed, each a `#define` of the new name and nothing else.
+LANG_ALIASES = {"L_JS": "L_JS_EMBEDDED"}
+LANG_ALIAS = rf"^{DEFINE}(L_\w+){BLANK}+(\w+){BLANK}*$"
+
+
+def check_languages(up_text: str) -> bool:
+    """The L_* language numbers: upstream's `enum LangType`, numbered by
+    position as `abi_enums` reads it, against the enum in the compat
+    header and the `lang_ids!` list in `core`. Returns True when a
+    number disagrees, a name of ours is not upstream's or one of
+    upstream's is not ours, a list cannot be read or is not there,
+    upstream's holds an enumerator this cannot number or is written so
+    that a compiler may read it otherwise (`abi_enums.not_plain`), or a
+    source of ours declares a language outside its list, other than
+    the header's `#define` of an older name."""
+    odd = abi_enums.not_plain(up_text, "LangType", "L_")
+    if odd:
+        print(f"{NO_UPSTREAM_ENUM}: {odd}", file=sys.stderr)
+        return True
+    upstream, unread = abi_enums.c_enum(up_text, "LangType")
+    if unread or "L_EXTERNAL" not in upstream:
+        # One enumerator upstream's compiler numbers and this cannot is
+        # a language nothing here is compared with.
+        why = f", not read: {listed(unread)}" if unread else ""
+        print(f"{NO_UPSTREAM_ENUM}{why}", file=sys.stderr)
+        return True
+    failed = False
+    for lang, path in (("c", HEADER), ("rust", CORE_LANG)):
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        if lang == "c":
+            text = read_c(text, label_of(path), upstream=False)
+            ours, unparsed = abi_enums.c_enum(text, "LangType_")
+        else:
+            text = abi_sources.strip_comments(text)
+            ours, unparsed = abi_enums.rust_list(text, "lang_ids")
+        print(f"\n=== {label_of(path)} ({len(ours)} languages) ===")
+        failed |= report_constants(ours, unparsed, upstream, [])
+        # A language declared outside the list is one this pass never
+        # compares: a Rust constant, or a `#define` in the header other
+        # than an older name of an enumerator.
+        declared = declared_names(text, lang, r"L_\w+")
+        aliases = set()
+        if lang == "c":
+            found = dict(re.findall(LANG_ALIAS, text, re.M))
+            aliases = {
+                name
+                for name, target in LANG_ALIASES.items()
+                if found.get(name) == target and target in ours
+            }
+        failed |= report_not_read(declared, aliases)
+        # The enum is numbered by position, so one of upstream's that is
+        # not ours is a language whose number a plugin may send.
+        lacking = sorted(set(upstream) - set(ours) - set(unparsed))
+        if lacking:
+            print(f"  NOT OURS ({len(lacking)}) — add each: {listed(lacking)}")
+            failed = True
+    return failed
+
+
 def main() -> int:
-    """Run all three passes; the exit status is 1 when any fails."""
+    """Run all four passes; the exit status is 1 when any fails."""
     # A name read from upstream may hold any character a regular
     # expression's `\w` takes; one the console cannot encode is printed
     # escaped rather than ending the report in a traceback.
@@ -845,7 +910,9 @@ def main() -> int:
         text = load_upstream(local, flag, deadline_at)
         return read_c(text, f"upstream {name}", upstream=True)
 
-    failed = check_messages(upstream("--header"))
+    messages = upstream("--header")
+    failed = check_messages(messages)
+    failed |= check_languages(messages)
     docking = upstream("--docking-header")
     docking_resource = upstream("--docking-resource")
     failed |= check_family(docking + "\n" + docking_resource, DOCKING)
@@ -859,8 +926,8 @@ def main() -> int:
         )
         return 1
     print(
-        "OK: every message, docking constant and menu id Code++ and "
-        "Notepad++ both name agrees."
+        "OK: every message, docking constant, menu id and language "
+        "number Code++ and Notepad++ both name agrees."
     )
     return 0
 
