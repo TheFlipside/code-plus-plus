@@ -583,6 +583,23 @@ pub const DMN_SWITCHOFF: u32 = DMN_FIRST + 5;
 /// [`DMN_SWITCHIN`].
 pub const DMN_FLOATDROPPED: u32 = DMN_FIRST + 6;
 
+/// A plugin's menu label without the `&` that marks the letter picking the
+/// item in a Windows menu, for a menu that has no such letters. A doubled
+/// one stands for itself.
+#[must_use]
+pub fn without_mnemonic(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,5 +788,15 @@ mod tests {
             48,
             "NppDarkModeColors layout regressed; plugins reading the upstream struct would parse garbage",
         );
+    }
+
+    #[test]
+    fn a_label_loses_its_mnemonic_and_keeps_a_doubled_ampersand() {
+        use super::without_mnemonic;
+        assert_eq!(without_mnemonic("&Encode"), "Encode");
+        assert_eq!(without_mnemonic("Save &As..."), "Save As...");
+        assert_eq!(without_mnemonic("R&&D"), "R&D");
+        assert_eq!(without_mnemonic("end&"), "end");
+        assert_eq!(without_mnemonic("plain"), "plain");
     }
 }

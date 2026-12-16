@@ -875,6 +875,24 @@ pub const SCI_TEXTHEIGHT: u32 = 2279;
 pub const SCI_SETSCROLLWIDTH: u32 = 2274;
 pub const SCI_GETSCROLLWIDTH: u32 = 2275;
 pub const SCI_SETSCROLLWIDTHTRACKING: u32 = 2516;
+
+/// `SCI_SETMULTIPLESELECTION(bool multipleSelection)`: whether Ctrl and
+/// the mouse add a selection to those there are. Off by default.
+pub const SCI_SETMULTIPLESELECTION: u32 = 2563;
+/// `SCI_SETADDITIONALSELECTIONTYPING(bool additionalSelectionTyping)`:
+/// whether typing and deleting happen at every selection, not only the
+/// main one. Off by default.
+pub const SCI_SETADDITIONALSELECTIONTYPING: u32 = 2565;
+/// `SCI_SETMULTIPASTE(int multiPaste)`: where a paste goes when there are
+/// several selections, [`SC_MULTIPASTE_EACH`] or the main one only.
+pub const SCI_SETMULTIPASTE: u32 = 2614;
+/// Paste into every selection. See [`SCI_SETMULTIPASTE`].
+pub const SC_MULTIPASTE_EACH: usize = 1;
+/// `SCI_AUTOCSETMULTI(int multi)`: where an autocompletion is inserted,
+/// [`SC_MULTIAUTOC_EACH`] or at the main selection only.
+pub const SCI_AUTOCSETMULTI: u32 = 2636;
+/// Complete at every selection. See [`SCI_AUTOCSETMULTI`].
+pub const SC_MULTIAUTOC_EACH: usize = 1;
 pub const SCI_GETSCROLLWIDTHTRACKING: u32 = 2517;
 /// Width in pixels of margin `n` (`wparam`), summed across all left
 /// margins to derive the text-area width for the `xOffset` clamp above.

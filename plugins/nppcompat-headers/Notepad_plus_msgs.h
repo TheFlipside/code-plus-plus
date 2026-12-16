@@ -474,8 +474,8 @@ typedef struct sessionInfo_ {
 /* v3: register a plugin's HWND as a dockable dialog. wParam
  *     unused; lParam: pointer to a `tTbData` (see Docking.h).
  *     The host restyles `hClient` as a child window, parks it,
- *     and stores the registration. Registering does not show the
- *     panel; NPPM_DMMSHOW does.
+ *     and stores the registration. The panel is then shown, unless
+ *     the plugin is loading; see Docking.h.
  *     The tTbData pointer is retained, not copied, because
  *     NPPM_DMMUPDATEDISPINFO re-reads it — keep the struct and
  *     the strings it names alive for as long as the registration
@@ -857,7 +857,15 @@ typedef struct CommunicationInfo_ {
  *     a built-in command's included, returns FALSE, as in
  *     Notepad++. */
 #define NPPM_GETSHORTCUTBYCMDID           (NPPMSG + 76)
-/* v1: open the file at lParam (TCHAR*). */
+/* v1: open the file at lParam (TCHAR*). As in Notepad++ the file is in
+ *     the view, and NPPN_FILEOPENED and NPPN_BUFFERACTIVATED have been
+ *     sent, when the message returns, so a plugin can go on to work on
+ *     it. So it is for a reload, and for NPPM_LOADSESSION. Not for one
+ *     that takes longer than ten seconds to read, or the ninth opened
+ *     from inside the notifications of the one before, or asked for from
+ *     where the host may not change the document in the view (inside
+ *     NPPM_MSGTOPLUGIN, or a notification of the document's own such as
+ *     SCN_MODIFIED): it then lands after the message. */
 #define NPPM_DOOPEN                       (NPPMSG + 77)
 /* v2: save the active buffer to a new path.
  *     wParam: BOOL — TRUE writes a copy without re-pointing the
@@ -1227,13 +1235,14 @@ typedef struct NppDarkModeColors_ {
  *     A line of 2048 bytes or more is answered empty. Contract as
  *     NPPM_GETCURRENTWORD. */
 #define NPPM_GETCURRENTLINESTR            (RUNCOMMAND_USER + 12)
-/* v1: the host's installation directory (the directory containing
- *     the running executable). The contract of NPPM_GETFULLCURRENTPATH
- *     above; FALSE also when the executable's path cannot be
+/* v1: the directory that holds the `plugins` directory, as Notepad++'s
+ *     does, so that <it>\plugins\<name> is a plugin's own. In Code++
+ *     that is the configuration directory and not the executable's; ask
+ *     NPPM_GETNPPFULLFILEPATH for the executable. The contract of
+ *     NPPM_GETFULLCURRENTPATH above; FALSE also when it cannot be
  *     resolved. */
 #define NPPM_GETNPPDIRECTORY              (RUNCOMMAND_USER + 7)
-/* v1: the full path of the running executable (the installation
- *     directory plus the binary's filename). Same contract. */
+/* v1: the full path of the running executable. Same contract. */
 #define NPPM_GETNPPFULLFILEPATH           (RUNCOMMAND_USER + 10)
 
 /*

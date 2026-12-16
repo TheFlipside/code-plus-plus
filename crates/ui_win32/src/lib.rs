@@ -225,9 +225,10 @@ use windows::Win32::UI::Controls::{
     WC_TABCONTROL, WC_TREEVIEWW, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_0, VK_B, VK_CONTROL, VK_F, VK_F1, VK_F2, VK_F3, VK_G, VK_H, VK_MENU, VK_N,
-    VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_P, VK_Q, VK_R, VK_S, VK_T, VK_W,
+    EnableWindow, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
+    TrackMouseEvent, MAPVK_VK_TO_CHAR, TME_LEAVE, TRACKMOUSEEVENT, VK_0, VK_B, VK_CONTROL, VK_F,
+    VK_F1, VK_F2, VK_F3, VK_G, VK_H, VK_MENU, VK_N, VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_P, VK_Q,
+    VK_R, VK_S, VK_T, VK_W,
 };
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW,
@@ -3310,7 +3311,8 @@ impl UiPlatform for Win32Ui {
     ) -> Option<DockPanel> {
         // Adopt the plugin's h_client as a dock panel's content:
         // intern the panel identity, restyle the window as a child,
-        // and park it until NPPM_DMMSHOW places it. The command that
+        // and park it until it is shown, which the shell asks for next
+        // unless the plugin is loading. The command that
         // reopens it at the next start is recorded by the shell
         // afterwards, through `record_panel_open_command` — the shell
         // decides whether to sign it, and needs this panel to do so.
@@ -3452,9 +3454,9 @@ impl UiPlatform for Win32Ui {
                     (*self.dock_layout).set_initial_side(panel, side);
                 }
                 // The tab's icon may have changed, and the reconcile
-                // is what sends the container notice; nothing else on
-                // screen has changed, and the panel stays shown or
-                // hidden as it was.
+                // is what sends the container notice. Where the panel
+                // was hidden the shell shows it, as after a first
+                // registration.
                 *self.dock_dirty = true;
                 return Some(panel);
             }
@@ -3564,10 +3566,9 @@ impl UiPlatform for Win32Ui {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
             );
-            // Registration does not show the panel — `NPPM_DMMSHOW`
-            // does, which is the ABI's own split and the reason a
-            // plugin can register at `setInfo` time without anything
-            // appearing.
+            // Hidden until the layout puts it on screen: the shell asks
+            // for that next, unless the plugin is loading, so that one
+            // registering at `setInfo` time makes nothing appear.
             let _ = ShowWindow(h_client, SW_HIDE);
             // Converted now rather than per paint: `DrawIconEx`
             // into a DIB plus a premultiply pass is far too much for
@@ -4881,6 +4882,42 @@ impl Drop for NppmDispatchUnderWay {
         // The state is free again once the outermost has ended, so the
         // commands that waited for it go to the window's queue.
         plugin_command::post_deferred();
+    }
+}
+
+/// Finish the opens and reloads a plugin's message asked for, so that the
+/// file is in the view, and the plugins have heard of it, before the
+/// plugin's `SendMessage` returns (`Shell::await_loads_since`). `before`
+/// is what `Shell::last_load` answered as the message arrived.
+///
+/// Not where a worker's results may not be applied: inside another
+/// dispatch, a drain freeze, a notification of Scintilla's document, or
+/// once the quit has begun, nor deeper than `PluginLoadUnderWay` lets
+/// these nest. The file then lands as it always has.
+///
+/// A dialog the load calls for, "Open failed" say, is shown from here
+/// too, so it runs its message loop inside the plugin's `SendMessage`.
+///
+/// # Safety
+///
+/// `hwnd` is the main window, and the caller holds no borrow of its state.
+unsafe fn finish_plugin_loads(hwnd: HWND, before: Option<codepp_core::file::RequestId>) {
+    if quitting()
+        || DrainFreeze::active()
+        || NppmDispatchUnderWay::active()
+        || document_is_notifying()
+    {
+        return;
+    }
+    let Some(_finishing) = codepp_shell::PluginLoadUnderWay::enter() else {
+        return;
+    };
+    let arrived =
+        unsafe { state_from_hwnd(hwnd) }.is_some_and(|s| s.shell.await_loads_since(before));
+    if arrived {
+        // The wake's own arm, at once: it drains, shows what is to be
+        // shown and tells the plugins.
+        unsafe { SendMessageW(hwnd, WM_APP_WAKE, None, None) };
     }
 }
 
@@ -8187,7 +8224,7 @@ unsafe fn insert_plugin_submenu(
     // reaches the chrome: a bidi override would reorder the entry a
     // user decides to click on, and a `\t` would forge a shortcut
     // column. The old whole-menu build passed it through raw.
-    let label_w: Vec<u16> = sanitize_menu_label(label)
+    let label_w: Vec<u16> = sanitize_plugin_label(label)
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -8314,11 +8351,11 @@ unsafe fn build_plugin_submenu(
         // actually fires (`plugin_shortcut_label_for_cmd_id`
         // returns `None` for a policy-refused or dedupe-losing
         // chord, so the menu never advertises a dead key).
-        let name = sanitize_menu_label(&funcitem_name_to_string(&func.item_name));
+        let name = sanitize_plugin_label(&funcitem_name_to_string(&func.item_name));
         let mut text = name;
         if let Some(sc) = shortcut_for(func.cmd_id) {
             text.push('\t');
-            text.push_str(&sc);
+            text.push_str(&with_key_names(&sc));
         }
         let label_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         // `cmd_id` is i32 (signed) but AppendMenuW expects usize.
@@ -12805,15 +12842,36 @@ fn format_recent_menu_label(
 /// The underlying `PathBuf` is untouched — this is a purely
 /// display-side transform.
 fn sanitize_menu_label(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c == '&' {
-            out.push_str("&&");
-        } else {
-            out.push(codepp_shell::sanitize_display_char(c));
-        }
+    sanitize_plugin_label(&s.replace('&', "&&"))
+}
+
+/// `chord` with a key `core` could only give as a number, `Ctrl+0xBC`,
+/// named by what it types on the user's keyboard, `Ctrl+,`. Which key that
+/// is depends on the layout, which is why `core` does not guess.
+fn with_key_names(chord: &str) -> String {
+    let Some(at) = chord.rfind("0x") else {
+        return chord.to_string();
+    };
+    let typed = u32::from_str_radix(&chord[at + 2..], 16)
+        .ok()
+        // SAFETY: a lookup in the thread's keyboard layout.
+        .map(|vk| unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) })
+        // The high bit marks a dead key; the character is below it.
+        .and_then(|c| char::from_u32(c & 0x7FFF_FFFF))
+        .filter(|c| !c.is_control());
+    match typed {
+        Some('&') => format!("{}&&", &chord[..at]),
+        Some(c) => format!("{}{}", &chord[..at], codepp_shell::sanitize_display_char(c)),
+        None => chord.to_string(),
     }
-    out
+}
+
+/// A label a plugin wrote for a menu, as safe to show as
+/// [`sanitize_menu_label`] makes a name, with the plugin's `&` left as it
+/// is: it marks the letter that picks the item, and Notepad++ hands the
+/// label to the menu unchanged. A plugin doubles one it wants to show.
+fn sanitize_plugin_label(s: &str) -> String {
+    s.chars().map(codepp_shell::sanitize_display_char).collect()
 }
 
 /// Show the "About Code++" dialog modally. `main_hwnd` is the
@@ -18830,6 +18888,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // documents minted via `SCI_CREATEDOCUMENT` get the same
         // treatment at their respective creation sites.
         editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
+        editor.enable_multiple_carets();
         editor.enable_change_history();
 
         // Brace-match visual: initialise STYLE_BRACELIGHT (34) and
@@ -19716,10 +19775,18 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // After the pump, so the distribution covers the whole
         // session. No-op without `--perf`.
         perf.report();
-        // Last of all: the installer of an update the worker verified
-        // (DESIGN.md §11.4). The window is gone and the session saved;
-        // the process ends as this returns.
+        // The installer of an update the worker verified (DESIGN.md
+        // §11.4). The window is gone and the session saved; the process
+        // ends as this returns.
         updater::launch_ready_update();
+        // Last of all the plugins' libraries, as Notepad++ lets go of them
+        // (`unload_plugins_at_exit`): after the installer, which a plugin
+        // that crashes here would otherwise cost the user.
+        //
+        // SAFETY: the message loop has ended, the main window is
+        // destroyed, and with it every window it owned; the plugin host
+        // went with the window's state.
+        codepp_plugin_host::unload_plugins_at_exit();
         Ok(())
     }
 }
@@ -24537,8 +24604,13 @@ unsafe fn save_session_now(hwnd: HWND) {
 /// inside a handler, a nested loop or a plugin call — which is also what
 /// keeps the `WM_QUIT` from any loop but Code++'s own.
 ///
-/// `QUITTING` is raised before anything else, so every quit check in
-/// this crate holds by the time any plugin hears of the quit.
+/// With a plugin loaded the session is saved first, and again by
+/// `WM_DESTROY`: a plugin that crashes in its shutdown handler ends the
+/// process there, and what the user typed since the last autosave with it
+/// (`XBrackets` does, DESIGN.md §7.4). The save runs no message loop, and
+/// only the top-level loop calls this, so nothing can ask to quit twice
+/// meanwhile. `QUITTING` is raised next, so every quit check in this
+/// crate holds by the time any plugin hears of the quit.
 ///
 /// The notification still goes out while the window is up and visible,
 /// as it did from `WM_CLOSE` — see [`notify_plugins_of_shutdown`] for why
@@ -24550,9 +24622,13 @@ unsafe fn save_session_now(hwnd: HWND) {
 /// `hwnd` must be the main window. UI thread only, from the top-level
 /// message loop, with no `WindowState` borrow held.
 unsafe fn quit(hwnd: HWND) {
-    if QUITTING.with(|q| q.replace(true)) {
+    if quitting() {
         return;
     }
+    if (unsafe { state_from_hwnd(hwnd) }).is_some_and(|s| !s.shell.notify_targets().is_empty()) {
+        unsafe { save_session_now(hwnd) };
+    }
+    QUITTING.with(|q| q.set(true));
     unsafe { notify_plugins_of_shutdown(hwnd) };
     let _ = unsafe { DestroyWindow(hwnd) };
 }
@@ -29160,7 +29236,18 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 // SAFETY: `(m, wparam, lparam)` are the plugin's message
                 // as this window received it, which is `plugin_save`'s
                 // contract.
-                if let Some(message) = codepp_plugin_host::plugin_save(m, wparam.0, lparam.0) {
+                // The newest load so far, so that one this message asks
+                // for is known (`finish_plugin_loads`). Not asked inside
+                // another dispatch, which has the state: there the loads
+                // are not waited for.
+                let loads = if NppmDispatchUnderWay::active() {
+                    None
+                } else {
+                    state_from_hwnd(hwnd).and_then(|s| s.shell.last_load())
+                };
+                let answer = if let Some(message) =
+                    codepp_plugin_host::plugin_save(m, wparam.0, lparam.0)
+                {
                     LRESULT(answer_plugin_save(hwnd, message.save()))
                 } else if let Some(message) =
                     codepp_plugin_host::plugin_command(m, wparam.0, lparam.0)
@@ -29347,7 +29434,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // `npp_hwnd` from `setInfo`, which only runs
                     // once the WindowState exists.
                     DefWindowProcW(hwnd, msg, wparam, lparam)
-                }
+                };
+                finish_plugin_loads(hwnd, loads);
+                answer
             }
             WM_NOTIFY => {
                 // lParam points to an NMHDR; for tab-control
@@ -33911,6 +34000,8 @@ mod drain_freeze_guards {
         assert!(
             src.contains(
                 "(CODEPPMSG..CODEPPMSG+CODEPPMSG_RANGE).contains(&m)=>{\
+                 letloads=ifNppmDispatchUnderWay::active(){None}else{\
+                 state_from_hwnd(hwnd).and_then(|s|s.shell.last_load())};letanswer=\
                  ifletSome(message)=codepp_plugin_host::plugin_save(m,wparam.0,lparam.0){\
                  LRESULT(answer_plugin_save(hwnd,message.save()))}\
                  elseifletSome(message)=codepp_plugin_host::plugin_command(m,wparam.0,lparam.0){\
@@ -34332,14 +34423,22 @@ mod updater_guards {
         assert!(report < launch);
         let tail: String = run[launch..].split_whitespace().collect();
         assert_eq!(
-            tail, "updater::launch_ready_update();Ok(())}}",
-            "something runs after the installer is started; the process is to end there"
+            tail,
+            "updater::launch_ready_update();codepp_plugin_host::unload_plugins_at_exit();Ok(())}}",
+            "after the installer is started only the plugins' libraries go; the process ends there"
         );
         assert_eq!(
             code_only(production_src())
                 .matches("updater::launch_ready_update()")
                 .count(),
             1
+        );
+        assert_eq!(
+            code_only(production_src())
+                .matches("unload_plugins_at_exit()")
+                .count(),
+            1,
+            "the plugins' libraries go once, and last"
         );
     }
 
@@ -34835,8 +34934,10 @@ mod quit_guards {
         let body = squashed(&code_without_strings(&fn_body(production_src(), "quit")));
         assert_eq!(
             body,
-            "{ifQUITTING.with(|q|q.replace(true)){return;}\
-             unsafe{notify_plugins_of_shutdown(hwnd)};\
+            "{ifquitting(){return;}\
+             if(unsafe{state_from_hwnd(hwnd)})\
+             .is_some_and(|s|!s.shell.notify_targets().is_empty()){\
+             unsafe{save_session_now(hwnd)};}QUITTING.with(|q|q.set(true));unsafe{notify_plugins_of_shutdown(hwnd)};\
              let_=unsafe{DestroyWindow(hwnd)};}",
             "the quit's steps changed"
         );
@@ -36282,6 +36383,12 @@ mod view_position_tests {
         pub(super) editor: EditorHandle,
     }
 
+    impl Control {
+        pub(super) fn hwnd(&self) -> HWND {
+            self.hwnd
+        }
+    }
+
     impl Drop for Control {
         fn drop(&mut self) {
             // SAFETY: the control `scintilla` created on this thread; the
@@ -37413,6 +37520,140 @@ mod vertical_edge_tests {
         apply_vertical_edge(editor, &EdgeConfig::default(), EDGE_LIGHT);
         assert_eq!(editor.send(SCI_GETEDGEMODE, 0, 0), EDGE_NONE as isize);
         assert!(lines(editor).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod plugin_compat_tests {
+    //! What plugins built for Notepad++ need of the view and of the menus,
+    //! each found with one of them (DESIGN.md §7.4).
+
+    use super::change_history_tests::sci;
+    use super::view_position_tests::scintilla;
+    use super::{sanitize_plugin_label, with_key_names};
+
+    /// `Sci_CharacterRange` as a plugin built for Notepad++ 8.3 or later
+    /// has it: its positions as wide as a pointer.
+    #[repr(C)]
+    struct Range {
+        min: isize,
+        max: isize,
+    }
+
+    #[test]
+    fn a_text_range_is_read_in_notepad_plus_pluses_layout() {
+        #[repr(C)]
+        struct TextRange {
+            range: Range,
+            text: *mut u8,
+        }
+        let control = scintilla(300, 200, b"one two three");
+        let mut buf = [b'x'; 16];
+        let mut asked = TextRange {
+            range: Range { min: 4, max: 7 },
+            text: buf.as_mut_ptr(),
+        };
+        let n = control
+            .editor
+            .send(sci("SCI_GETTEXTRANGE"), 0, &raw mut asked as isize);
+        assert_eq!((n, &buf[..4]), (3, &b"two\0"[..]));
+    }
+
+    #[test]
+    fn text_is_found_in_notepad_plus_pluses_layout() {
+        #[repr(C)]
+        struct Find {
+            range: Range,
+            text: *const u8,
+            found: Range,
+        }
+        let control = scintilla(300, 200, b"one two three");
+        let mut asked = Find {
+            range: Range { min: 0, max: 13 },
+            text: c"three".as_ptr().cast(),
+            found: Range { min: -1, max: -1 },
+        };
+        let at = control
+            .editor
+            .send(sci("SCI_FINDTEXT"), 0, &raw mut asked as isize);
+        assert_eq!((at, asked.found.min, asked.found.max), (8, 8, 13));
+    }
+
+    /// Several carets: a second selection is kept beside the first, and
+    /// what is typed goes to both.
+    #[test]
+    fn typing_goes_to_every_caret() {
+        use windows::Win32::Foundation::WPARAM;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CHAR};
+
+        let control = scintilla(300, 200, b"ab cd");
+        control.editor.enable_multiple_carets();
+        control.editor.send(sci("SCI_SETSELECTION"), 0, 0);
+        control.editor.send(sci("SCI_ADDSELECTION"), 3, 3);
+        // SAFETY: the control, on this thread.
+        unsafe {
+            SendMessageW(
+                control.hwnd(),
+                WM_CHAR,
+                Some(WPARAM(usize::from(b'x'))),
+                None,
+            )
+        };
+        let mut text = [0u8; 16];
+        let read = text.as_mut_ptr() as isize;
+        let n = control.editor.send(sci("SCI_GETTEXT"), text.len(), read);
+        assert_eq!((n, &text[..7]), (7, &b"xab xcd"[..]));
+        assert_eq!(control.editor.send(sci("SCI_GETMULTIPASTE"), 0, 0), 1);
+        assert_eq!(control.editor.send(sci("SCI_AUTOCGETMULTI"), 0, 0), 1);
+    }
+
+    /// A plugin's `&` marks the letter that picks its item, so it reaches
+    /// the menu as written; what could forge a shortcut or reorder the
+    /// label does not.
+    #[test]
+    fn a_plugins_label_keeps_its_mnemonic() {
+        assert_eq!(sanitize_plugin_label("&Encode"), "&Encode");
+        assert_eq!(sanitize_plugin_label("R&&D"), "R&&D");
+        assert_eq!(
+            sanitize_plugin_label("a\tb\u{202E}c"),
+            "a\u{FFFD}b\u{FFFD}c"
+        );
+    }
+
+    /// A key `core` gives as a number is named by what it types here, and
+    /// one that types nothing keeps its number.
+    #[test]
+    fn a_chord_names_the_key_by_what_it_types() {
+        assert_eq!(with_key_names("Ctrl+S"), "Ctrl+S");
+        // VK_MULTIPLY types the same on every layout, VK_LWIN nothing.
+        assert_eq!(with_key_names("Ctrl+Alt+0x6A"), "Ctrl+Alt+*");
+        assert_eq!(with_key_names("Ctrl+0x5B"), "Ctrl+0x5B");
+        assert_eq!(with_key_names("0xzz"), "0xzz");
+    }
+
+    /// The opens a plugin's message asked for are finished where the
+    /// message is answered, once, after everything else it does and before
+    /// the answer goes back; and not where no drain may run.
+    #[test]
+    fn a_plugins_opens_are_finished_before_its_message_is_answered() {
+        let src: String = include_str!("lib.rs").split_whitespace().collect();
+        assert!(
+            src.contains("};finish_plugin_loads(hwnd,loads);answer}WM_NOTIFY=>{"),
+            "the NPPM arm no longer finishes the loads before it answers"
+        );
+        let body = &src[src.find("unsafefnfinish_plugin_loads(").unwrap()..];
+        assert!(
+            body.starts_with(
+                "unsafefnfinish_plugin_loads(hwnd:HWND,before:Option<codepp_core::file::RequestId>){\
+                 ifquitting()||DrainFreeze::active()||NppmDispatchUnderWay::active()\
+                 ||document_is_notifying(){return;}\
+                 letSome(_finishing)=codepp_shell::PluginLoadUnderWay::enter()else{return;};\
+                 letarrived=unsafe{state_from_hwnd(hwnd)}\
+                 .is_some_and(|s|s.shell.await_loads_since(before));ifarrived{"
+            ),
+            "what keeps a plugin's loads from being finished on the spot has changed"
+        );
+        assert!(body[..1500].contains("unsafe{SendMessageW(hwnd,WM_APP_WAKE,None,None)};}}"));
     }
 }
 

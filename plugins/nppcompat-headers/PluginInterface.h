@@ -239,7 +239,10 @@ typedef struct FuncItem_ {
  *      to the control's parent window. The NMHDR's hwndFrom tells the
  *      two apart: the npp handle for a DMN_*, the widget or view for a
  *      Scintilla notification.
- *   6. NPPN_SHUTDOWN fires at exit. The DLL is not unloaded.
+ *   6. NPPN_SHUTDOWN fires at exit. On Windows the DLL is then
+ *      unloaded, as in Notepad++, once every window is gone: end your
+ *      threads by then, since one still running in the DLL crashes. On
+ *      Linux and macOS it stays loaded until the process ends.
  *      On Windows and Linux the quit runs only once whatever asked for
  *      it has returned — from the host's own main loop, or on Linux at
  *      startup before that loop starts — never inside a handler, a call

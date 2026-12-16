@@ -56,13 +56,14 @@ pub use codepp_ext::{
 };
 
 pub use ffi::{
-    BeNotifiedFn, CommunicationInfo, FuncItem, GetFuncsArrayFn, GetNameFn, HostDispatchFn, Hwnd,
-    IsUnicodeFn, MessageProcFn, NppDarkModeColors, NppData, PluginCmd, SCNotification,
-    SciNotifyHeader, SessionInfo, SetInfoFn, ShortcutKey, TbData, TbRect, ToolbarIcons,
-    ToolbarIconsWithDarkMode, CONT_BOTTOM, CONT_LEFT, CONT_RIGHT, CONT_TOP, DMN_CLOSE, DMN_DOCK,
-    DMN_FIRST, DMN_FLOAT, DMN_FLOATDROPPED, DMN_SWITCHIN, DMN_SWITCHOFF, DOCKCONT_MAX, DWS_ADDINFO,
-    DWS_DF_CONT_BOTTOM, DWS_DF_CONT_LEFT, DWS_DF_CONT_RIGHT, DWS_DF_CONT_TOP, DWS_DF_FLOATING,
-    DWS_ICONBAR, DWS_ICONTAB, DWS_USEOWNDARKMODE, MENU_TITLE_LENGTH, WM_COMMAND, WM_NOTIFY,
+    without_mnemonic, BeNotifiedFn, CommunicationInfo, FuncItem, GetFuncsArrayFn, GetNameFn,
+    HostDispatchFn, Hwnd, IsUnicodeFn, MessageProcFn, NppDarkModeColors, NppData, PluginCmd,
+    SCNotification, SciNotifyHeader, SessionInfo, SetInfoFn, ShortcutKey, TbData, TbRect,
+    ToolbarIcons, ToolbarIconsWithDarkMode, CONT_BOTTOM, CONT_LEFT, CONT_RIGHT, CONT_TOP,
+    DMN_CLOSE, DMN_DOCK, DMN_FIRST, DMN_FLOAT, DMN_FLOATDROPPED, DMN_SWITCHIN, DMN_SWITCHOFF,
+    DOCKCONT_MAX, DWS_ADDINFO, DWS_DF_CONT_BOTTOM, DWS_DF_CONT_LEFT, DWS_DF_CONT_RIGHT,
+    DWS_DF_CONT_TOP, DWS_DF_FLOATING, DWS_ICONBAR, DWS_ICONTAB, DWS_USEOWNDARKMODE,
+    MENU_TITLE_LENGTH, WM_COMMAND, WM_NOTIFY,
 };
 
 pub use dispatch::{
@@ -80,10 +81,15 @@ pub use dispatch::{
 /// asks for.
 pub use codepp_editor::CursorText;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use host::as_a_load_runs;
+#[cfg(target_os = "windows")]
+pub use host::unload_plugins_at_exit;
 pub use host::{
-    execute_load, is_plugin_cmd_id, LoadNotifications, LoadedPlugin, PendingLoad, PluginAdminEntry,
-    PluginHost, PluginInfo, PluginReady, PLUGIN_ALLOC_CMD_BASE, PLUGIN_ALLOC_CMD_LIMIT,
-    PLUGIN_ALLOC_MARKER_BASE, PLUGIN_ALLOC_MARKER_LIMIT, PLUGIN_CMD_ID_BASE, PLUGIN_CMD_ID_LIMIT,
+    execute_load, is_plugin_cmd_id, plugins_are_loading, LoadNotifications, LoadedPlugin,
+    PendingLoad, PluginAdminEntry, PluginHost, PluginInfo, PluginReady, PLUGIN_ALLOC_CMD_BASE,
+    PLUGIN_ALLOC_CMD_LIMIT, PLUGIN_ALLOC_MARKER_BASE, PLUGIN_ALLOC_MARKER_LIMIT,
+    PLUGIN_CMD_ID_BASE, PLUGIN_CMD_ID_LIMIT,
 };
 
 pub use menu_checks::PluginMenuChecks;

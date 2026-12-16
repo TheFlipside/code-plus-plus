@@ -212,6 +212,79 @@ fn scintilla_core_sources() -> [&'static str; 33] {
     ]
 }
 
+/// What every compile of the vendored sources starts from: their debug
+/// checks off in a release build, as each of upstream's own makefiles has
+/// them (`NDEBUG`), which `cc` leaves on.
+///
+/// On, a release reports a failed check in a box that offers to abort
+/// (Windows) or aborts at once (GTK), and a plugin can fail one with a
+/// position just past the end of the document, where Notepad++ answers
+/// with the text there is. A debug build keeps them.
+fn vendored_build() -> cc::Build {
+    let mut build = cc::Build::new();
+    if std::env::var("PROFILE").is_ok_and(|profile| profile == "release") {
+        build.define("NDEBUG", None);
+    }
+    build
+}
+
+/// Copy the vendored `include/` into `OUT_DIR` with the two positions of
+/// a `Sci_CharacterRange` as wide as a pointer, and return the folder,
+/// which everything is compiled against in place of the vendored one.
+///
+/// Upstream keeps them a `long`, for Win32's `CHARRANGE`, which on 64-bit
+/// Windows is half that. Notepad++ widened them in 8.3, so a 64-bit plugin
+/// built for it hands `SCI_GETTEXTRANGE`, `SCI_FINDTEXT` and
+/// `SCI_FORMATRANGE` a structure of another layout than upstream's
+/// Scintilla reads: an end of 0, and a pointer that is none. Everywhere
+/// else a `long` is as wide already, and nothing changes.
+///
+/// The whole folder, since the headers include one another from beside
+/// themselves. Staged rather than patched into the submodule for the
+/// reasons [`stage_cocoa_sources`] gives.
+fn stage_include(scintilla: &Path) -> PathBuf {
+    // The type is declared twice: for C, and for Scintilla's own C++.
+    const WIDENED: [(&str, &str, &str); 2] = [
+        (
+            "Sci_Position.h",
+            "typedef long Sci_PositionCR;",
+            "typedef ptrdiff_t Sci_PositionCR;",
+        ),
+        (
+            "ScintillaStructures.h",
+            "using PositionCR = long;",
+            "using PositionCR = Position;",
+        ),
+    ];
+    let staged = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"))
+        .join("scintilla-include-staged");
+    std::fs::create_dir_all(&staged).expect("create the staging directory");
+    let mut widened = 0;
+    for entry in std::fs::read_dir(scintilla.join("include")).expect("read vendored include/") {
+        let path = entry.expect("read vendored include/").path();
+        let name = path.file_name().expect("a directory entry has a name");
+        let to = staged.join(name);
+        if let Some((_, upstream, ours)) = WIDENED.iter().find(|(file, ..)| name == *file) {
+            let header = std::fs::read_to_string(&path).expect("read a vendored header");
+            assert!(
+                header.matches(upstream).count() == 1,
+                "vendored include/{} no longer holds `{upstream}`.\n\
+                 Code++ widens the type as Notepad++ does; see stage_include in this file.",
+                name.display()
+            );
+            std::fs::write(to, header.replace(upstream, ours)).expect("stage a header");
+            widened += 1;
+        } else if path.is_file() {
+            std::fs::copy(&path, to).expect("stage a vendored header");
+        }
+    }
+    assert!(
+        widened == WIDENED.len(),
+        "a header Code++ changes is missing"
+    );
+    staged
+}
+
 /// The fingerprint of `Editor::CopySelectionRange` in the vendored
 /// `src/Editor.cxx`, from its first line to the brace that closes it, at
 /// submodule pin rel-5-5-2.
@@ -322,7 +395,7 @@ fn build_scintilla_gtk(scintilla: &Path) {
         "gmodule-2.0 not found; it ships with glib's dev package — see docs/DEVELOPMENT.md §3.1.",
     );
 
-    let mut build = cc::Build::new();
+    let mut build = vendored_build();
     build
         .cpp(true)
         .std("c++17")
@@ -333,7 +406,7 @@ fn build_scintilla_gtk(scintilla: &Path) {
         // ScintillaGTKAccessible.cxx still uses `G_ADD_PRIVATE`'s
         // predecessor; see the flag list below for the wider rationale.
         .define("GLIB_DISABLE_DEPRECATION_WARNINGS", None)
-        .include(scintilla.join("include"))
+        .include(stage_include(scintilla))
         .include(scintilla.join("src"))
         .include(scintilla.join("gtk"));
     for path in gtk.include_paths.iter().chain(&gmodule.include_paths) {
@@ -372,10 +445,10 @@ fn build_scintilla_gtk(scintilla: &Path) {
     // `scintilla-marshal.c` is plain C (GObject signal marshallers), so
     // it needs its own `cc::Build` — `cpp(true)` applies to the whole
     // builder and compiling C as C++ risks subtle linkage differences.
-    let mut marshal = cc::Build::new();
+    let mut marshal = vendored_build();
     marshal
         .define("GLIB_DISABLE_DEPRECATION_WARNINGS", None)
-        .include(scintilla.join("include"))
+        .include(stage_include(scintilla))
         .include(scintilla.join("gtk"));
     for path in gtk.include_paths.iter().chain(&gmodule.include_paths) {
         marshal.include(path);
@@ -483,10 +556,10 @@ fn stage_cocoa_sources(scintilla: &Path) -> PathBuf {
 
 fn build_scintilla_cocoa(scintilla: &Path) {
     // 1. The cross-platform core, shared verbatim with Win32 and GTK.
-    let mut core = cc::Build::new();
+    let mut core = vendored_build();
     core.cpp(true)
         .std("c++17")
-        .include(scintilla.join("include"))
+        .include(stage_include(scintilla))
         .include(scintilla.join("src"));
     for flag in &VENDORED_WARNING_OPTOUTS {
         core.flag_if_supported(flag);
@@ -501,7 +574,7 @@ fn build_scintilla_cocoa(scintilla: &Path) {
     // copy of the vendored sources so Code++'s `QuartzTextLayout.h` can
     // replace upstream's. See `stage_cocoa_sources`.
     let staged = stage_cocoa_sources(scintilla);
-    let mut backend = cc::Build::new();
+    let mut backend = vendored_build();
     backend
         .cpp(true)
         .std("c++17")
@@ -518,7 +591,7 @@ fn build_scintilla_cocoa(scintilla: &Path) {
         // narrows how much is leaked when it happens. Costs a little
         // code size on a path taken twice per process.
         .flag("-fobjc-arc-exceptions")
-        .include(scintilla.join("include"))
+        .include(stage_include(scintilla))
         .include(scintilla.join("src"))
         .include(&staged);
     for flag in &VENDORED_WARNING_OPTOUTS {
@@ -561,7 +634,7 @@ fn build_scintilla_cocoa(scintilla: &Path) {
 }
 
 fn build_scintilla_win32(scintilla: &Path) {
-    let mut build = cc::Build::new();
+    let mut build = vendored_build();
     build
         .cpp(true)
         .std("c++17")
@@ -569,7 +642,7 @@ fn build_scintilla_win32(scintilla: &Path) {
         .define("UNICODE", None)
         .define("_UNICODE", None)
         .define("WIN32_LEAN_AND_MEAN", None)
-        .include(scintilla.join("include"))
+        .include(stage_include(scintilla))
         .include(scintilla.join("src"))
         .include(scintilla.join("win32"));
 
@@ -588,13 +661,13 @@ fn build_scintilla_win32(scintilla: &Path) {
 }
 
 fn build_lexilla(scintilla: &Path, lexilla: &Path) {
-    let mut build = cc::Build::new();
+    let mut build = vendored_build();
     build
         .cpp(true)
         .std("c++17")
         .define("STATIC_BUILD", None)
         // Lexilla needs Scintilla headers (ILexer.h etc.).
-        .include(scintilla.join("include"))
+        .include(stage_include(scintilla))
         .include(lexilla.join("include"))
         .include(lexilla.join("lexlib"));
 

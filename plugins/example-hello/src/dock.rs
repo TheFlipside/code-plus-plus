@@ -13,8 +13,10 @@
 //!    child window on Windows (as a real Notepad++ plugin does, except
 //!    a real one usually builds it from a dialog template), a GTK
 //!    widget on Linux, an `NSView` on macOS — hands it to the host with
-//!    `NPPM_DMMREGASDCKDLG`, and shows it with `NPPM_DMMSHOW`. The
-//!    host hosts it as a dock panel; this content is only ever a child
+//!    `NPPM_DMMREGASDCKDLG`, and shows it with `NPPM_DMMSHOW`.
+//!    (Registering shows a panel already, unless the plugin is loading,
+//!    as this one is when it registers its first.) The host hosts it as
+//!    a dock panel; this content is only ever a child
 //!    of the host's container. The menu item is ticked
 //!    (`NPPM_SETMENUITEMCHECK`) while the panel is open.
 //! 2. **"Rename Dock Panel"** re-points the *same* `tTbData`'s

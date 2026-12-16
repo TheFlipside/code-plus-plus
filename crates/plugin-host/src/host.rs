@@ -328,7 +328,8 @@ pub struct PluginHost {
     /// Every discovered plugin. **Entries are never removed and a
     /// loaded plugin is never unloaded** — not while the host lives,
     /// and not when it drops either: a plugin's library is given up,
-    /// still mapped, as soon as it is mapped (see [`keep_mapped`]).
+    /// still mapped, as soon as it is mapped (see [`keep_mapped`], and
+    /// `unload_plugins_at_exit` for the end of the process on Windows).
     /// The UI relies on the first half of that:
     /// `crate::dispatch::NotifyTargets` snapshots the loaded plugins'
     /// `beNotified` pointers and calls them after the borrow on this
@@ -838,6 +839,11 @@ impl PluginHost {
                 // From here on the plugin hears Scintilla's own
                 // notifications too, as it does every `NPPN_*`.
                 crate::sci_relay::add_target(pending.idx, be_notified);
+                #[cfg(target_os = "windows")]
+                LOADED_FROM
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(pending.path.clone());
                 Ok(Some(PluginReady {
                     idx: pending.idx,
                     path: pending.path.clone(),
@@ -1019,8 +1025,12 @@ impl PluginHost {
 /// the quit path on every backend — so a plugin still gets its
 /// documented chance to save state.
 ///
-/// DESIGN.md §6.4 records why the host does not unload a plugin on
-/// exit.
+/// That last point has one exception, found since and measured with the
+/// same `NppExec`: `ExitProcess` ends the other threads first, and a
+/// plugin whose `DllMain` then waits for one of its own never lets the
+/// process end. So on Windows the loaded plugins are let go of after all,
+/// once, after the message loop and with every window gone
+/// ([`unload_plugins_at_exit`]). DESIGN.md §6.4 has both measurements.
 ///
 /// Applied on every platform. The teardown crash was measured on
 /// Windows, with a real third-party plugin, and the crash after a
@@ -1037,6 +1047,45 @@ impl PluginHost {
 /// and timers first, then `FreeLibrary`) rather than this.
 fn keep_mapped(lib: DynLib) -> ManuallyDrop<DynLib> {
     ManuallyDrop::new(lib)
+}
+
+/// Where each plugin loaded in this process was loaded from, in order.
+#[cfg(target_os = "windows")]
+static LOADED_FROM: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Let go of every plugin that loaded, as the last thing before the
+/// process exits, with every window already gone.
+///
+/// The one place [`keep_mapped`] does not have the last word. A library
+/// still mapped when the process exits has its `DllMain` told so by
+/// `ExitProcess`, which has ended every other thread first: a plugin that
+/// waits there for a thread of its own waits for ever, and the process
+/// stays, with no window, until the user signs out. `NppExec` does, once it
+/// has run something. Notepad++ frees its plugins here, with their threads
+/// still running, and plugins are written for that.
+///
+/// What [`keep_mapped`] warns of is Windows delivering to a library that
+/// has gone, so this is only for after the message loop, when nothing is
+/// delivered any more. A plugin's own thread that goes on running in its
+/// library crashes here as it does in Notepad++.
+///
+/// # Safety
+///
+/// Every window is gone, the message loop has ended, and nothing calls
+/// into a plugin any more: every [`PluginHost`] of the process is dropped
+/// or never used again.
+#[cfg(target_os = "windows")]
+pub unsafe fn unload_plugins_at_exit() {
+    let loaded = std::mem::take(
+        &mut *LOADED_FROM
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    for path in loaded {
+        tracing::debug!(?path, "unloading a plugin");
+        // SAFETY: the caller's contract, passed on.
+        unsafe { codepp_platform::release_mapped(&path) };
+    }
 }
 
 /// A plugin picked for loading by [`PluginHost::next_pending_load`],
@@ -1224,6 +1273,7 @@ impl LoadNotifications {
         if self.plugins.is_empty() {
             return;
         }
+        let _loading = LoadUnderWay::enter();
         for ready in &self.plugins {
             if stop() {
                 return;
@@ -1253,6 +1303,44 @@ impl LoadNotifications {
     }
 }
 
+thread_local! {
+    static LOADS_UNDER_WAY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks a plugin's load, or the notifications of one, for as long as it
+/// lives.
+struct LoadUnderWay(());
+
+impl LoadUnderWay {
+    fn enter() -> Self {
+        LOADS_UNDER_WAY.with(|n| n.set(n.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for LoadUnderWay {
+    fn drop(&mut self) {
+        LOADS_UNDER_WAY.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// Whether a plugin is being loaded on this thread: from its `setInfo`
+/// ([`execute_load`]) to its `NPPN_READY`
+/// ([`LoadNotifications::deliver_until`]), the commands that restore
+/// saved panels included. A timer or callback of the plugin's that runs
+/// after that is not loading, however soon it comes.
+#[must_use]
+pub fn plugins_are_loading() -> bool {
+    LOADS_UNDER_WAY.with(std::cell::Cell::get) > 0
+}
+
+/// Run `f` as a plugin's load runs ([`plugins_are_loading`]), for tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn as_a_load_runs<R>(f: impl FnOnce() -> R) -> R {
+    let _loading = LoadUnderWay::enter();
+    f()
+}
+
 /// Map a plugin and run its `setInfo` / `getFuncsArray`.
 ///
 /// **Takes no host state on purpose** — see
@@ -1279,6 +1367,7 @@ pub fn execute_load(
     // Whatever `setInfo` or `getFuncsArray` sends the host was sent by
     // this plugin — a panel registered from `setInfo` among it.
     let _calling = crate::caller::CallingPlugin::enter(pending.idx);
+    let _loading = LoadUnderWay::enter();
     // And whatever it sends later, from wherever it runs — a signal
     // handler or timer of its own, which no call of the host's marks —
     // for the first `MAX_ROUTED_PLUGINS` plugins found.
@@ -2478,6 +2567,37 @@ mod load_order_tests {
         HEARD.with(|h| h.borrow().clone())
     }
 
+    /// A plugin counts as loading for as long as its load is being
+    /// announced, a handler that unwinds included, and not afterwards:
+    /// what it registers later is something the user asked for.
+    #[test]
+    fn a_plugin_is_loading_until_it_has_been_told_it_is_ready() {
+        let mut notices = LoadNotifications::default();
+        notices.push(ready(0, heard_a));
+        let seen = std::cell::Cell::new(0);
+        assert!(!plugins_are_loading());
+        notices.deliver_until(
+            core::ptr::null_mut(),
+            || {
+                seen.set(seen.get() + i32::from(plugins_are_loading()));
+                None
+            },
+            || seen.set(seen.get() + i32::from(plugins_are_loading())),
+            || false,
+        );
+        assert_eq!(
+            seen.get(),
+            2,
+            "loading while its panels are restored and after"
+        );
+        assert!(!plugins_are_loading());
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            notices.deliver_until(core::ptr::null_mut(), || None, || {}, || panic!("a stop"));
+        }));
+        assert!(unwound.is_err());
+        assert!(!plugins_are_loading(), "an unwind left the mark up");
+    }
+
     /// Once `stop` answers `true`, nothing more is sent — not the rest of
     /// a broadcast, not the restore hook, not a later broadcast. A quit
     /// asked for from inside a handler relies on it: its shutdown pair
@@ -2590,6 +2710,12 @@ mod load_order_tests {
             compact[compact_load..].starts_with("load_inner(pending,npp_data,dispatch)"),
             "the load no longer installs the dispatch the route was chosen for"
         );
+        // And what it registers from its `setInfo` is registered by a
+        // plugin that is loading.
+        let loading = compact
+            .find("let_loading=LoadUnderWay::enter();")
+            .expect("a plugin no longer counts as loading from its `setInfo` on");
+        assert!(loading < compact_load);
     }
 
     /// A plugin's four init entry points are called in
@@ -3169,6 +3295,15 @@ mod commit_tests {
             .expect("a load that succeeded was refused");
         assert_eq!(crate::sci_relay::target_count(), 1);
         assert!(crate::sci_relay::is_active());
+        // And only its library is let go of at the exit.
+        #[cfg(target_os = "windows")]
+        {
+            let loaded = LOADED_FROM
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(loaded.contains(&beta.path));
+            assert!(!loaded.contains(&alpha.path));
+        }
     }
 
     /// The outcome committed must be the load's own. Another load's,

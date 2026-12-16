@@ -137,6 +137,7 @@ fn apply_predefined_styles(editor: &EditorHandle, palette: &codepp_editor::theme
     // and behaves identically to Win32 (and the coming Cocoa backend);
     // per-document enablement happens in `activate_tab`.
     editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
+    editor.enable_multiple_carets();
     codepp_editor::theme::apply_brace_styles(editor, palette);
     codepp_editor::theme::apply_indent_guide_style(editor, palette);
     // The caret and the selection: the dark palette's own, or Scintilla's

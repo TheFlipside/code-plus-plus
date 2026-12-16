@@ -1316,6 +1316,11 @@ fn drain_later() {
     });
 }
 
+/// Whether [`drain_shell`] would do nothing now.
+pub(crate) fn drains_are_held() -> bool {
+    DrainFreeze::active() || document_is_notifying() || QUITTING.with(Cell::get)
+}
+
 /// Drain everything `Shell` has queued and present any dialogs it
 /// returned. Runs on the main thread, from the wake handler.
 pub(crate) fn drain_shell() {
@@ -1905,6 +1910,24 @@ mod gesture_delivery_guard {
                   returncrate::command::answer(message.id());}letrouted=with_state(|st|{"
             ),
             "`dispatch_nppm` no longer asks for a plugin's save, then its menu command, before it takes the state"
+        );
+        // And the opens it asked for are finished before it is answered,
+        // with no borrow held, where a drain would do anything.
+        assert_eq!(
+            squash(&fn_body(&plugin, "answer_nppm")),
+            "{letbefore=with_state(|st|st.shell.last_load());\
+             letanswer=dispatch_nppm(msg,wparam,lparam);\
+             ifcrate::drains_are_held(){returnanswer;}\
+             iflet(Some(before),Some(_finishing))=\
+             (before,codepp_shell::PluginLoadUnderWay::enter()){\
+             ifwith_state(|st|st.shell.await_loads_since(before)).unwrap_or(false){\
+             crate::drain_shell();}}answer}"
+        );
+        assert_eq!(
+            squash(&plugin)
+                .matches("dispatch_nppm(msg,wparam,lparam)")
+                .count(),
+            1
         );
         let menu = source(include_str!("menu.rs"));
         assert_eq!(

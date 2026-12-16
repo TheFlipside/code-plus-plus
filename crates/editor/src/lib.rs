@@ -1584,6 +1584,25 @@ impl EditorHandle {
         self.send(SCI_SETSAVEPOINT, 0, 0);
     }
 
+    /// Let the user and plugins work at several carets at once, as in
+    /// Notepad++: Ctrl+click adds one, and typing, a paste and a
+    /// completion go to each. Scintilla keeps all of it off until asked,
+    /// and folds the selections into one at the next key.
+    pub fn enable_multiple_carets(&self) {
+        self.send(codepp_scintilla_sys::SCI_SETMULTIPLESELECTION, 1, 0);
+        self.send(codepp_scintilla_sys::SCI_SETADDITIONALSELECTIONTYPING, 1, 0);
+        self.send(
+            codepp_scintilla_sys::SCI_SETMULTIPASTE,
+            codepp_scintilla_sys::SC_MULTIPASTE_EACH,
+            0,
+        );
+        self.send(
+            codepp_scintilla_sys::SCI_AUTOCSETMULTI,
+            codepp_scintilla_sys::SC_MULTIAUTOC_EACH,
+            0,
+        );
+    }
+
     /// Configure the change-history margin — the thin coloured strip that
     /// shows each line's state against the file on disk, as Notepad++'s
     /// does: changed and not saved, changed and saved, and the two states

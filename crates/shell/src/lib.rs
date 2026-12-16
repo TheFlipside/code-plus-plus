@@ -164,6 +164,11 @@ const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// ([`Shell::kept_backups`]). Sixteen backups at the per-file cap.
 const MAX_RESTORED_BACKUP_BYTES: u64 = 16 * MAX_BACKUP_FILE_BYTES;
 
+/// How long a plugin's message waits for the file it asked for
+/// ([`Shell::await_loads_since`]). Long for a file, short for a window that
+/// does not answer: one on a share that has gone away lands when it lands.
+const PLUGIN_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Hard ceiling on the number of tabs that can be open at one time.
 /// `Shell::open_file` and `Shell::new_untitled` refuse to allocate
 /// past this bound and log a `tracing::warn!` instead of crashing.
@@ -2355,6 +2360,70 @@ impl Drop for QueueDeliveryUnderWay {
     }
 }
 
+/// How deep the loads plugins ask for may be finished one inside another
+/// ([`PluginLoadUnderWay`]): as deep as their saves may nest.
+const MAX_NESTED_PLUGIN_LOADS: usize = 8;
+
+thread_local! {
+    /// The plugin loads being finished on this thread, one inside another.
+    static PLUGIN_LOADS_UNDER_WAY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The [`Shell::drain`]s on this thread's stack.
+    static DRAINS_UNDER_WAY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the loads a plugin's message asked for as being finished, until
+/// dropped, an unwind included. A backend holds it from before
+/// [`Shell::await_loads_since`] until it has drained and told the plugins.
+///
+/// [`Self::enter`] answers `None` where the load is to land later instead,
+/// as it does without any of this:
+///
+/// * [`MAX_NESTED_PLUGIN_LOADS`] deep. A plugin that opens another file
+///   each time it hears that one was opened would otherwise go a level
+///   deeper with each, until the stack ran out.
+/// * Inside a [`Shell::drain`], which is taking the results off the same
+///   queue.
+#[must_use = "hold it until the plugins have been told"]
+pub struct PluginLoadUnderWay(());
+
+impl PluginLoadUnderWay {
+    /// Mark a plugin's loads as being finished, if they may be now.
+    #[must_use = "hold it until the plugins have been told"]
+    pub fn enter() -> Option<Self> {
+        if DRAINS_UNDER_WAY.with(std::cell::Cell::get) > 0 {
+            return None;
+        }
+        PLUGIN_LOADS_UNDER_WAY.with(|n| {
+            (n.get() < MAX_NESTED_PLUGIN_LOADS).then(|| {
+                n.set(n.get() + 1);
+                Self(())
+            })
+        })
+    }
+}
+
+impl Drop for PluginLoadUnderWay {
+    fn drop(&mut self) {
+        PLUGIN_LOADS_UNDER_WAY.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// Marks a [`Shell::drain`] as on the stack until dropped.
+struct DrainUnderWay;
+
+impl DrainUnderWay {
+    fn enter() -> Self {
+        DRAINS_UNDER_WAY.with(|n| n.set(n.get() + 1));
+        Self
+    }
+}
+
+impl Drop for DrainUnderWay {
+    fn drop(&mut self) {
+        DRAINS_UNDER_WAY.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
 /// Marks a Save All as under way on this thread until dropped, an unwind
 /// included. [`Self::enter`] answers `None` while one is.
 ///
@@ -2594,6 +2663,14 @@ pub struct Shell {
     /// Receivers the UI thread drains on every wake. Producer threads
     /// have already called `wake` by the time something appears here.
     load_rx: Receiver<LoadResult>,
+    /// Results [`Self::await_loads_since`] took off `load_rx` while it
+    /// waited, in their order. The next drain applies them first.
+    landed: std::collections::VecDeque<LoadResult>,
+    /// The newest load asked for.
+    last_load: Option<RequestId>,
+    /// The load [`Self::await_loads_since`] last gave up waiting for,
+    /// while the loader has delivered nothing since.
+    stalled_on: Option<RequestId>,
     change_rx: Receiver<FileChange>,
     /// Last query + flags used by `find_next` / Find Replace dialog.
     /// Stored so F3 / Shift+F3 (and the dialog's Find Next button)
@@ -3293,6 +3370,9 @@ impl Shell {
             _loader_shutdown: loader_shutdown,
             file_watcher,
             load_rx: load_rx_outer,
+            landed: std::collections::VecDeque::new(),
+            last_load: None,
+            stalled_on: None,
             change_rx: fc_rx_outer,
             last_search: None,
             find_history: load_find_history(),
@@ -5784,6 +5864,7 @@ impl Shell {
                 .push(Notification::FileLoadFailed);
             return OpenFileOutcome::Rejected;
         };
+        self.last_load = Some(req_id);
         let record = self.record_for_open(&path, given);
         self.first_loads.insert(req_id, FirstLoad { path, record });
         // Decide where the load result will land. If the active
@@ -5908,14 +5989,77 @@ impl Shell {
         std::mem::take(&mut self.deferred_dialogs)
     }
 
+    /// The newest load asked for, to hand to [`Self::await_loads_since`].
+    #[must_use]
+    pub fn last_load(&self) -> Option<RequestId> {
+        self.last_load
+    }
+
+    /// Wait for the loads asked for since [`Self::last_load`] answered
+    /// `before`. True when something has arrived for a [`Self::drain`],
+    /// which the caller then makes.
+    ///
+    /// For a plugin's message that opens or reloads a file. Notepad++ has
+    /// the file in the view before the message returns, and a plugin goes
+    /// on to jump to a line of it, or to change it: before the file has
+    /// landed, that is done to whichever document the view still shows.
+    /// The file is read by the loader all the same; this thread only
+    /// waits for it, [`PLUGIN_LOAD_WAIT`] at most, after which the load
+    /// lands whenever it does. Having waited that long once it does not
+    /// wait again until the loader has delivered something: it takes one
+    /// file at a time, and is still at that one.
+    pub fn await_loads_since(&mut self, before: Option<RequestId>) -> bool {
+        let Some(last) = self.last_load.filter(|last| Some(*last) != before) else {
+            return false;
+        };
+        let id_of = |result: &LoadResult| match result {
+            Ok(file) => file.id,
+            Err(error) => error.id,
+        };
+        // What has arrived already, which is what ends a stall.
+        while let Ok(result) = self.load_rx.try_recv() {
+            self.stalled_on = None;
+            self.landed.push_back(result);
+        }
+        let deadline = if self.stalled_on.is_some() {
+            std::time::Instant::now()
+        } else {
+            std::time::Instant::now() + PLUGIN_LOAD_WAIT
+        };
+        // The loader takes its requests in turn, so the last is the last
+        // to arrive. One no tab waits for any more has been applied, by a
+        // drain some dialog's message loop made meanwhile.
+        while !self.landed.iter().any(|result| id_of(result) == last)
+            && (self.first_loads.contains_key(&last)
+                || self.tabs.iter().any(|t| t.pending_load == Some(last)))
+        {
+            let Ok(result) = self.load_rx.recv_deadline(deadline) else {
+                tracing::warn!(
+                    "a file a plugin asked for is still loading; its message is answered first"
+                );
+                self.stalled_on = Some(last);
+                break;
+            };
+            self.stalled_on = None;
+            self.landed.push_back(result);
+        }
+        !self.landed.is_empty()
+    }
+
     /// Drain pending tasks and apply each to the shell + UI. Returns
     /// any dialogs the UI must show *after* this call returns — the
     /// `&mut Shell` borrow ends with the function, so a nested message
     /// pump (e.g. `MessageBoxW`) inside the dialog code can't re-enter
     /// the `wnd_proc` and produce aliasing UB on the per-window state.
     pub fn drain<U: UiPlatform>(&mut self, ui: &mut U) -> Vec<PendingDialog> {
+        let _draining = DrainUnderWay::enter();
         let mut pending = Vec::new();
-        while let Ok(result) = self.load_rx.try_recv() {
+        while let Some(result) = self
+            .landed
+            .pop_front()
+            .or_else(|| self.load_rx.try_recv().ok())
+        {
+            self.stalled_on = None;
             self.apply_load_result(ui, result, &mut pending);
         }
         // File-change events: coalesce first, then apply.
@@ -6310,6 +6454,7 @@ impl Shell {
         let Some(req_id) = self.loader.open(path) else {
             return false;
         };
+        self.last_load = Some(req_id);
         let tab = &mut self.tabs[idx];
         tab.pending_load = Some(req_id);
         tab.reload_confirmed = consent == ReloadConsent::Confirmed;
@@ -12818,7 +12963,7 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
     }
 
     fn register_dock_dialog(&mut self, params: codepp_plugin_host::DockDialogParams) -> bool {
-        let (caller, command) = (params.caller, params.dlg_id);
+        let (caller, command, h_client) = (params.caller, params.dlg_id, params.h_client);
         let Some(panel) = self.ui.register_dock_dialog(params) else {
             return false;
         };
@@ -12827,6 +12972,14 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         // signed only if the plugin the panel is named for sent it.
         let seal = self.shell.seal_for_registration(caller, panel, command);
         self.ui.record_panel_open_command(panel, command, seal);
+        // In Notepad++ a panel is on screen once it is registered, and a
+        // plugin that registers one when its command is first run leaves
+        // it at that: those built on the .NET template do. One registered
+        // while its plugin loads was asked for by nobody, and stays as the
+        // saved layout has it.
+        if !codepp_plugin_host::plugins_are_loading() {
+            self.ui.show_dock_dialog(h_client);
+        }
         true
     }
 
@@ -12934,7 +13087,10 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
     }
 
     fn program_dir(&self) -> Option<PathBuf> {
-        codepp_platform::program_dir()
+        // The folder that holds `plugins`, as Notepad++'s does: plugins
+        // ask this to find their own files under `plugins\<name>`. The
+        // executable's folder holds none of what they look for.
+        codepp_platform::config_dir()
     }
 
     fn program_path(&self) -> Option<PathBuf> {
@@ -14250,6 +14406,9 @@ mod tests {
         /// Every `convert_doc_eols` call as `(doc, eol)`, for the
         /// `NPPM_SETBUFFERFORMAT` tests.
         converted_docs: Vec<(isize, codepp_core::Eol)>,
+        /// The panels [`UiPlatform::show_dock_dialog`] was asked to show.
+        #[cfg(target_os = "windows")]
+        shown_panels: Vec<usize>,
         /// Every `record_panel_open_command` call, for the tests of
         /// which registrations get their startup command signed.
         recorded_panel_commands: Vec<(
@@ -14912,7 +15071,8 @@ mod tests {
             self.recorded_panel_commands.push((panel, command, seal));
         }
         #[cfg(target_os = "windows")]
-        fn show_dock_dialog(&mut self, _h_client: codepp_plugin_host::Hwnd) -> bool {
+        fn show_dock_dialog(&mut self, h_client: codepp_plugin_host::Hwnd) -> bool {
+            self.shown_panels.push(h_client as usize);
             true
         }
         #[cfg(target_os = "windows")]
@@ -18287,9 +18447,10 @@ mod tests {
                 .collect::<Vec<u16>>()
         };
         let module = wide(&format!("cpdisp_own.{ext}"));
-        let names = [wide("Disp One"), wide("Disp Two"), wide("Disp Three")];
+        let names = ["Disp One", "Disp Two", "Disp Three", "Disp Four"].map(wide);
         let mut ui = FakeUi::default();
-        for (name, caller) in names.iter().zip([Some(own), Some(other), None]) {
+        let callers = [Some(own), Some(other), None, None];
+        for (i, (name, caller)) in names.iter().zip(callers).enumerate() {
             let td = codepp_plugin_host::TbData {
                 h_client: 0x51 as codepp_plugin_host::Hwnd,
                 psz_name: name.as_ptr(),
@@ -18302,15 +18463,24 @@ mod tests {
                 psz_module_name: module.as_ptr(),
             };
             let _calling = caller.map(codepp_plugin_host::CallingPlugin::enter);
-            // SAFETY: `td` and the strings it points at outlive the call.
-            let r = unsafe {
-                shell.dispatch_plugin_message(
-                    &mut ui,
-                    HostHandles::null(),
-                    codepp_plugin_host::dispatch::NPPM_DMMREGASDCKDLG,
-                    0,
-                    &raw const td as isize,
-                )
+            let mut register = || {
+                // SAFETY: `td` and the strings it points at outlive the
+                // call.
+                unsafe {
+                    shell.dispatch_plugin_message(
+                        &mut ui,
+                        HostHandles::null(),
+                        codepp_plugin_host::dispatch::NPPM_DMMREGASDCKDLG,
+                        0,
+                        &raw const td as isize,
+                    )
+                }
+            };
+            // The last is registered while its plugin loads.
+            let r = if i == 3 {
+                codepp_plugin_host::as_a_load_runs(register)
+            } else {
+                register()
             };
             assert_eq!(r, Some(1));
         }
@@ -18322,7 +18492,11 @@ mod tests {
                 seal.is_some()
             })
             .collect();
-        assert_eq!(seals, vec![true, false, false]);
+        assert_eq!(seals, vec![true, false, false, false]);
+        // And each is shown, as Notepad++ shows a panel once it is
+        // registered, but the one registered while its plugin loads.
+        #[cfg(target_os = "windows")]
+        assert_eq!(ui.shown_panels, vec![0x51; 3]);
     }
 
     /// The built `example_hello` cdylib — `example_hello.dll`, or
@@ -23129,6 +23303,139 @@ mod tests {
         assert_eq!(shell.tabs[0].id, scratch_id);
         assert_eq!(ui.buffer_text, "from plugin\n");
         ui.assert_documents_accounted_for(&shell);
+    }
+
+    /// A plugin's open is finished within its message: waiting for it
+    /// brings the file in, and the drain that follows shows it, before the
+    /// plugin goes on to work on it. Two opens are waited for together, in
+    /// the order they were asked for.
+    #[test]
+    fn waiting_for_a_plugins_opens_lands_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        for names in [vec!["one.txt"], vec!["two.txt", "three.txt"]] {
+            let before = shell.last_load();
+            for name in &names {
+                let path = dir.path().join(name);
+                std::fs::write(&path, format!("in {name}\n")).unwrap();
+                assert_eq!(plugin_doopen(&mut shell, &mut ui, &path), Some(1));
+            }
+            assert!(shell.await_loads_since(before), "nothing arrived");
+            // All of them, before any drain: it waited for the last.
+            assert_eq!(shell.landed.len(), names.len());
+            shell.drain(&mut ui);
+            let last = names.last().unwrap();
+            assert_eq!(ui.buffer_text, format!("in {last}\n"));
+            assert!(shell.tabs.iter().all(|t| t.pending_load.is_none()));
+        }
+        assert_eq!(shell.tabs.len(), 3);
+        ui.assert_documents_accounted_for(&shell);
+    }
+
+    /// There is nothing to wait for where the message asked for no load,
+    /// or where a drain has applied it already, as one made in a dialog the
+    /// message put up; and a file that cannot be read is an answer too.
+    #[test]
+    fn waiting_for_loads_ends_where_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "a\n").unwrap();
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        let started = Instant::now();
+        assert!(!shell.await_loads_since(None));
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &path), Some(1));
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert!(!shell.await_loads_since(None), "it has landed");
+        let before = shell.last_load();
+        assert!(!shell.await_loads_since(before), "none was asked for");
+        assert!(
+            started.elapsed() < PLUGIN_LOAD_WAIT,
+            "it waited for nothing"
+        );
+
+        let missing = dir.path().join("missing.txt");
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &missing), Some(1));
+        assert!(shell.await_loads_since(before));
+        let dialogs = shell.drain(&mut ui);
+        assert_eq!(dialogs.len(), 1, "the failure is shown");
+        // A reload is waited for as an open is.
+        let before = shell.last_load();
+        let id = shell.tabs.iter().find(|t| t.path.is_some()).unwrap().id;
+        std::fs::write(&path, "changed\n").unwrap();
+        assert!(shell.request_reload_tab(id, ReloadConsent::Unconfirmed));
+        assert!(shell.await_loads_since(before));
+    }
+
+    /// The loads plugins ask for are finished inside one another only so
+    /// deep, and not inside a drain. The count comes down with each, an
+    /// unwind included.
+    #[test]
+    fn plugin_loads_nest_only_so_deep_and_never_inside_a_drain() {
+        fn depth() -> usize {
+            PluginLoadUnderWay::enter().map_or(0, |_held| 1 + depth())
+        }
+        assert_eq!(depth(), MAX_NESTED_PLUGIN_LOADS);
+        assert_eq!(depth(), MAX_NESTED_PLUGIN_LOADS, "the count came down");
+        let unwound = std::panic::catch_unwind(|| {
+            let _held = PluginLoadUnderWay::enter();
+            panic!("a handler");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(depth(), MAX_NESTED_PLUGIN_LOADS);
+        {
+            let _draining = DrainUnderWay::enter();
+            assert!(PluginLoadUnderWay::enter().is_none());
+        }
+        assert!(PluginLoadUnderWay::enter().is_some());
+    }
+
+    /// Once a wait has run out, the next does not wait again behind the
+    /// same file, and one that follows a delivery does.
+    #[test]
+    fn a_stalled_loader_is_waited_for_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "a\n").unwrap();
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        // A loader that is at a file it never finishes: the results go
+        // nowhere, and the load stays in flight.
+        let (_tx, stalled) = unbounded();
+        let live = std::mem::replace(&mut shell.load_rx, stalled);
+        shell.stalled_on = Some(0);
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &path), Some(1));
+        let started = Instant::now();
+        assert!(!shell.await_loads_since(None));
+        assert!(started.elapsed() < PLUGIN_LOAD_WAIT / 2, "it waited again");
+        assert!(shell.stalled_on.is_some());
+        shell.load_rx = live;
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(shell.stalled_on, None, "a delivery ends the stall");
+
+        // Nor does it take a drain to end it: the stalled file has come in
+        // by the next message, and the one that message opens is waited
+        // for.
+        let next = dir.path().join("b.txt");
+        std::fs::write(&next, "b\n").unwrap();
+        let before = shell.last_load();
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &path), Some(1));
+        let id = shell.tabs.iter().find(|t| t.path.is_some()).unwrap().id;
+        assert!(shell.request_reload_tab(id, ReloadConsent::Unconfirmed));
+        while shell.load_rx.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shell.stalled_on = shell.last_load();
+        assert_eq!(plugin_doopen(&mut shell, &mut ui, &next), Some(1));
+        assert!(shell.await_loads_since(before));
+        assert_eq!(shell.landed.len(), 2, "the second was not waited for");
     }
 
     /// Two plugin opens in a row, the usual way a plugin opens several

@@ -330,7 +330,8 @@ pub const NPPM_GETFULLPATHFROMBUFFERID: u32 = NPPMSG + 58;
 pub const NPPM_DMMREGASDCKDLG: u32 = NPPMSG + 33;
 
 /// `NPPM_DMMSHOW(0, hClient)` — show the panel registered for
-/// `hClient`. Registration alone does not show it. On Windows the
+/// `hClient`. Registration shows it already, as in Notepad++, unless it
+/// is made while the plugin is loading (`setInfo` to `NPPN_READY`). The
 /// panel then takes keyboard focus, as in Notepad++. Returns non-zero
 /// whatever `hClient` is, as Notepad++ does, so the answer cannot tell
 /// a plugin that a panel was shown; so do [`NPPM_DMMHIDE`] and

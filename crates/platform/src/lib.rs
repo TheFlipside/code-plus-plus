@@ -29,6 +29,8 @@ pub use config::{
     panel_key_path, plugins_config_dir, plugins_dir, recent_files_xml_path, session_xml_path,
     shortcuts_xml_path, styles_xml_path, updater_xml_path, user_define_langs_dir,
 };
+#[cfg(target_os = "windows")]
+pub use dynlib::release_mapped;
 pub use dynlib::{has_plugin_extension, DynLib, PLUGIN_EXTENSION};
 pub use fs::{long_path, not_a_regular_file, open_regular_file};
 pub use host_env::{program_dir, program_path, windows_version_npp};

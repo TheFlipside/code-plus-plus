@@ -108,6 +108,13 @@ extern "C" {
  * and Document Map included), reorders by drag, and is persisted
  * in the host's session file by module and name.
  *
+ * Registering a panel shows it and gives it the focus, as in
+ * Notepad++, so a plugin that registers when its command is first run
+ * need not send NPPM_DMMSHOW. One registered while the plugin is
+ * loading, from setInfo up to and including NPPN_READY, stays as the
+ * saved layout has it, hidden if it has none: nobody asked for it yet.
+ * (Notepad++ shows one it has no saved state for then too.)
+ *
  * uMask's DWS_DF_CONT_* nibble names the container the panel first
  * opens in, which is what upstream means by it: two panels asking
  * for the same one become two tabs of one group rather than two
@@ -150,9 +157,9 @@ extern "C" {
  * Windows, and refreshes the registration: the host takes the tTbData
  * given now (which it retains in place of the first, so the first may
  * be let go of), with its pszName, pszModuleName, dlgID, uMask and
- * hIconTab, and answers 1. The panel stays as it is: shown or hidden,
- * where it was, under the caption and the saved position it was first
- * registered with, as after NPPM_DMMUPDATEDISPINFO. The plugin is
+ * hIconTab, and answers 1. The panel is shown, as after a first
+ * registration, where it was, under the caption and the saved position
+ * it was first registered with. The plugin is
  * told the panel's container again, with DMN_DOCK or DMN_FLOAT, as
  * after a first registration and as Notepad++ tells it; only a
  * registration sent from inside the handler of one of those two is not

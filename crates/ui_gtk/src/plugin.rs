@@ -336,7 +336,7 @@ extern "C" fn plugin_dispatch(hwnd: *mut c_void, msg: u32, wparam: usize, lparam
     );
     crate::at_callback_boundary("plugin:dispatch", 0, || {
         if std::ptr::eq(hwnd, npp_sentinel()) {
-            dispatch_nppm(msg, wparam, lparam)
+            answer_nppm(msg, wparam, lparam)
         } else if is_known_scintilla(hwnd) {
             // SCI_* addressed to a Scintilla widget of ours — the host's
             // own, or one made for a plugin: send it straight to
@@ -370,6 +370,29 @@ extern "C" fn plugin_dispatch(hwnd: *mut c_void, msg: u32, wparam: usize, lparam
             0
         }
     })
+}
+
+/// Answer an `NPPM_*` message, with the opens and reloads it asked for
+/// finished: the file is in the view, and the plugins have heard of it,
+/// before the plugin's `SendMessage` returns
+/// (`Shell::await_loads_since`).
+///
+/// Not where a worker's results may not be applied: inside a borrow of the
+/// state, a drain freeze, a notification of Scintilla's document, or once
+/// the quit has begun, nor deeper than `PluginLoadUnderWay` lets these
+/// nest. The file then lands as it always has.
+fn answer_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
+    let before = with_state(|st| st.shell.last_load());
+    let answer = dispatch_nppm(msg, wparam, lparam);
+    if crate::drains_are_held() {
+        return answer;
+    }
+    if let (Some(before), Some(_finishing)) = (before, codepp_shell::PluginLoadUnderWay::enter()) {
+        if with_state(|st| st.shell.await_loads_since(before)).unwrap_or(false) {
+            crate::drain_shell();
+        }
+    }
+    answer
 }
 
 /// Route an `NPPM_*` message to the shared dispatcher, building the GTK
@@ -751,8 +774,8 @@ pub(crate) mod sent_dock_notices {
 /// type check instead of being declined. A plugin runs in this process
 /// and needs no help from the host to reparent a widget anyway.
 ///
-/// Registration does not show the panel — `NPPM_DMMSHOW` does, the ABI's
-/// own split. The widget goes into a scrolled container of the host's,
+/// This does not show the panel: the shell asks for that next, unless the
+/// plugin is loading. The widget goes into a scrolled container of the host's,
 /// and that container joins the tree at the reconcile the NPPM dispatch
 /// runs once its state borrow has ended.
 pub(crate) fn register_dock_dialog(
@@ -2960,7 +2983,7 @@ fn funcitem_label(f: &codepp_plugin_host::FuncItem) -> String {
         .position(|&u| u == 0)
         .unwrap_or(f.item_name.len());
     let raw = String::from_utf16_lossy(&f.item_name[..end]);
-    codepp_shell::sanitize_str_for_display(&raw)
+    codepp_shell::sanitize_str_for_display(&codepp_plugin_host::without_mnemonic(&raw))
 }
 
 /// Invoke a plugin's menu command — from its menu item, its shortcut or

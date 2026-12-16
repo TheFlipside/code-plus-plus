@@ -1,6 +1,6 @@
 //! Dynamic library loading for plugin DLLs.
 //!
-//! Phase 3 ships the Windows backend (`LoadLibraryW` +
+//! Phase 3 ships the Windows backend (`LoadLibraryExW` +
 //! `GetProcAddress` + `FreeLibrary`); Phase 5 adds `dlopen`/`dlsym`
 //! for Linux/macOS via `#[cfg(unix)]` arms.
 //!
@@ -19,17 +19,19 @@ mod imp {
     use std::ffi::CString;
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
 
     pub struct DynLibInner {
         pub(super) handle: HMODULE,
     }
 
     pub fn load(path: &Path) -> Result<DynLibInner, String> {
-        // Reject relative paths: `LoadLibraryW("user32.dll")` triggers
-        // Win32's full DLL search order, which includes the current
-        // working directory — a hijack vector if the cwd is
-        // attacker-controlled. Plugin loads always pass absolute
+        // Reject relative paths: `LoadLibraryExW("user32.dll")` would
+        // search for the name — a hijack vector if a folder it looks in
+        // is attacker-controlled. Plugin loads always pass absolute
         // paths from `read_dir`; tests use absolute paths constructed
         // from `%SystemRoot%`. Refusing relative paths at the API
         // boundary closes the class of bug rather than relying on
@@ -41,13 +43,26 @@ mod imp {
             ));
         }
         let wide = HSTRING::from(path.as_os_str());
+        // What the library itself imports is looked for in its own
+        // folder, then beside the executable and in System32. A plugin
+        // ships the DLLs it needs beside itself, as PythonScript does its
+        // Python, and Notepad++ loads it with these flags. Plain
+        // `LoadLibraryW` looks everywhere but there, the working folder
+        // included.
+        //
         // SAFETY: `wide` is a valid null-terminated UTF-16 string for
-        // the duration of the call. `LoadLibraryW` returns NULL on
+        // the duration of the call. `LoadLibraryExW` returns NULL on
         // failure; we surface the error.
-        let handle = unsafe { LoadLibraryW(&wide) }
-            .map_err(|e| format!("LoadLibraryW({}): {e}", path.display()))?;
+        let handle = unsafe {
+            LoadLibraryExW(
+                &wide,
+                None,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            )
+        }
+        .map_err(|e| format!("LoadLibraryExW({}): {e}", path.display()))?;
         if handle.is_invalid() {
-            return Err(format!("LoadLibraryW({}): null module", path.display()));
+            return Err(format!("LoadLibraryExW({}): null module", path.display()));
         }
         Ok(DynLibInner { handle })
     }
@@ -62,9 +77,28 @@ mod imp {
         proc.map(|f| f as *mut core::ffi::c_void)
     }
 
+    /// Free the library loaded from `path` once, for one whose [`super::DynLib`]
+    /// was given up without being dropped. Nothing where none is mapped.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may call into the library, or deliver a window message to
+    /// it, afterwards.
+    pub unsafe fn release_mapped(path: &Path) {
+        let wide = HSTRING::from(path.as_os_str());
+        // SAFETY: `wide` is a valid null-terminated UTF-16 string for the
+        // call. The handle is not counted, and is used at once.
+        if let Ok(handle) = unsafe { GetModuleHandleW(&wide) } {
+            // SAFETY: the count `load` took on it, which nothing else gives
+            // back. That no code of the library runs any more is the
+            // caller's to see to.
+            let _ = unsafe { FreeLibrary(handle) };
+        }
+    }
+
     impl Drop for DynLibInner {
         fn drop(&mut self) {
-            // SAFETY: handle came from a successful LoadLibraryW and
+            // SAFETY: handle came from a successful LoadLibraryExW and
             // was not yet freed. Win32 refcounts loads; if any other
             // module is still using this library, the underlying DLL
             // stays mapped until the last FreeLibrary.
@@ -72,6 +106,9 @@ mod imp {
         }
     }
 }
+
+#[cfg(target_os = "windows")]
+pub use imp::release_mapped;
 
 #[cfg(unix)]
 mod imp {
@@ -355,12 +392,102 @@ mod tests {
         drop(lib);
     }
 
+    /// A library that imports another finds it in its own folder, as a
+    /// Notepad++ plugin with a DLL of its own beside it needs. The two are
+    /// built here, with the compiler this test was built with.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_librarys_own_folder_is_searched_for_what_it_imports() {
+        use windows::core::HSTRING;
+        use windows::Win32::System::LibraryLoader::LoadLibraryW;
+
+        let dir = tempfile::tempdir().expect("a folder");
+        let build = |name: &str, source: &str| {
+            let src = dir.path().join(format!("{name}.rs"));
+            std::fs::write(&src, source).expect("a source");
+            let built = std::process::Command::new("rustc")
+                .args(["--edition=2021", "--crate-type=cdylib"])
+                .args(["-Ctarget-feature=+crt-static", "-Cpanic=abort"])
+                .arg("--out-dir")
+                .arg(dir.path())
+                .arg("-L")
+                .arg(dir.path())
+                .arg(&src)
+                .output()
+                .expect("rustc runs");
+            assert!(
+                built.status.success(),
+                "{}",
+                String::from_utf8_lossy(&built.stderr)
+            );
+        };
+        build(
+            "codepp_imported",
+            "#[no_mangle] pub extern \"C\" fn codepp_imported_answer() -> i32 { 41 }",
+        );
+        build(
+            "codepp_importer",
+            "#[link(name = \"codepp_imported.dll\", kind = \"dylib\")]\n\
+             extern \"C\" { fn codepp_imported_answer() -> i32; }\n\
+             #[no_mangle] pub extern \"C\" fn codepp_importer_answer() -> i32 {\n\
+             unsafe { codepp_imported_answer() + 1 } }",
+        );
+        let importer = dir.path().join("codepp_importer.dll");
+
+        // The control: the plain call does not look there.
+        // SAFETY: a NUL-terminated path, live for the call.
+        let plain = unsafe { LoadLibraryW(&HSTRING::from(importer.as_os_str())) };
+        assert!(plain.is_err(), "the import was found without the folder");
+
+        let lib = DynLib::load(&importer).expect("the importer loads");
+        // SAFETY: the function built above, of this signature.
+        let answer: extern "C" fn() -> i32 =
+            unsafe { lib.resolve("codepp_importer_answer") }.expect("what it exports");
+        assert_eq!(answer(), 42);
+    }
+
+    /// A library whose `DynLib` was given up is unmapped by its path, and
+    /// a path nothing is mapped from is nothing to release.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_given_up_library_is_released_by_its_path() {
+        use windows::core::HSTRING;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        let dir = tempfile::tempdir().expect("a folder");
+        let source = dir.path().join("codepp_released.rs");
+        std::fs::write(
+            &source,
+            "#[no_mangle] pub extern \"C\" fn codepp_released() {}",
+        )
+        .expect("write the source");
+        let built = std::process::Command::new("rustc")
+            .args(["--edition=2021", "--crate-type=cdylib", "--out-dir"])
+            .arg(dir.path())
+            .arg(&source)
+            .status()
+            .expect("rustc runs");
+        assert!(built.success());
+        let path = dir.path().join("codepp_released.dll");
+        // SAFETY: a NUL-terminated path, live for the call.
+        let mapped =
+            |path: &Path| unsafe { GetModuleHandleW(&HSTRING::from(path.as_os_str())) }.is_ok();
+
+        std::mem::forget(DynLib::load(&path).expect("it loads"));
+        assert!(mapped(&path));
+        // SAFETY: nothing calls into the library.
+        unsafe { release_mapped(&path) };
+        assert!(!mapped(&path), "the library is still mapped");
+        // SAFETY: as above.
+        unsafe { release_mapped(&path) };
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn rejects_relative_path() {
         // Closing the search-order hijack class: a bare filename or
         // any relative path must be rejected before we hand off to
-        // LoadLibraryW.
+        // LoadLibraryExW.
         let result = DynLib::load("user32.dll");
         assert!(result.is_err(), "relative path should be rejected");
         let result = DynLib::load("subdir/user32.dll");

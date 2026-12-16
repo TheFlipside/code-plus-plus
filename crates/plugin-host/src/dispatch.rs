@@ -347,9 +347,9 @@ pub const NPPM_GETFILENAMEATCURSOR: u32 = RUNCOMMAND_USER + 11;
 /// or more answers empty, as in Notepad++.
 pub const NPPM_GETCURRENTLINESTR: u32 = RUNCOMMAND_USER + 12;
 
-/// The host's installation directory, the one holding the running
-/// executable. Contract as [`NPPM_GETFULLCURRENTPATH`]; FALSE also when
-/// the executable's path cannot be resolved.
+/// The directory that holds `plugins`, as Notepad++'s own does: in Code++
+/// the configuration directory, not the executable's. Contract as
+/// [`NPPM_GETFULLCURRENTPATH`]; FALSE also when it cannot be resolved.
 pub const NPPM_GETNPPDIRECTORY: u32 = RUNCOMMAND_USER + 7;
 /// The running executable's full path. Contract as
 /// [`NPPM_GETNPPDIRECTORY`].
@@ -908,7 +908,8 @@ pub fn notify_all(host: &PluginHost, notification: &Notification, npp_hwnd: Hwnd
 ///
 /// The function pointers stay valid for as long as their DLL is mapped,
 /// and [`PluginHost`] never unloads a plugin before it is itself dropped
-/// (there is no unload path — `set_disabled` only marks). A snapshot
+/// (`set_disabled` only marks; the one unload, on Windows, comes after the
+/// message loop has ended: `unload_plugins_at_exit`). A snapshot
 /// must therefore not outlive the `PluginHost` it was taken from; every
 /// backend takes one and consumes it within a single UI-thread turn.
 #[derive(Clone, Default)]
@@ -1308,8 +1309,9 @@ pub trait HostServices {
     /// Returns `true` if the reload was issued or the prompt was
     /// queued (the buffer id was known and had an associated
     /// path), `false` otherwise. Same "ok / unknown" shape as
-    /// [`Self::set_buffer_lang_type`]. Never "reloaded": the reload
-    /// itself is asynchronous on both paths.
+    /// [`Self::set_buffer_lang_type`]. Never "reloaded": the loader
+    /// reads the file, and a silent reload is waited for by the backend
+    /// once this has returned.
     fn reload_buffer_id(&mut self, id: isize, with_alert: bool) -> bool;
 
     /// Set the save-time encoding of the buffer with id `id` from a
@@ -1424,12 +1426,13 @@ pub trait HostServices {
     /// return.
     fn save_all_files(&mut self);
 
-    /// Directory containing the host executable — drives
-    /// [`NPPM_GETNPPDIRECTORY`]. Returns `None` when the running
-    /// binary's path can't be resolved (sandboxed runners,
-    /// `/proc/self/exe` denied, …); the dispatcher then reports
-    /// failure to the plugin rather than handing back a guessed
-    /// path.
+    /// The folder that holds `plugins` — drives
+    /// [`NPPM_GETNPPDIRECTORY`]. In Notepad++ that is the installation's,
+    /// and plugins ask for it to find their own files under
+    /// `plugins\<name>`; in Code++ it is the configuration folder, not
+    /// the executable's. `None` when it can't be resolved; the dispatcher
+    /// then reports failure to the plugin rather than handing back a
+    /// guessed path.
     fn program_dir(&self) -> Option<PathBuf>;
 
     /// Full path of the running executable — drives
@@ -1761,8 +1764,9 @@ pub trait HostServices {
     /// first position comes from the `DWS_DF_CONT_*` nibble of
     /// `params.u_mask` — a *container* on that side, as upstream
     /// means it, so two panels asking for the same one become two
-    /// tabs of one group. The panel is NOT shown by registration
-    /// alone; the plugin must follow with `NPPM_DMMSHOW`.
+    /// tabs of one group. The host then shows the panel, as
+    /// Notepad++ does, unless the plugin is loading
+    /// ([`crate::plugins_are_loading`]).
     ///
     /// The plugin keeps ownership of `h_client`: the host hides
     /// the panel rather than destroying anything. A plugin that
@@ -3669,9 +3673,10 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
                 services.program_path()
             };
             let Some(path) = resolved else {
-                // Couldn't probe `current_exe()` at all (sandboxed
-                // runner, denied `/proc/self/exe`, …). Report
-                // failure rather than handing back a guessed path.
+                // No configuration folder, or `current_exe()` can't
+                // be probed (sandboxed runner, denied
+                // `/proc/self/exe`, …). Report failure rather than
+                // handing back a guessed path.
                 return Some(0);
             };
             // As for the path messages: no answer for a path that is

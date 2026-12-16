@@ -284,6 +284,7 @@ pub(crate) fn apply_predefined_styles(
     // Win32 and GTK show. That was the visible symptom of this call
     // being missing: same feature, different appearance, on macOS only.
     editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
+    editor.enable_multiple_carets();
     // Both were likewise missing here while present on the other two
     // backends, so brace matching and indent guides rendered with
     // Scintilla's defaults instead of Code++'s palette.
