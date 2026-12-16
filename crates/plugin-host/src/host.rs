@@ -322,6 +322,14 @@ pub const PLUGIN_ALLOC_MARKER_BASE: i32 = 25;
 /// guarantee about pool size, so plugins must handle failure.
 pub const PLUGIN_ALLOC_MARKER_LIMIT: i32 = 32;
 
+/// First indicator number a plugin is given, Notepad++'s: 0 to 7 are the
+/// lexers' and 8 Notepad++'s own. Code++ draws no indicators itself.
+pub const PLUGIN_ALLOC_INDICATOR_BASE: i32 = 9;
+
+/// First indicator number past the ones given out, Notepad++'s, which
+/// keeps 21 and up for itself: twelve in all.
+pub const PLUGIN_ALLOC_INDICATOR_LIMIT: i32 = 21;
+
 /// Top-level plugin registry. Owned by the shell; UI crates poke it
 /// through `Shell` to enumerate, load, dispatch.
 pub struct PluginHost {
@@ -386,6 +394,8 @@ pub struct PluginHost {
     /// `NPPM_ALLOCATEMARKER`. Same monotonic, never-reused
     /// semantics as `next_alloc_cmd_id`.
     next_alloc_marker: i32,
+    /// Next indicator number to hand out for `NPPM_ALLOCATEINDICATOR`.
+    next_alloc_indicator: i32,
 }
 
 impl Default for PluginHost {
@@ -395,6 +405,7 @@ impl Default for PluginHost {
             next_cmd_id: PLUGIN_CMD_ID_BASE,
             next_alloc_cmd_id: PLUGIN_ALLOC_CMD_BASE,
             next_alloc_marker: PLUGIN_ALLOC_MARKER_BASE,
+            next_alloc_indicator: PLUGIN_ALLOC_INDICATOR_BASE,
             load_in_progress: None,
         }
     }
@@ -459,6 +470,28 @@ impl PluginHost {
             return None;
         }
         self.next_alloc_marker = end;
+        Some(start)
+    }
+
+    /// Reserve `count` consecutive Scintilla indicator numbers for the
+    /// calling plugin. Drives `NPPM_ALLOCATEINDICATOR`. As
+    /// [`Self::allocate_marker`], from a pool of twelve.
+    pub fn allocate_indicator(&mut self, count: i32) -> Option<i32> {
+        if count <= 0 {
+            return None;
+        }
+        let start = self.next_alloc_indicator;
+        let end = start.checked_add(count)?;
+        if end > PLUGIN_ALLOC_INDICATOR_LIMIT {
+            tracing::warn!(
+                requested = count,
+                next_id = start,
+                limit = PLUGIN_ALLOC_INDICATOR_LIMIT,
+                "NPPM_ALLOCATEINDICATOR: pool exhausted"
+            );
+            return None;
+        }
+        self.next_alloc_indicator = end;
         Some(start)
     }
 

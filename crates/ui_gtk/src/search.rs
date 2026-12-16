@@ -752,6 +752,7 @@ fn do_replace_all() {
             d.status.set_text(&format!("{n} replaced"));
         }
     });
+    crate::deliver_queued();
 }
 
 // --- Find in Files ----------------------------------------------------

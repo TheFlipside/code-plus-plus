@@ -565,27 +565,13 @@ impl EditorHandle {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     #[must_use]
     pub fn set_lexer_by_name(&self, name: &str) -> bool {
-        // CreateLexer needs a NUL-terminated `char*`. Build the buffer
-        // on the stack for short names (every lexer name in Lexilla
-        // 5.x is < 32 chars).
-        let mut buf = [0u8; 64];
-        let bytes = name.as_bytes();
-        if bytes.len() >= buf.len() {
+        let Some(ilexer) = create_lexer(name) else {
             return false;
-        }
-        buf[..bytes.len()].copy_from_slice(bytes);
-        // SAFETY: `buf` is NUL-terminated (zeroed; we only wrote `bytes.len()`
-        // bytes). `CreateLexer` is a pure function that reads the C string
-        // and returns either a valid `ILexer5*` we then hand to
-        // `SCI_SETILEXER`, or null if the name isn't registered.
-        let ilexer = unsafe { CreateLexer(buf.as_ptr().cast::<core::ffi::c_char>()) };
-        if ilexer.is_null() {
-            return false;
-        }
+        };
         // wparam = 0 (unused), lparam = ILexer5*. Scintilla takes
         // ownership and will release the pointer when the lexer is
         // replaced or the document is destroyed.
-        self.send(SCI_SETILEXER, 0, ilexer as sptr_t);
+        self.send(SCI_SETILEXER, 0, ilexer.as_ptr() as sptr_t);
         true
     }
 
@@ -1931,6 +1917,27 @@ impl EditorHandle {
     pub fn target_end(&self) -> u64 {
         self.send(SCI_GETTARGETEND, 0, 0).max(0) as u64
     }
+}
+
+/// A new lexer from Lexilla, as the `ILexer5*` `SCI_SETILEXER` takes, or
+/// `None` for a name Lexilla does not know. The Scintilla it is set on
+/// releases it; one that is set on none is never released.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[must_use]
+pub fn create_lexer(name: &str) -> Option<core::ptr::NonNull<core::ffi::c_void>> {
+    // `CreateLexer` takes a NUL-terminated `char*`. A buffer on the stack
+    // does: every lexer name in Lexilla 5.x is shorter than 32 bytes.
+    let mut buf = [0u8; 64];
+    let bytes = name.as_bytes();
+    if bytes.len() >= buf.len() {
+        return None;
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: `buf` is NUL-terminated (zeroed, and at least the last byte
+    // left so). `CreateLexer` only reads it, and returns a new `ILexer5*`
+    // or NULL.
+    let ilexer = unsafe { CreateLexer(buf.as_ptr().cast::<core::ffi::c_char>()) };
+    core::ptr::NonNull::new(ilexer.cast())
 }
 
 /// What the line-number margin is wider than the numbers it shows, in

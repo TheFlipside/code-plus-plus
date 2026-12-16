@@ -526,6 +526,7 @@ fn rename_active(id: i32) {
     let changed = with_state(|st| st.shell.set_active_custom_name(&name)).unwrap_or(false);
     if changed {
         crate::refresh_tab_chrome();
+        crate::deliver_queued();
     }
 }
 
@@ -635,12 +636,26 @@ fn move_to_trash(id: i32) {
     let Some(url) = file_url(&path) else {
         return;
     };
+    // Told before anything is done to the file. A handler can move the
+    // front too, so it is looked at once more.
+    if let Some(announced) = with_state(|st| st.shell.begin_file_deletion(id)) {
+        crate::plugin::deliver_sync(&announced);
+    }
+    if !crate::active_tab_is(id) || active_path().as_deref() != Some(path.as_path()) {
+        tracing::warn!(
+            id,
+            "a plugin moved the front as a file was to be deleted; nothing done"
+        );
+        deletion_done(id, false);
+        return;
+    }
     let manager = NSFileManager::defaultManager();
     if let Err(err) = manager.trashItemAtURL_resultingItemURL_error(&url, None) {
         crate::error_alert(
             "Move to Recycle Bin failed",
             &codepp_shell::sanitize_str_for_display(&err.localizedDescription().to_string()),
         );
+        deletion_done(id, false);
         return;
     }
     // The file and its edits are being discarded with consent, so the
@@ -674,6 +689,13 @@ fn move_to_trash(id: i32) {
             "the tab was not closed after its file went to the Trash; it stays on a deleted path"
         );
     }
+    deletion_done(id, true);
+}
+
+/// Tell plugins how the deletion announced to them went.
+fn deletion_done(id: i32, deleted: bool) {
+    with_state(|st| st.shell.file_deletion_done(id, deleted));
+    crate::deliver_queued();
 }
 
 /// Open the tab's file in a guest instance

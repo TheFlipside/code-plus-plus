@@ -2172,6 +2172,26 @@ impl SyncNotification {
     }
 }
 
+/// `args` on one line, as they would be typed: one that is empty or holds
+/// a blank is put in double quotes.
+fn joined_args(args: impl Iterator<Item = std::ffi::OsString>) -> std::ffi::OsString {
+    let mut line = std::ffi::OsString::new();
+    for arg in args {
+        if !line.is_empty() {
+            line.push(" ");
+        }
+        let text = arg.to_string_lossy();
+        if text.is_empty() || text.contains(char::is_whitespace) {
+            line.push("\"");
+            line.push(&arg);
+            line.push("\"");
+        } else {
+            line.push(&arg);
+        }
+    }
+    line
+}
+
 /// Marks a buffer's close as being announced on this thread, for as long
 /// as its `NPPN_FILEBEFORECLOSE` is being delivered, and unmarks it when
 /// dropped, an unwind included.
@@ -2270,6 +2290,10 @@ thread_local! {
     /// ([`MAX_SAVES_OF_A_BUFFER_INSIDE_A_DELIVERY`]).
     static SAVES_INSIDE_A_DELIVERY: std::cell::RefCell<HashMap<i32, usize>> =
         std::cell::RefCell::new(HashMap::new());
+    /// How often a plugin renamed each buffer inside that delivery, held
+    /// to the same number ([`Shell::set_untitled_name_for_plugin`]).
+    static RENAMES_INSIDE_A_DELIVERY: std::cell::RefCell<HashMap<i32, usize>> =
+        std::cell::RefCell::new(HashMap::new());
     /// Whether a Save All is under way on this thread
     /// ([`SaveAllUnderWay`]).
     static SAVE_ALL_UNDER_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2282,7 +2306,9 @@ thread_local! {
 /// `NPPN_FILESAVED`), where a handler it runs can reach a save again
 /// before it returns: after one buffer of a Save All, so that the plugins
 /// hear of it before the next buffer, and at the end of a save command,
-/// which a plugin can run from a handler on every backend.
+/// which a plugin can run from a handler on every backend. A rename a
+/// plugin asks for with `NPPM_SETUNTITLEDNAME` is told through here too,
+/// for the same reason.
 ///
 /// The delivery is counted with the `NPPN_FILEBEFORESAVE` deliveries, and
 /// past [`MAX_NESTED_SAVE_ANNOUNCEMENTS`] it is not made: what the save
@@ -2320,11 +2346,29 @@ fn inside_a_delivery() -> bool {
 }
 
 /// A delivery is about to begin. The outermost one starts the count of
-/// the saves made inside it.
+/// the saves and renames made inside it.
 fn entering_a_delivery() {
     if !inside_a_delivery() {
         SAVES_INSIDE_A_DELIVERY.with(|saves| saves.borrow_mut().clear());
+        RENAMES_INSIDE_A_DELIVERY.with(|renames| renames.borrow_mut().clear());
     }
+}
+
+/// Count one more of something done to the buffer `id` in `done`, and
+/// whether it may still be done: always outside a delivery, where nothing
+/// is counted, and [`MAX_SAVES_OF_A_BUFFER_INSIDE_A_DELIVERY`] times
+/// inside one.
+fn may_do_again(
+    done: &'static std::thread::LocalKey<std::cell::RefCell<HashMap<i32, usize>>>,
+    id: i32,
+) -> bool {
+    !inside_a_delivery()
+        || done.with(|done| {
+            let mut done = done.borrow_mut();
+            let times = done.entry(id).or_insert(0);
+            *times += 1;
+            *times <= MAX_SAVES_OF_A_BUFFER_INSIDE_A_DELIVERY
+        })
 }
 
 /// Marks a delivery of queued notifications as under way on this thread
@@ -2668,6 +2712,8 @@ pub struct Shell {
     landed: std::collections::VecDeque<LoadResult>,
     /// The newest load asked for.
     last_load: Option<RequestId>,
+    /// See [`Self::label_revision`].
+    label_revision: u32,
     /// The load [`Self::await_loads_since`] last gave up waiting for,
     /// while the loader has delivered nothing since.
     stalled_on: Option<RequestId>,
@@ -3373,6 +3419,7 @@ impl Shell {
             landed: std::collections::VecDeque::new(),
             last_load: None,
             stalled_on: None,
+            label_revision: 0,
             change_rx: fc_rx_outer,
             last_search: None,
             find_history: load_find_history(),
@@ -3424,6 +3471,10 @@ impl Shell {
         styles.clamp();
         self.styles = styles;
         save_styles(&self.styles);
+        self.pending_notifications
+            .push(Notification::WordStylesUpdated {
+                buffer_id: self.active().map_or(0, |t| t.id as isize),
+            });
     }
 
     /// Whether this copy of Code++ can update itself. While it cannot,
@@ -3887,9 +3938,19 @@ impl Shell {
         // the early `from == to` short-circuit above filters
         // out no-op drags that "land back where they started"
         // so plugins don't see a spurious "list changed" event.
-        self.pending_notifications
-            .push(Notification::DocOrderChanged);
+        self.order_changed(to);
         true
+    }
+
+    /// Queue `NPPN_DOCORDERCHANGED` for the tab that has moved to `index`.
+    fn order_changed(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get(index) {
+            self.pending_notifications
+                .push(Notification::DocOrderChanged {
+                    buffer_id: tab.id as isize,
+                    index,
+                });
+        }
     }
 
     /// Toggle the pin state of `idx` to `want`. Idempotent — no-op
@@ -3954,8 +4015,7 @@ impl Shell {
             }
             self.session.active = self.active_tab;
         }
-        self.pending_notifications
-            .push(Notification::DocOrderChanged);
+        self.order_changed(target);
         true
     }
 
@@ -3999,8 +4059,7 @@ impl Shell {
             }
         }
         self.session.active = self.active_tab;
-        self.pending_notifications
-            .push(Notification::DocOrderChanged);
+        self.order_changed(target);
     }
 
     /// Close the currently-active tab. Returns a [`ClosedTab`] the
@@ -5839,29 +5898,13 @@ impl Shell {
             return OpenFileOutcome::Rejected;
         }
 
-        // Queue NPPN_FILEBEFOREOPEN before the load is enqueued.
-        // N++'s ABI fires this right before the file is read so
-        // plugins can pre-process / log the open intent — Code++'s
-        // notification model defers delivery, so the plugin runs
-        // after the load is in flight, but the queue ordering still
-        // matches "BEFORE_OPEN before FILEOPENED" which is the
-        // contract plugins read for. Carries no buffer id (the tab
-        // hasn't been allocated yet) — N++ uses the same convention.
-        // Skipped on dedupe (already-open path) above; that's a
-        // tab activation, not a file open.
-        self.pending_notifications
-            .push(Notification::FileBeforeOpen);
-
         let Some(req_id) = self.loader.open(path.clone()) else {
-            // The loader's worker channel rejected the request
-            // (worker thread shut down, or the channel buffer
-            // is full). Pair the just-queued `FileBeforeOpen`
-            // with `FileLoadFailed` so a plugin tracking
-            // in-flight opens via BEFORE/AFTER doesn't leak
-            // state — same contract as the
-            // `apply_load_result` Err arm.
+            // The loader's worker channel rejected the request (worker
+            // thread shut down, or the channel buffer is full). The two
+            // are a pair, so a plugin counting opens in flight does not
+            // wait for this one for good; there is no buffer to name.
             self.pending_notifications
-                .push(Notification::FileLoadFailed);
+                .extend([Notification::FileBeforeLoad, Notification::FileLoadFailed]);
             return OpenFileOutcome::Rejected;
         };
         self.last_load = Some(req_id);
@@ -5940,6 +5983,7 @@ impl Shell {
                 });
                 let new_idx = self.tabs.len() - 1;
                 self.active_tab = Some(new_idx);
+                self.announce_open(id);
                 return OpenFileOutcome::Loading;
             }
         };
@@ -5951,11 +5995,12 @@ impl Shell {
         } else {
             None
         };
-        if let Some(tab) = self.tabs.get_mut(target_idx) {
+        let opened = if let Some(tab) = self.tabs.get_mut(target_idx) {
             if let Some(id) = new_id {
                 tab.id = id;
             }
             tab.pending_load = Some(req_id);
+            let id = tab.id;
             // This load borrowed a tab that already existed. If it
             // fails, that tab must be handed back rather than removed —
             // see `loads_onto_existing_tabs`. Recorded for *both* reuse
@@ -5963,6 +6008,7 @@ impl Shell {
             // scratch, because the rule is about who owns the tab and
             // not about which branch selected it.
             self.loads_onto_existing_tabs.insert(req_id);
+            id
         } else {
             // active_tab pointed at a missing index — recover by
             // creating a new tab.
@@ -5973,8 +6019,25 @@ impl Shell {
                 ..Tab::default()
             });
             self.active_tab = Some(self.tabs.len() - 1);
-        }
+            id
+        };
+        self.announce_open(opened);
         OpenFileOutcome::Loading
+    }
+
+    /// Queue what plugins hear of a file being opened into the buffer
+    /// `id`, in Notepad++'s order (measured): `NPPN_FILEBEFORELOAD`, then
+    /// `NPPN_FILEBEFOREOPEN`. Not for an open that only switches to a tab
+    /// which has the file. They are delivered with the read on its way;
+    /// the landing queues the `NPPN_FILEOPENED`, or the
+    /// `NPPN_FILELOADFAILED`, that follows.
+    fn announce_open(&mut self, id: i32) {
+        self.pending_notifications.extend([
+            Notification::FileBeforeLoad,
+            Notification::FileBeforeOpen {
+                buffer_id: id as isize,
+            },
+        ]);
     }
 
     /// Take (and clear) the queued deferred dialogs without running a
@@ -6246,9 +6309,12 @@ impl Shell {
         // so the replacement closed without a prompt and was never
         // backed up (`capture_text_from_doc(0)` is empty) — the same
         // hole the EOL-conversion audit found one function over.
+        let buffer_id = self.tabs[idx].id as isize;
         if doc == 0 {
             self.tabs[idx].text = new_text.to_string();
             self.mark_shadow_unsaved(idx);
+            self.pending_notifications
+                .push(Notification::GlobalModified { buffer_id });
             self.cancel_reload_consent(idx);
             return FifEvent::ReplacedInOpenBuffer {
                 job,
@@ -6258,7 +6324,11 @@ impl Shell {
             };
         }
 
-        if !ui.replace_doc_text(doc, new_text) {
+        let written = {
+            let _withheld = codepp_plugin_host::sci_relay::ModificationsWithheld::enter();
+            ui.replace_doc_text(doc, new_text)
+        };
+        if !written {
             return FifEvent::ReplacedInOpenBuffer {
                 job,
                 path,
@@ -6282,6 +6352,8 @@ impl Shell {
         // moment, so it does not cover the reverse order on its own.
         self.tabs[idx].doc_needs_text = false;
         self.cancel_reload_consent(idx);
+        self.pending_notifications
+            .push(Notification::GlobalModified { buffer_id });
         FifEvent::ReplacedInOpenBuffer {
             job,
             path,
@@ -7463,8 +7535,7 @@ impl Shell {
         // plugins re-read on `NPPN_DOCORDERCHANGED` as they do after a move.
         // A tab added at the end, as an open adds one, moves nothing.
         if new_idx + 1 < self.tabs.len() {
-            self.pending_notifications
-                .push(Notification::DocOrderChanged);
+            self.order_changed(new_idx);
         }
         // Either tab may now sit on the wrong side of the pinned cluster: this
         // one if it gave up a pin, the file's if it took one. Each repair
@@ -7984,20 +8055,12 @@ impl Shell {
             }
         };
         let buffer_id = tab.id;
-        if inside_a_delivery() {
-            let begun = SAVES_INSIDE_A_DELIVERY.with(|saves| {
-                let mut saves = saves.borrow_mut();
-                let begun = saves.entry(buffer_id).or_insert(0);
-                *begun += 1;
-                *begun
-            });
-            if begun > MAX_SAVES_OF_A_BUFFER_INSIDE_A_DELIVERY {
-                tracing::warn!(
-                    buffer_id,
-                    "a buffer saved that often from inside one delivery of notifications is not saved again"
-                );
-                return Err(ShellError::SavedTooOften);
-            }
+        if !may_do_again(&SAVES_INSIDE_A_DELIVERY, buffer_id) {
+            tracing::warn!(
+                buffer_id,
+                "a buffer saved that often from inside one delivery of notifications is not saved again"
+            );
+            return Err(ShellError::SavedTooOften);
         }
         let nested = SAVE_ANNOUNCEMENTS_UNDER_WAY.with(std::cell::Cell::get);
         let announcement = if nested < MAX_NESTED_SAVE_ANNOUNCEMENTS {
@@ -8879,10 +8942,25 @@ impl Shell {
     /// as [`Self::set_active_lang`] and [`Self::set_buffer_encoding`], so
     /// the caller can skip the tab/title repaint when nothing moved.
     pub fn set_active_custom_name(&mut self, name: &str) -> bool {
-        let Some(idx) = self.active_tab else {
-            return false;
-        };
-        let Some(tab) = self.tabs.get_mut(idx) else {
+        self.active()
+            .map(|t| t.id)
+            .is_some_and(|id| self.set_custom_name(id, name))
+    }
+
+    /// [`Self::set_active_custom_name`] for the buffer `id`, for a backend
+    /// whose prompt may have let another tab come to the front. A buffer
+    /// with a file is refused: its tab shows the file's name, and one
+    /// saved under a name while the prompt was up has one now.
+    ///
+    /// A change queues `NPPN_FILEBEFORERENAME` and `NPPN_FILERENAMED`. In
+    /// Notepad++ the first comes while the buffer has its old name; here a
+    /// handler of either is answered the new one.
+    pub fn set_custom_name(&mut self, id: i32, name: &str) -> bool {
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == id && t.path.is_none())
+        else {
             return false;
         };
         let trimmed = name.trim();
@@ -8901,7 +8979,126 @@ impl Shell {
             return false;
         }
         tab.custom_name = new_name;
+        self.label_revision = self.label_revision.wrapping_add(1);
+        let buffer_id = id as isize;
+        self.pending_notifications.extend([
+            Notification::FileBeforeRename { buffer_id },
+            Notification::FileRenamed { buffer_id },
+        ]);
         true
+    }
+
+    /// Changes with every change of an untitled buffer's name, so that a
+    /// backend can tell after a plugin's message whether the tab strip
+    /// shows an old one.
+    #[must_use]
+    pub fn label_revision(&self) -> u32 {
+        self.label_revision
+    }
+
+    /// Give the untitled buffer `id` the name a plugin asks for with
+    /// `NPPM_SETUNTITLEDNAME`, 0 and -1 being the current one, if
+    /// Notepad++ 8.9.9.1 would (measured, but for -1, which its header
+    /// names and it refuses): trimmed, 1 to 63 UTF-16 units, none of the
+    /// characters a Windows file name cannot have, and not the full path
+    /// name of any buffer, this one included, regardless of ASCII case.
+    ///
+    /// A buffer still waiting for its file is refused, since the file
+    /// will name it, and so is the hidden second view's, whose name is
+    /// fixed.
+    fn set_untitled_name_for_plugin(&mut self, id: isize, name: &str) -> bool {
+        const MAX_UNITS: usize = 63;
+        let name = name.trim();
+        if name.is_empty()
+            || name.encode_utf16().count() > MAX_UNITS
+            || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*', '\t'])
+        {
+            return false;
+        }
+        let target = if id == 0 || id == -1 {
+            self.active()
+        } else {
+            self.tabs.iter().find(|t| t.id as isize == id)
+        };
+        let Some(id) = target
+            .filter(|t| t.path.is_none() && t.pending_load.is_none())
+            .map(|t| t.id)
+        else {
+            return false;
+        };
+        let taken = name.eq_ignore_ascii_case(SECOND_VIEW_BUFFER_NAME)
+            || self.tabs.iter().any(|t| match &t.path {
+                Some(path) => path
+                    .to_str()
+                    .is_some_and(|path| path.eq_ignore_ascii_case(name)),
+                None => tab_display_name(t).eq_ignore_ascii_case(name),
+            });
+        if taken {
+            return false;
+        }
+        if !may_do_again(&RENAMES_INSIDE_A_DELIVERY, id) {
+            tracing::warn!(
+                id,
+                "a buffer renamed that often from inside one delivery of notifications is not renamed again"
+            );
+            return false;
+        }
+        self.set_custom_name(id, name)
+    }
+
+    /// Whether the tab in front is still the buffer `id` with the file
+    /// `path`: what a deletion the user confirmed was about. A handler, or
+    /// a dialog's message loop, can have moved the front or saved the
+    /// buffer under another name.
+    #[must_use]
+    pub fn front_is_still(&self, id: i32, path: &Path) -> bool {
+        self.active()
+            .is_some_and(|t| t.id == id && t.path.as_deref() == Some(path))
+    }
+
+    /// Whether `doc`, the document the view shows, is the one of the tab
+    /// in front. The view can trail the front, and what is sent to it
+    /// then, a save point say, reaches another tab's document.
+    #[must_use]
+    pub fn front_document_is(&self, doc: isize) -> bool {
+        doc != 0 && self.active().is_some_and(|t| t.scintilla_doc == doc)
+    }
+
+    /// Announce that the file of the buffer `id` is about to go to the
+    /// Recycle Bin. The backend delivers it with no borrow held and looks
+    /// at the tab in front again afterwards, since a handler can change
+    /// it, and then says how it went with [`Self::file_deletion_done`].
+    pub fn begin_file_deletion(&self, id: i32) -> SyncNotification {
+        SyncNotification {
+            targets: self.notify_targets(),
+            notification: Notification::FileBeforeDelete {
+                buffer_id: id as isize,
+            },
+            buffer_id: id,
+        }
+    }
+
+    /// Queue what plugins hear once the file announced with
+    /// [`Self::begin_file_deletion`] has gone, or has not.
+    pub fn file_deletion_done(&mut self, id: i32, deleted: bool) {
+        let buffer_id = id as isize;
+        self.pending_notifications.push(if deleted {
+            Notification::FileDeleted { buffer_id }
+        } else {
+            Notification::FileDeleteFailed { buffer_id }
+        });
+    }
+
+    /// Queue `NPPN_GLOBALMODIFIED` for the buffer whose document is `doc`:
+    /// a Replace All has changed it, with the `SCN_MODIFIED`s withheld
+    /// ([`codepp_plugin_host::sci_relay::ModificationsWithheld`]).
+    pub fn globally_modified(&mut self, doc: isize) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.scintilla_doc == doc) {
+            self.pending_notifications
+                .push(Notification::GlobalModified {
+                    buffer_id: tab.id as isize,
+                });
+        }
     }
 
     /// Like [`Self::set_buffer_encoding`] but addresses an arbitrary
@@ -9287,7 +9484,23 @@ impl Shell {
         if changed_find || changed_replace {
             save_find_history(&self.find_history);
         }
-        ui.replace_all(query, replacement, flags)
+        let replaced = {
+            let _withheld = codepp_plugin_host::sci_relay::ModificationsWithheld::enter();
+            ui.replace_all(query, replacement, flags)
+        };
+        self.active_globally_modified(replaced);
+        replaced
+    }
+
+    /// A Replace All in the current buffer made `replaced` replacements:
+    /// tell plugins, if it made any.
+    fn active_globally_modified(&mut self, replaced: usize) {
+        if replaced > 0 {
+            self.pending_notifications
+                .push(Notification::GlobalModified {
+                    buffer_id: self.active().map_or(0, |t| t.id as isize),
+                });
+        }
     }
 
     /// Count occurrences of `query` in the active buffer. The
@@ -9370,7 +9583,12 @@ impl Shell {
         if changed_find || changed_replace {
             save_find_history(&self.find_history);
         }
-        ui.replace_all_in_range(query, replacement, flags, start, end)
+        let (replaced, end) = {
+            let _withheld = codepp_plugin_host::sci_relay::ModificationsWithheld::enter();
+            ui.replace_all_in_range(query, replacement, flags, start, end)
+        };
+        self.active_globally_modified(replaced);
+        (replaced, end)
     }
 
     /// Whether `tab` needs a recovery backup written on session save.
@@ -12741,6 +12959,35 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         self.shell.plugins.allocate_marker(count)
     }
 
+    fn allocate_indicator(&mut self, count: i32) -> Option<i32> {
+        self.shell.plugins.allocate_indicator(count)
+    }
+
+    fn tab_color_id(&self, view: i32, index: i32) -> i32 {
+        // The second view is hidden, and its buffer has no tab to colour.
+        // Any other view is the one in front, the main one.
+        if view == codepp_plugin_host::dispatch::SUB_VIEW {
+            return -1;
+        }
+        let index = if index == -1 {
+            self.shell.active_tab
+        } else {
+            usize::try_from(index).ok()
+        };
+        // Notepad++ counts the colours from 0.
+        index
+            .and_then(|i| self.shell.tabs.get(i)?.color)
+            .map_or(-1, |color| i32::from(color.number()) - 1)
+    }
+
+    fn set_untitled_name(&mut self, id: isize, name: &str) -> bool {
+        self.shell.set_untitled_name_for_plugin(id, name)
+    }
+
+    fn command_line(&self) -> std::ffi::OsString {
+        joined_args(std::env::args_os().skip(1))
+    }
+
     fn appdata_plugins_allowed(&self) -> bool {
         // Code++ always loads from the per-user
         // `%APPDATA%\Code++\plugins` (no admin-restricted system
@@ -14367,6 +14614,9 @@ mod tests {
     #[allow(clippy::struct_excessive_bools)]
     struct FakeUi {
         buffer_text: String,
+        /// For each Replace All and each replacement of a whole document,
+        /// whether its `SCN_MODIFIED`s were withheld from plugins.
+        edits_withheld: Vec<bool>,
         /// What `cursor_text` answers, whichever text is asked for.
         cursor_answer: String,
         /// Every text `cursor_text` was asked for, in order.
@@ -14857,6 +15107,8 @@ mod tests {
             // gates that before reaching the platform impl, so a
             // duplicate guard in the test fake would obscure which
             // layer is responsible.
+            self.edits_withheld
+                .push(codepp_plugin_host::sci_relay::modifications_are_withheld());
             self.replace_calls.push((
                 query.to_string(),
                 replacement.to_string(),
@@ -14916,6 +15168,8 @@ mod tests {
             start: u64,
             end: u64,
         ) -> (usize, u64) {
+            self.edits_withheld
+                .push(codepp_plugin_host::sci_relay::modifications_are_withheld());
             self.replace_calls.push((
                 query.to_string(),
                 replacement.to_string(),
@@ -15115,6 +15369,8 @@ mod tests {
         }
         fn replace_doc_text(&mut self, doc: isize, text: &str) -> bool {
             self.visit_doc(doc, "replace_doc_text");
+            self.edits_withheld
+                .push(codepp_plugin_host::sci_relay::modifications_are_withheld());
             self.doc_text.insert(doc, text.to_string());
             if doc == self.current_doc {
                 self.buffer_text = text.to_string();
@@ -16070,6 +16326,214 @@ mod tests {
         assert_eq!(shell.active().unwrap().custom_name, None);
         // Clearing an already-cleared name is likewise a no-op.
         assert!(!shell.set_active_custom_name(""));
+    }
+
+    /// A rename is announced once, by the buffer it was, and marks the
+    /// strip as out of date; one that changes nothing does neither.
+    #[test]
+    fn a_rename_is_announced() {
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        let first = shell.active().unwrap().id;
+        shell.new_untitled(&mut ui);
+        let _ = shell.take_notifications();
+        let before = shell.label_revision();
+        assert!(shell.set_custom_name(first, "notes"));
+        assert_ne!(shell.label_revision(), before);
+        let heard = shell.take_notifications();
+        assert!(
+            matches!(
+                heard[..],
+                [
+                    Notification::FileBeforeRename { buffer_id: a },
+                    Notification::FileRenamed { buffer_id: b }
+                ] if a == first as isize && b == a
+            ),
+            "{heard:?}"
+        );
+        let after = shell.label_revision();
+        assert!(!shell.set_custom_name(first, "notes"));
+        assert!(!shell.set_custom_name(9999, "x"));
+        shell.tabs[0].path = Some(PathBuf::from("/tmp/a.txt"));
+        assert!(!shell.set_custom_name(first, "saved meanwhile"));
+        assert_eq!(shell.label_revision(), after);
+        assert!(shell.take_notifications().is_empty());
+    }
+
+    /// `NPPM_SETUNTITLEDNAME`, by the answers Notepad++ 8.9.9.1 gave.
+    #[test]
+    fn a_plugin_names_an_untitled_buffer_as_notepad_plus_plus_lets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.txt");
+        std::fs::write(&path, "b").unwrap();
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.open_file(path.clone());
+        let loading = shell.active().unwrap().id as isize;
+        assert!(
+            !shell.set_untitled_name_for_plugin(loading, "early"),
+            "a buffer whose file is on its way"
+        );
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert!(
+            !shell.set_untitled_name_for_plugin(0, "x"),
+            "a file's buffer"
+        );
+        shell.new_untitled(&mut ui);
+        let id = shell.active().unwrap().id as isize;
+        let mut name = |id: isize, name: &str| {
+            let done = shell.set_untitled_name_for_plugin(id, name);
+            (done, tab_display_name(shell.active().unwrap()))
+        };
+        let kept = |label: &str| (false, label.to_string());
+        let full = path.to_string_lossy().into_owned();
+        assert_eq!(name(0, "  my notes  "), (true, "my notes".to_string()));
+        assert_eq!(name(0, "MY NOTES"), kept("my notes"));
+        assert_eq!(name(-1, "b.txt"), (true, "b.txt".to_string()));
+        assert_eq!(name(0, &full), kept("b.txt"));
+        assert_eq!(name(0, "NEW 1"), kept("b.txt"), "the second view's");
+        for bad in [
+            "", " \t ", "a/b", "a\\b", "a:b", "a\"b", "a<", "a>", "a|b", "a?", "a*", "a\tb",
+        ] {
+            assert_eq!(name(0, bad), kept("b.txt"), "{bad:?}");
+        }
+        let longest = "é".repeat(63);
+        assert_eq!(name(id, &"é".repeat(64)), kept("b.txt"));
+        assert_eq!(name(id, &longest), (true, longest.clone()));
+        assert_eq!(name(99_999, "zzz"), kept(&longest));
+        assert_eq!(name(SECOND_VIEW_BUFFER_ID as isize, "zzz"), kept(&longest));
+    }
+
+    /// `NPPM_GETTABCOLORID` counts the five colours from 0, and answers -1
+    /// for no colour, no such tab, and the hidden second view.
+    /// Each rename queues two notifications, so a plugin that answers each
+    /// with another rename would double the queue at every delivery.
+    #[test]
+    fn a_plugin_renames_a_buffer_only_so_often_from_inside_one_delivery() {
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        let a = shell.active().unwrap().id as isize;
+        shell.new_untitled(&mut ui);
+        let b = shell.active().unwrap().id as isize;
+        let limit = MAX_SAVES_OF_A_BUFFER_INSIDE_A_DELIVERY;
+        let mut n = 0;
+        let mut renames = |shell: &mut Shell, id: isize, times: usize| {
+            (0..times)
+                .filter(|_| {
+                    n += 1;
+                    shell.set_untitled_name_for_plugin(id, &format!("name {n}"))
+                })
+                .count()
+        };
+        assert_eq!(renames(&mut shell, a, limit + 4), limit + 4, "outside one");
+        for _ in 0..2 {
+            let _delivery = QueueDeliveryUnderWay::enter();
+            assert_eq!(renames(&mut shell, a, limit + 4), limit);
+            {
+                let _nested = QueueDeliveryUnderWay::enter();
+                assert_eq!(renames(&mut shell, a, 1), 0);
+            }
+            assert_eq!(renames(&mut shell, b, 1), 1, "another buffer");
+        }
+    }
+
+    #[test]
+    fn the_front_is_still_the_one_asked_about() {
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        let id = shell.active().unwrap().id;
+        let file = Path::new("/tmp/a.txt");
+        assert!(!shell.front_is_still(id, file));
+        shell.tabs[0].path = Some(file.to_path_buf());
+        shell.tabs[0].scintilla_doc = 42;
+        assert!(shell.front_is_still(id, file));
+        assert!(!shell.front_is_still(id + 1, file));
+        assert!(!shell.front_is_still(id, Path::new("/tmp/b.txt")));
+        assert!(shell.front_document_is(42));
+        assert!(!shell.front_document_is(7));
+        shell.tabs[0].scintilla_doc = 0;
+        assert!(!shell.front_document_is(0), "no document yet");
+    }
+
+    #[test]
+    fn a_plugin_is_told_a_tabs_color() {
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        shell.new_untitled(&mut ui);
+        shell.tabs[1].color = Some(TabColor::Yellow);
+        shell.tabs[0].color = Some(TabColor::Pink);
+        let mut ask = |view: isize, index: isize| {
+            // SAFETY: the message takes no pointer.
+            unsafe {
+                shell.dispatch_plugin_message(
+                    &mut ui,
+                    HostHandles::null(),
+                    codepp_plugin_host::dispatch::NPPM_GETTABCOLORID,
+                    view as usize,
+                    index,
+                )
+            }
+            .unwrap()
+        };
+        for (view, index, answer) in [
+            (0, 0, 4),
+            (0, 1, 0),
+            (0, -1, 0),
+            (-1, 0, 4),
+            (7, -1, 0),
+            (0, 2, -1),
+            (0, -5, -1),
+            (1, 0, -1),
+            (1, -1, -1),
+        ] {
+            assert_eq!(ask(view, index), answer, "view {view} index {index}");
+        }
+    }
+
+    /// What `NPPM_GETCURRENTCMDLINE` answers: one line, with quotes where
+    /// splitting it again needs them.
+    #[test]
+    fn arguments_are_joined_as_they_would_be_typed() {
+        let line = |args: &[&str]| joined_args(args.iter().map(Into::into));
+        assert_eq!(line(&[]), "");
+        assert_eq!(line(&["--verbose"]), "--verbose");
+        assert_eq!(
+            line(&["--new-instance", "--", "C:\\a b\\c.txt", ""]),
+            "--new-instance -- \"C:\\a b\\c.txt\" \"\""
+        );
+    }
+
+    /// The deletion of a buffer's file is announced to be delivered by the
+    /// caller, and its outcome is queued.
+    #[test]
+    fn a_file_deletion_is_announced_and_its_outcome_told() {
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let announced = shell.begin_file_deletion(4);
+        assert!(matches!(
+            announced.notification(),
+            Notification::FileBeforeDelete { buffer_id: 4 }
+        ));
+        assert_eq!(announced.buffer_id(), 4);
+        assert!(shell.take_notifications().is_empty(), "queued as well");
+        shell.file_deletion_done(4, true);
+        shell.file_deletion_done(4, false);
+        assert!(matches!(
+            shell.take_notifications()[..],
+            [
+                Notification::FileDeleted { buffer_id: 4 },
+                Notification::FileDeleteFailed { buffer_id: 4 }
+            ]
+        ));
     }
 
     /// What a plugin's `NPPM_GETFULLCURRENTPATH` and its siblings are
@@ -18764,19 +19228,21 @@ mod tests {
         // the contract is "the active tab's id," not "always 1."
         let expected_id = shell.active().expect("active tab").id as isize;
         let notifications = shell.take_notifications();
-        // A successful open queues, in order: NPPN_FILEBEFOREOPEN
-        // (no buffer id — the tab hasn't been allocated yet),
-        // NPPN_FILEOPENED, then NPPN_BUFFERACTIVATED. Matches
-        // Notepad++'s canonical "BEFORE_OPEN → FILEOPENED →
-        // BUFFERACTIVATED" sequence on the same load.
-        assert_eq!(notifications.len(), 3);
-        assert!(matches!(notifications[0], Notification::FileBeforeOpen));
+        // In order: NPPN_FILEBEFORELOAD, NPPN_FILEBEFOREOPEN for the
+        // buffer the file goes into, NPPN_FILEOPENED, then
+        // NPPN_BUFFERACTIVATED.
+        assert_eq!(notifications.len(), 4, "{notifications:?}");
+        assert!(matches!(notifications[0], Notification::FileBeforeLoad));
         assert!(matches!(
             notifications[1],
-            Notification::FileOpened { buffer_id } if buffer_id == expected_id
+            Notification::FileBeforeOpen { buffer_id } if buffer_id == expected_id
         ));
         assert!(matches!(
             notifications[2],
+            Notification::FileOpened { buffer_id } if buffer_id == expected_id
+        ));
+        assert!(matches!(
+            notifications[3],
             Notification::BufferActivated { buffer_id } if buffer_id == expected_id
         ));
 
@@ -20202,17 +20668,18 @@ mod tests {
 
         let expected_id = shell.active().expect("active tab").id as isize;
         let notifications = shell.take_notifications();
-        // Three queued: FileBeforeOpen, then FileOpened, then
-        // BufferActivated. Order matches Notepad++'s canonical
-        // pre-load → loaded → activated sequence.
-        assert_eq!(notifications.len(), 3);
-        assert!(matches!(notifications[0], Notification::FileBeforeOpen));
+        assert_eq!(notifications.len(), 4, "{notifications:?}");
+        assert!(matches!(notifications[0], Notification::FileBeforeLoad));
         assert!(matches!(
             notifications[1],
-            Notification::FileOpened { buffer_id } if buffer_id == expected_id
+            Notification::FileBeforeOpen { buffer_id } if buffer_id == expected_id
         ));
         assert!(matches!(
             notifications[2],
+            Notification::FileOpened { buffer_id } if buffer_id == expected_id
+        ));
+        assert!(matches!(
+            notifications[3],
             Notification::BufferActivated { buffer_id } if buffer_id == expected_id
         ));
     }
@@ -22333,9 +22800,39 @@ mod tests {
             Duration::from_secs(2),
         );
 
+        let _ = shell.take_notifications();
         let count = shell.replace_all(&mut ui, "foo", "qux", SearchFlags::NONE);
         assert_eq!(count, 3);
         assert_eq!(ui.buffer_text, "qux bar qux baz qux");
+        // One notification for all of it, and none for a search that
+        // found nothing.
+        let id = shell.active().unwrap().id as isize;
+        assert!(matches!(
+            shell.take_notifications()[..],
+            [Notification::GlobalModified { buffer_id }] if buffer_id == id
+        ));
+        let end = ui.buffer_text.len() as u64;
+        assert_eq!(shell.replace_all(&mut ui, "foo", "x", SearchFlags::NONE), 0);
+        assert_eq!(
+            shell
+                .replace_all_in_range(&mut ui, "foo", "x", SearchFlags::NONE, 0, end)
+                .0,
+            0
+        );
+        assert!(shell.take_notifications().is_empty());
+        assert_ne!(
+            shell
+                .replace_all_in_range(&mut ui, "bar", "x", SearchFlags::NONE, 0, end)
+                .0,
+            0
+        );
+        assert!(matches!(
+            shell.take_notifications()[..],
+            [Notification::GlobalModified { buffer_id }] if buffer_id == id
+        ));
+        assert!(ui.edits_withheld.len() >= 3);
+        assert!(ui.edits_withheld.iter().all(|&withheld| withheld));
+        assert!(!codepp_plugin_host::sci_relay::modifications_are_withheld());
     }
 
     #[test]
@@ -23805,6 +24302,11 @@ mod tests {
                 outcome: OpenBufferOutcome::Replaced,
                 ..
             }
+        ));
+        assert_eq!(ui.edits_withheld, [true]);
+        assert!(matches!(
+            shell.take_notifications()[..],
+            [Notification::GlobalModified { buffer_id: 1 }]
         ));
         assert!(
             !shell.tabs[0].doc_needs_text,
@@ -26243,7 +26745,7 @@ mod tests {
         let reordered = shell
             .take_notifications()
             .iter()
-            .any(|n| matches!(n, Notification::DocOrderChanged));
+            .any(|n| matches!(n, Notification::DocOrderChanged { .. }));
         (strip(&shell), active, reordered)
     }
 
@@ -26570,7 +27072,7 @@ mod tests {
         let queued = shell.take_notifications();
         let reorders = queued
             .iter()
-            .filter(|n| matches!(n, Notification::DocOrderChanged))
+            .filter(|n| matches!(n, Notification::DocOrderChanged { .. }))
             .count();
         assert_eq!(reorders, 1, "the tab inserted before b's moved b along");
         let a_id = shell.tabs[1].id as isize;
@@ -26579,7 +27081,10 @@ mod tests {
             .position(|n| matches!(n, Notification::FileOpened { buffer_id } if *buffer_id == a_id))
             .expect("a's tab is announced");
         assert!(
-            matches!(queued.get(opened + 1), Some(Notification::DocOrderChanged)),
+            matches!(
+                queued.get(opened + 1),
+                Some(Notification::DocOrderChanged { .. })
+            ),
             "the reorder follows the file's tab: {queued:?}"
         );
         assert_eq!(
@@ -26750,7 +27255,7 @@ mod tests {
             .any(|n| matches!(n, Notification::FileLoadFailed)));
         assert!(!queued.iter().any(|n| matches!(
             n,
-            Notification::FileOpened { .. } | Notification::DocOrderChanged
+            Notification::FileOpened { .. } | Notification::DocOrderChanged { .. }
         )));
         drain_stale_watch_events(&shell);
         std::fs::write(&path, "changed\n").unwrap();
@@ -28000,6 +28505,15 @@ mod tests {
         shell.new_untitled(&mut ui);
         ui.buffer_text = "typed\n".to_string();
         assert!(shell.save_session(&mut ui).is_ok());
+        // Here because it writes `styles.xml`, which no test may do to the
+        // configuration of whoever runs it.
+        let _ = shell.take_notifications();
+        let id = shell.active().unwrap().id as isize;
+        shell.set_styles(codepp_core::styles::Styles::default());
+        assert!(matches!(
+            shell.take_notifications()[..],
+            [Notification::WordStylesUpdated { buffer_id }] if buffer_id == id
+        ));
     }
 
     /// A language and a pin asked for while the file loads go with the
@@ -28665,7 +29179,7 @@ mod tests {
                         let announced = shell
                             .take_notifications()
                             .iter()
-                            .any(|n| matches!(n, Notification::DocOrderChanged));
+                            .any(|n| matches!(n, Notification::DocOrderChanged { .. }));
                         assert_eq!(announced, moved, "{case}");
                         let at = after.iter().position(|&id| id == landed_id).unwrap();
                         let (front, back) = shell.tabs.split_at(at);
@@ -29101,10 +29615,15 @@ mod tests {
         // unambiguously belongs to the move.
         let _ = shell.take_notifications();
         assert!(shell.move_tab(0, 2));
+        // The tab that moved, and where it is now.
+        let moved = shell.tabs[2].id as isize;
         let n = shell.take_notifications();
         assert!(
-            n.iter().any(|x| matches!(x, Notification::DocOrderChanged)),
-            "expected NPPN_DOCORDERCHANGED in {n:?}"
+            matches!(
+                n[..],
+                [Notification::DocOrderChanged { buffer_id, index: 2 }] if buffer_id == moved
+            ),
+            "{n:?}"
         );
     }
 
@@ -29310,7 +29829,7 @@ mod tests {
                         let reordered = shell
                             .take_notifications()
                             .iter()
-                            .any(|note| matches!(note, Notification::DocOrderChanged));
+                            .any(|note| matches!(note, Notification::DocOrderChanged { .. }));
                         assert_eq!(reordered, changed, "{case}");
                     }
                 }
@@ -29500,7 +30019,8 @@ mod tests {
         assert!(shell.set_pinned(2, true));
         let n = shell.take_notifications();
         assert!(
-            n.iter().any(|x| matches!(x, Notification::DocOrderChanged)),
+            n.iter()
+                .any(|x| matches!(x, Notification::DocOrderChanged { .. })),
             "expected NPPN_DOCORDERCHANGED in {n:?}"
         );
     }
@@ -30402,7 +30922,8 @@ mod tests {
         assert!(!shell.move_tab(1, 1));
         let n = shell.take_notifications();
         assert!(
-            !n.iter().any(|x| matches!(x, Notification::DocOrderChanged)),
+            !n.iter()
+                .any(|x| matches!(x, Notification::DocOrderChanged { .. })),
             "no-op move must not queue NPPN_DOCORDERCHANGED; got {n:?}"
         );
     }

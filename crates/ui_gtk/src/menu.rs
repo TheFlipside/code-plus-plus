@@ -419,9 +419,21 @@ pub(crate) fn on_move_to_recycle_bin() {
     // path — ids are never reused, so this can't be fooled by a different tab
     // that happens to share the path). Abort otherwise — closing/trashing the
     // wrong buffer would be data loss.
-    let still_active =
-        with_state(|st| st.shell.active().map(|t| t.id) == Some(id)).unwrap_or(false);
-    if !still_active {
+    if !with_state(|st| st.shell.front_is_still(id, &path)).unwrap_or(false) {
+        return;
+    }
+
+    // Told before anything is done to the file. A handler can move the
+    // front too, so it is looked at once more.
+    if let Some(announced) = with_state(|st| st.shell.begin_file_deletion(id)) {
+        crate::plugin::deliver_sync(&announced);
+    }
+    if !with_state(|st| st.shell.front_is_still(id, &path)).unwrap_or(false) {
+        tracing::warn!(
+            id,
+            "a plugin moved the front as a file was to be deleted; nothing done"
+        );
+        deletion_done(id, false);
         return;
     }
 
@@ -445,15 +457,21 @@ pub(crate) fn on_move_to_recycle_bin() {
             "Move to Recycle Bin failed",
             &codepp_shell::sanitize_str_for_display(&err.to_string()),
         );
+        deletion_done(id, false);
         return;
     }
 
     // The file is gone; now close the buffer. Suppress the close path's save
     // prompt — the file and its edits are being discarded, so prompting to save
-    // is nonsensical (Win32 does the same via SCI_SETSAVEPOINT). The editor is
-    // bound to the active document, so this marks exactly that buffer clean.
+    // is nonsensical (Win32 does the same via SCI_SETSAVEPOINT). Only where the
+    // view shows this buffer's document: otherwise the close asks.
     with_state(|st| {
-        st.editor.send(codepp_scintilla_sys::SCI_SETSAVEPOINT, 0, 0);
+        let doc = st
+            .editor
+            .send(codepp_scintilla_sys::SCI_GETDOCPOINTER, 0, 0);
+        if st.shell.front_document_is(doc) {
+            st.editor.send(codepp_scintilla_sys::SCI_SETSAVEPOINT, 0, 0);
+        }
     });
     // SCI_SETSAVEPOINT re-enters `refresh_active_dirty` synchronously via
     // `sci-notify` while the borrow above is held, so the cached `Tab.dirty`
@@ -473,6 +491,13 @@ pub(crate) fn on_move_to_recycle_bin() {
             "recycle-bin close declined after trash; buffer left open on a now-deleted path"
         );
     }
+    deletion_done(id, true);
+}
+
+/// Tell plugins how the deletion announced to them went.
+fn deletion_done(id: i32, deleted: bool) {
+    with_state(|st| st.shell.file_deletion_done(id, deleted));
+    crate::deliver_queued();
 }
 
 /// Append the "Close Multiple Documents" submenu after Close All, matching
@@ -1094,15 +1119,21 @@ pub(crate) fn on_rename() {
         return;
     }
     // Untitled: prompt for a display name, seeded with the current one.
-    let current = with_state(|st| st.shell.active().map(codepp_shell::tab_display_name)).flatten();
-    let Some(current) = current else {
+    let current = with_state(|st| {
+        st.shell
+            .active()
+            .map(|t| (t.id, codepp_shell::tab_display_name(t)))
+    })
+    .flatten();
+    let Some((id, current)) = current else {
         return;
     };
     if let Some(new_name) = prompt_rename(&current) {
-        let changed = with_state(|st| st.shell.set_active_custom_name(&new_name)).unwrap_or(false);
+        let changed = with_state(|st| st.shell.set_custom_name(id, &new_name)).unwrap_or(false);
         if changed {
             sync_tab_strip();
             refresh_tab_chrome();
+            crate::deliver_queued();
         }
     }
 }

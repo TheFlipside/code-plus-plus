@@ -451,6 +451,7 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
         let dirty_before = editor.send(SCI_GETMODIFY, 0, 0) != 0;
         let cached_before: Vec<bool> = st.shell.tabs.iter().map(|t| t.dirty).collect();
         let pre_active = st.shell.active_tab;
+        let labels_before = st.shell.label_revision();
         let (shell, mut ui) = st.split();
         // SAFETY: called synchronously on the UI thread from plugin
         // code, with `(msg, wparam, lparam)` exactly as the plugin
@@ -474,9 +475,10 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
             routed,
             dirty_before != dirty_after || cached_moved,
             needs_rebind,
+            shell.label_revision() != labels_before,
         )
     });
-    let Some((routed, dirty_edge, needs_rebind)) = routed else {
+    let Some((routed, dirty_edge, needs_rebind, renamed)) = routed else {
         return 0;
     };
     // A dispatch can move `active_tab` without a rebind —
@@ -510,7 +512,8 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // on a change, so the ~dozen `NPPM_*` queries a plugin command
     // typically makes cost two direct calls and a short `Vec` each
     // rather than a strip rebuild.
-    if dirty_edge {
+    // `NPPM_SETUNTITLEDNAME` changes what the strip shows as well.
+    if dirty_edge || renamed {
         crate::refresh_tab_chrome();
     }
     // A `NPPM_DMM*` handler may have registered, shown, hidden or
@@ -533,6 +536,12 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // be told. Those notifications waited, and go out now, before the
     // plugin's message returns.
     flush_sci_notifications();
+    // A rename is told before the plugin's message returns, as in
+    // Notepad++ (measured). Counted, so that a plugin that renames from
+    // every rename it hears of stops being told eight deep.
+    if renamed {
+        codepp_shell::deliver_after_save(crate::deliver_queued);
+    }
     // `Some` means the dispatch ran on the main thread with the borrow
     // now dropped, so a prompt it queued — the export Save-As, or
     // `NPPM_RELOADBUFFERID`'s reload confirmation — can be presented
@@ -4574,6 +4583,7 @@ mod sci_relay_guards {
         assert!(
             dispatch.ends_with(
                 "crate::dock::apply_requested_panel_focus();flush_sci_notifications();\
+                 ifrenamed{codepp_shell::deliver_after_save(crate::deliver_queued);}\
                  crate::present_deferred_dialogs();routed}"
             ),
             "`dispatch_nppm` no longer delivers what its dispatch left waiting"

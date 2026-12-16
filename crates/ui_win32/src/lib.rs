@@ -6110,6 +6110,16 @@ unsafe fn active_tab_is(hwnd: HWND, id: i32) -> bool {
     unsafe { state_from_hwnd(hwnd) }.is_some_and(|s| s.shell.active().is_some_and(|t| t.id == id))
 }
 
+/// [`Shell::front_is_still`] of the window's shell; `false` where its
+/// state is out of reach.
+///
+/// # Safety
+///
+/// As for [`active_tab_is`].
+unsafe fn front_is_still(hwnd: HWND, id: i32, path: &Path) -> bool {
+    unsafe { state_from_hwnd(hwnd) }.is_some_and(|s| s.shell.front_is_still(id, path))
+}
+
 /// Enforce the "always at least one tab" invariant: if `shell.tabs`
 /// is empty after a close path (Close, Close All, startup with no
 /// session and no CLI path), create a fresh untitled buffer so the
@@ -10610,6 +10620,18 @@ const TBM_SETRANGE: u32 = WM_USER_TBM + 6;
 /// `TBS_AUTOTICKS` (1). `TBS_HORZ` is 0 so we just write the
 /// auto-ticks bit directly.
 const TBS_HORZ_AUTOTICKS: u32 = 0x0001;
+
+/// Queue what plugins hear of the file deletion announced to them for the
+/// buffer `id`.
+///
+/// # Safety
+///
+/// As for [`state_from_hwnd`].
+unsafe fn deletion_done(hwnd: HWND, id: i32, deleted: bool) {
+    if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
+        state.shell.file_deletion_done(id, deleted);
+    }
+}
 
 /// Menu-click entry point. Snapshots the current styles, opens
 /// the modal dialog, and on a non-None return persists via
@@ -15816,6 +15838,10 @@ unsafe fn handle_replace_all(state: &mut FindReplaceState) {
             scope,
         );
         set_info_status(state, &msg);
+        // What plugins are to hear of it goes out from the main window's
+        // own arm: called from here, a handler that closed this dialog
+        // would free `state` under this borrow of it.
+        let _ = PostMessageW(Some(state.main_hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -16177,11 +16203,13 @@ unsafe fn apply_fif_in_buffer_replace(
     let mut files_modified = 0usize;
     let mut total_replacements = 0usize;
 
+    // Plugins hear of each buffer once, below, as of a Replace All.
+    let _withheld = codepp_plugin_host::sci_relay::ModificationsWithheld::enter();
+
     for doc in &candidates {
-        // A replacement in the document the view was showing is an edit
-        // of the current buffer, which plugins are told of. One in any
-        // other tab's document is not theirs to hear: the view shows it
-        // only for this iteration.
+        // Any other tab's document is not the plugins' to hear of, its
+        // save points included: the view shows it only for this
+        // iteration.
         let _plumbing = (*doc != original_doc).then(codepp_editor::HostPlumbing::enter);
         // Bind the candidate document to the single Scintilla view.
         // Direct-call: the function pointer on `editor` was captured
@@ -16246,6 +16274,7 @@ unsafe fn apply_fif_in_buffer_replace(
 
         files_modified += 1;
         total_replacements += n_replaced;
+        state.shell.globally_modified(*doc);
     }
 
     // Restore the original document. Redraw is restored when
@@ -16338,6 +16367,10 @@ unsafe fn start_fif_from_snapshot(dlg: HWND, state: &mut FindReplaceState, snap:
         let counts = unsafe {
             apply_fif_in_buffer_replace(win, &root, &walk_opts, &snap.query, query_opts, repl)
         };
+        if counts.0 > 0 {
+            // What it queued for plugins, as after a Replace All.
+            let _ = unsafe { PostMessageW(Some(main_hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0)) };
+        }
         if counts == (0, 0) {
             None
         } else {
@@ -27677,16 +27710,13 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             } => {
                                 if let Some(new_name) = show_rename_dialog(hwnd, &current_name) {
                                     if let Some(state) = state_from_hwnd(hwnd) {
-                                        if let Some(tab) =
-                                            state.shell.tabs.iter_mut().find(|t| t.id == buffer_id)
-                                        {
-                                            tab.custom_name = Some(new_name);
-                                        }
+                                        state.shell.set_custom_name(buffer_id, &new_name);
                                     }
                                     refresh_tab_chrome(hwnd);
                                     if let Some(state) = state_from_hwnd(hwnd) {
                                         update_window_title(hwnd, &state.shell);
                                     }
+                                    fire_queued_notifications(hwnd);
                                 }
                             }
                         }
@@ -27886,11 +27916,29 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // front while the question is up. What follows
                         // discards the edits of the tab in front, so only
                         // if that is the one asked about, as on GTK.
-                        if !active_tab_is(hwnd, asked_id) {
+                        if !front_is_still(hwnd, asked_id, &path) {
                             tracing::warn!(
                                 asked_id,
                                 "the tab in front changed while asking to delete a file; nothing done"
                             );
+                            return LRESULT(0);
+                        }
+                        // Told before anything is done to the file. A
+                        // handler can move the front too, so it is
+                        // looked at once more.
+                        let announced =
+                            state_from_hwnd(hwnd).map(|s| s.shell.begin_file_deletion(asked_id));
+                        if let Some(announced) = announced.filter(|_| !quitting()) {
+                            sci_relay::claim_borrow_free();
+                            announced.deliver(hwnd.0);
+                        }
+                        if !front_is_still(hwnd, asked_id, &path) {
+                            tracing::warn!(
+                                asked_id,
+                                "a plugin moved the front as a file was to be deleted; nothing done"
+                            );
+                            deletion_done(hwnd, asked_id, false);
+                            fire_queued_notifications(hwnd);
                             return LRESULT(0);
                         }
                         // Force the buffer to clean state so the
@@ -27905,8 +27953,13 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // notification-driven flag), so
                         // `SCI_SETSAVEPOINT` here suppresses the
                         // prompt synchronously and deterministically.
+                        // Only where the view shows this tab's document:
+                        // otherwise the close asks.
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            state.editor.send(SCI_SETSAVEPOINT, 0, 0);
+                            let doc = state.editor.send(SCI_GETDOCPOINTER, 0, 0);
+                            if state.shell.front_document_is(doc) {
+                                state.editor.send(SCI_SETSAVEPOINT, 0, 0);
+                            }
                         }
                         // Close BEFORE delete for two reasons:
                         //   1. `shell.close_active_tab` (called
@@ -27928,6 +27981,8 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             // plugin call blocked state access).
                             // Bail without touching the file so
                             // the user's buffer/file stay in sync.
+                            deletion_done(hwnd, asked_id, false);
+                            fire_queued_notifications(hwnd);
                             return LRESULT(0);
                         }
                         // Preserve the "always at least one tab"
@@ -27935,7 +27990,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // Matches every other close call site
                         // that can drain the strip.
                         ensure_one_tab(hwnd);
-                        if let Err(e) = move_path_to_recycle_bin(&path) {
+                        let moved = move_path_to_recycle_bin(&path);
+                        deletion_done(hwnd, asked_id, moved.is_ok());
+                        if let Err(e) = moved {
                             tracing::warn!(
                                 path = ?path,
                                 error = ?e,
@@ -28368,6 +28425,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // (the same path the startup seeder uses).
                     ID_SETTINGS_STYLECONFIGURATOR => {
                         handle_style_config_menu(hwnd);
+                        fire_queued_notifications(hwnd);
                     }
                     ID_SETTINGS_PREFERENCES => {
                         handle_preferences_menu(hwnd);
@@ -29283,6 +29341,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // the nested notification is declined.
                     let dirty_before: Vec<bool> =
                         state.shell.tabs.iter().map(|t| t.dirty).collect();
+                    let labels_before = state.shell.label_revision();
                     let handles = state.host_handles(hwnd);
                     let (shell, mut ui) = state.split();
                     // SAFETY: `(msg, wparam, lparam)` are forwarded
@@ -29415,6 +29474,23 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         for idx in moved {
                             invalidate_tab(tab_hwnd, idx);
                         }
+                    }
+                    // `NPPM_SETUNTITLEDNAME` gave a tab another name.
+                    // Inside another dispatch, which has the state, that
+                    // one sees to it.
+                    if !NppmDispatchUnderWay::active()
+                        && state_from_hwnd(hwnd)
+                            .is_some_and(|s| s.shell.label_revision() != labels_before)
+                    {
+                        refresh_tab_chrome(hwnd);
+                        if let Some(state) = state_from_hwnd(hwnd) {
+                            update_window_title(hwnd, &state.shell);
+                        }
+                        // Told before the plugin's message returns, as in
+                        // Notepad++ (measured). Counted, so that a plugin
+                        // that renames from every rename it hears of stops
+                        // being told eight deep.
+                        codepp_shell::deliver_after_save(|| fire_queued_notifications(hwnd));
                     }
                     // Present anything the dispatch queued — the
                     // export Save-As, or `NPPM_RELOADBUFFERID`'s
@@ -33575,10 +33651,32 @@ mod recycle_bin_guard {
                 .unwrap_or_else(|| panic!("`{needle}` is gone from the arm"))
         };
         let asked = at("if!confirmed{returnLRESULT(0);}");
-        let looked = at("if!active_tab_is(hwnd,asked_id){");
-        let cleaned = at("state.editor.send(SCI_SETSAVEPOINT,0,0);");
+        let looked = at("if!front_is_still(hwnd,asked_id,&path){");
+        let cleaned =
+            at("ifstate.shell.front_document_is(doc){state.editor.send(SCI_SETSAVEPOINT,0,0);}");
         let closed = at("handle_close_active_tab_with_outcome(hwnd)");
         assert!(asked < looked && looked < cleaned && cleaned < closed);
+        // The plugins are told in between, and can move the front as well:
+        // looked at again after them, with the outcome told on every way
+        // out from there.
+        let told = at(
+            "announced.filter(|_|!quitting()){sci_relay::claim_borrow_free();announced.deliver(hwnd.0);}",
+        );
+        let again = told
+            + arm[told..]
+                .find("if!front_is_still(hwnd,asked_id,&path){")
+                .expect("the front is not looked at after the plugins were told");
+        assert!(looked < told && again < cleaned);
+        let end = at("ID_FILE_RELOAD=>{");
+        let after = &arm[again..end];
+        assert_eq!(after.matches("returnLRESULT(0);").count(), 2);
+        assert_eq!(
+            after
+                .matches("deletion_done(hwnd,asked_id,false);fire_queued_notifications(hwnd);returnLRESULT(0);")
+                .count(),
+            2
+        );
+        assert!(after.contains("deletion_done(hwnd,asked_id,moved.is_ok());"));
     }
 }
 
@@ -38786,6 +38884,30 @@ mod sci_relay_guards {
         );
     }
 
+    /// A rename a plugin asks for is told before its message returns,
+    /// through the counted delivery and not under another dispatch's
+    /// borrow; and a Replace in Files tells of each buffer once, with its
+    /// edits withheld.
+    #[test]
+    fn renames_and_replaced_buffers_are_told_once() {
+        let src = squashed(&code_only(production_src()));
+        assert!(src.contains(
+            "if!NppmDispatchUnderWay::active()&&state_from_hwnd(hwnd)\
+             .is_some_and(|s|s.shell.label_revision()!=labels_before){"
+        ));
+        assert!(src.contains(
+            "update_window_title(hwnd,&state.shell);}\
+             codepp_shell::deliver_after_save(||fire_queued_notifications(hwnd));}"
+        ));
+        let withheld = src
+            .find("let_withheld=codepp_plugin_host::sci_relay::ModificationsWithheld::enter();")
+            .expect("a Replace in Files tells of each edit");
+        let told = src
+            .find("state.shell.globally_modified(*doc);")
+            .expect("a Replace in Files does not tell of the buffers it changed");
+        assert!(withheld < told);
+    }
+
     /// The host claims to hold no borrow only where it calls plugin code,
     /// and each claim is the statement before the call it is for.
     #[test]
@@ -38806,7 +38928,7 @@ mod sci_relay_guards {
         }
         assert_eq!(
             src.matches("sci_relay::claim_borrow_free()").count(),
-            6,
+            7,
             "a borrow-free claim was added or removed: each one says the host holds no \
              borrow there, which must be true"
         );

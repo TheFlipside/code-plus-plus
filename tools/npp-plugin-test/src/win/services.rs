@@ -628,6 +628,23 @@ impl HostServices for Bridge<'_> {
         self.0.host.allocate_marker(count)
     }
 
+    fn allocate_indicator(&mut self, count: i32) -> Option<i32> {
+        self.0.host.allocate_indicator(count)
+    }
+
+    fn tab_color_id(&self, _view: i32, _index: i32) -> i32 {
+        -1
+    }
+
+    fn set_untitled_name(&mut self, id: isize, name: &str) -> bool {
+        self.0.rec.request(format!("name buffer {id} {name:?}"));
+        false
+    }
+
+    fn command_line(&self) -> std::ffi::OsString {
+        std::ffi::OsString::new()
+    }
+
     fn appdata_plugins_allowed(&self) -> bool {
         true
     }

@@ -6467,6 +6467,22 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
             frozen < asked && asked < gate && gate < trashed && trashed < closed,
             "the Trash must be confirmed under a freeze, gated, then done, then the tab closed"
         );
+        // The plugins are told once it is confirmed, and can move the
+        // front as well: looked at again after them.
+        let told = trash
+            .find("crate::plugin::deliver_sync(&announced);")
+            .expect("the deletion is no longer announced");
+        let again = trash
+            .find("if!crate::active_tab_is(id)||active_path().as_deref()!=Some(path.as_path()){")
+            .expect("the front is not looked at after the plugins were told");
+        assert!(gate < told && told < again && again < trashed);
+        assert_eq!(
+            trash[told..]
+                .matches("deletion_done(id,false);return;")
+                .count(),
+            2
+        );
+        assert!(trash.ends_with("deletion_done(id,true);}"));
         assert!(
             trash.contains("bound==tab.scintilla_doc")
                 && trash.contains("if!crate::active_tab_is(id)||!crate::action_close_tab()"),

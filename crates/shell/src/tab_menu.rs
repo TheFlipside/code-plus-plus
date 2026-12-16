@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{close_multi_enabled, slot_behind_pinned_tabs, untitled_name, CloseMultiKind, Shell};
-use codepp_plugin_host::Notification;
 
 /// One of the five colors a tab can be given from its context menu. The
 /// number is the one the menu and `session.xml` (`@color`) use.
@@ -525,8 +524,7 @@ impl Shell {
             }
         }
         self.session.active = self.active_tab;
-        self.pending_notifications
-            .push(Notification::DocOrderChanged);
+        self.order_changed(to);
         true
     }
 
@@ -878,7 +876,7 @@ mod tests {
         assert!(shell
             .pending_notifications
             .iter()
-            .any(|n| matches!(n, codepp_plugin_host::Notification::DocOrderChanged)));
+            .any(|n| matches!(n, codepp_plugin_host::Notification::DocOrderChanged { .. })));
         assert!(shell.move_tab_to_edge(1, true));
         assert_eq!(ids(&shell), [1, 2, 3, 4]);
         assert_eq!(shell.active_tab, Some(2));

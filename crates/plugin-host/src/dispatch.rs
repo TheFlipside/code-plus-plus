@@ -189,11 +189,54 @@ pub const NPPM_GETBOOKMARKID: u32 = NPPMSG + 111;
 // a Code++ invention was sitting on a real plugin's message. It is
 // now `CODEPPM_GETZOOMLEVEL` in the extension range.
 
-// +103..+106 and +109 are unimplemented upstream offsets — Code++
-// does not declare those names because plugins compiled against a
-// future N++ header that adds them would still link via the
-// dispatcher's "unknown in-range NPPM" handler (returns 0 +
-// trace-warn).
+/// Upstream's deprecated message for a Scintilla from
+/// [`NPPM_CREATESCINTILLAHANDLE`]. TRUE, and nothing is done, as in
+/// Notepad++: the control is the plugin's to destroy, or goes at exit.
+pub const NPPM_DESTROYSCINTILLAHANDLE: u32 = NPPMSG + 21;
+/// The code page of the host's translation: UTF-8, 65001, as Notepad++
+/// answers for its own English (measured). Code++ has no other.
+pub const NPPM_GETCURRENTNATIVELANGENCODING: u32 = NPPMSG + 79;
+/// Hide the Document List's path column. There is no such panel: TRUE
+/// and nothing done, as for [`NPPM_DOCSWITCHERDISABLECOLUMN`].
+pub const NPPM_DOCLISTDISABLEPATHCOLUMN: u32 = NPPMSG + 102;
+/// wparam: the name of a language a plugin's lexer brings; lparam: `int*`
+/// OUT. Code++ takes no lexers from plugins, so no name is one: FALSE,
+/// and nothing is written, as Notepad++ answers for an unknown name.
+pub const NPPM_GETEXTERNALLEXERAUTOINDENTMODE: u32 = NPPMSG + 103;
+/// The setter to [`NPPM_GETEXTERNALLEXERAUTOINDENTMODE`]: FALSE likewise.
+pub const NPPM_SETEXTERNALLEXERAUTOINDENTMODE: u32 = NPPMSG + 104;
+/// Whether the host indents a new line as the one before. Code++ does
+/// not: FALSE.
+pub const NPPM_ISAUTOINDENTON: u32 = NPPMSG + 105;
+/// `MacroStatus`: 0 idle, 1 recording, 2 recorded, 3 playing. Code++
+/// records no macros: 0.
+pub const NPPM_GETCURRENTMACROSTATUS: u32 = NPPMSG + 106;
+/// wparam: capacity in TCHARs, the NUL included; lparam: TCHAR* OUT, or
+/// NULL for the length. The arguments Code++ was started with, the
+/// program's own name left out. Returns the length, or 0 when it does
+/// not fit.
+pub const NPPM_GETCURRENTCMDLINE: u32 = NPPMSG + 109;
+/// lparam: a lexer's name. Returns a new `ILexer5*` from the host's
+/// Lexilla for `SCI_SETILEXER`, which takes it over, or 0 for a name
+/// Lexilla does not know.
+pub const NPPM_CREATELEXER: u32 = NPPMSG + 110;
+/// wparam: how many; lparam: `int*` OUT. Reserves indicator numbers as
+/// [`NPPM_ALLOCATEMARKER`] reserves markers.
+pub const NPPM_ALLOCATEINDICATOR: u32 = NPPMSG + 113;
+/// wparam: the view, -1 for the one in front; lparam: the tab's position,
+/// -1 for the one in front. Returns the tab's colour, 0 to 4, or -1 for
+/// none.
+pub const NPPM_GETTABCOLORID: u32 = NPPMSG + 114;
+/// wparam: a buffer id, 0 or -1 for the current buffer; lparam: the new
+/// name. Renames an untitled buffer's tab. TRUE when it did.
+pub const NPPM_SETUNTITLEDNAME: u32 = NPPMSG + 115;
+/// wparam: capacity in bytes; lparam: `char*` OUT, or NULL. The file name
+/// of the host's translation. Code++ has none: 0, and nothing is written.
+pub const NPPM_GETNATIVELANGFILENAME: u32 = NPPMSG + 116;
+/// Which of Notepad++'s toolbar icon sets is shown. 4, its standard
+/// icons, the set a fresh Notepad++ answered (measured): Code++ has one
+/// set of its own, of neither of Notepad++'s other kinds.
+pub const NPPM_GETTOOLBARICONSETCHOICE: u32 = NPPMSG + 118;
 /// Returns `BOOL` — TRUE iff the host is currently rendering its
 /// own chrome in dark mode. Plugins watch the system theme via
 /// [`NPPN_DARKMODECHANGED`] then re-read this value to know
@@ -455,7 +498,42 @@ pub const NPPN_LANGCHANGED: u32 = NPPN_FIRST + 11;
 /// for an add/remap, `NULL` for a removal — Code++ always sends
 /// NULL `hwndFrom` for now (matches upstream's REMOVE shape).
 pub const NPPN_SHORTCUTREMAPPED: u32 = NPPN_FIRST + 13;
+/// The user changed the editor's styles (Style Configurator).
+/// `idFrom`: the current buffer's id.
+pub const NPPN_WORDSTYLESUPDATED: u32 = NPPN_FIRST + 12;
+/// A file is about to be read. `idFrom`: 0.
+pub const NPPN_FILEBEFORELOAD: u32 = NPPN_FIRST + 14;
 pub const NPPN_FILELOADFAILED: u32 = NPPN_FIRST + 15;
+/// A buffer turned read-only or back. Never sent: Code++ has no read-only
+/// buffers.
+pub const NPPN_READONLYCHANGED: u32 = NPPN_FIRST + 16;
+/// A quit was called off. Never sent: a quit of Code++ asks nothing, so
+/// nothing calls it off.
+pub const NPPN_CANCELSHUTDOWN: u32 = NPPN_FIRST + 20;
+/// An untitled buffer is getting another name. Code++ sends it together
+/// with [`NPPN_FILERENAMED`], once the name has changed.
+pub const NPPN_FILEBEFORERENAME: u32 = NPPN_FIRST + 21;
+/// A rename failed. Never sent: a rename Code++ announces has succeeded.
+pub const NPPN_FILERENAMECANCEL: u32 = NPPN_FIRST + 22;
+/// An untitled buffer has another name. `idFrom`: its id.
+pub const NPPN_FILERENAMED: u32 = NPPN_FIRST + 23;
+/// The user is having a buffer's file moved to the Recycle Bin. Sent
+/// before anything is done to the file.
+pub const NPPN_FILEBEFOREDELETE: u32 = NPPN_FIRST + 24;
+/// The move announced by [`NPPN_FILEBEFOREDELETE`] failed.
+pub const NPPN_FILEDELETEFAILED: u32 = NPPN_FIRST + 25;
+/// Never sent: Code++ has no `-pluginMessage=` option.
+pub const NPPN_CMDLINEPLUGINMSG: u32 = NPPN_FIRST + 28;
+/// Never sent: Code++ takes no lexers from plugins.
+pub const NPPN_EXTERNALLEXERBUFFER: u32 = NPPN_FIRST + 29;
+/// A Replace All changed a buffer. `hwndFrom`: the buffer's id; `idFrom`:
+/// 0. It stands for the `SCN_MODIFIED`s, which no plugin is sent for a
+/// Replace All ([`crate::sci_relay::ModificationsWithheld`]).
+pub const NPPN_GLOBALMODIFIED: u32 = NPPN_FIRST + 30;
+/// Never sent: Code++ has one language.
+pub const NPPN_NATIVELANGCHANGED: u32 = NPPN_FIRST + 31;
+/// Never sent: Code++ has one set of toolbar icons.
+pub const NPPN_TOOLBARICONSETCHANGED: u32 = NPPN_FIRST + 32;
 pub const NPPN_DOCORDERCHANGED: u32 = NPPN_FIRST + 17;
 pub const NPPN_SNAPSHOTDIRTYFILELOADED: u32 = NPPN_FIRST + 18;
 /// A file open in a tab was deleted (or moved out from under us)
@@ -498,18 +576,17 @@ pub const NPPN_BEFORESHUTDOWN: u32 = NPPN_FIRST + 19;
 /// higher", so Code++ shipped a value that locked out the plugins
 /// §6.1 exists to support.
 ///
-/// 8.4.1 is the newest Notepad++ release whose plugin-facing API
-/// Code++ actually implements — it is the release that introduced
-/// `NPPM_ISDARKMODEENABLED` and `NPPM_GETDARKMODECOLORS`. Under-claiming is the safe
-/// direction for the feature-gate shape (a plugin simply does not use
-/// something newer), so the rule when raising this is: report the
-/// newest release whose messages are all implemented, never a newer
-/// one.
-pub const NPP_COMPAT_VERSION: (u16, u16) = (8, 41);
+/// The rule when raising it: the newest release whose messages are all
+/// answered, never a newer one. 8.9.9.1's are, some with the answer for a
+/// thing Code++ does not have, such as lexers from plugins. It was 8.4.1
+/// until then. Of the 248 64-bit plugins in Notepad++'s own list in
+/// December 2026, 46 state that they need a newer one than that, among
+/// them `ComparePlus`, which refuses to run on an older host.
+pub const NPP_COMPAT_VERSION: (u16, u16) = (8, 991);
 
 /// Pack a `(major, minor)` pair the way `NPPM_GETNPPVERSION` returns
 /// it: HIWORD = major, LOWORD = the minor version's digits run
-/// together (8.4.1 → 41, 6.6.6 → 66, 9 → 0).
+/// together (8.9.9.1 → 991, 6.6.6 → 66, 9 → 0).
 ///
 /// `add_zero_padding` is the message's `wParam`: when set, the minor
 /// is right-padded with zeros to three digits (8.4.1 → 410, 6.9 →
@@ -712,14 +789,21 @@ pub enum Notification {
     FileBeforeClose {
         buffer_id: isize,
     },
-    /// Plugins about to be told a file is being opened. Fired before
-    /// `Shell` even attempts disk I/O — useful for plugins wanting to
-    /// veto / pre-process based on path. Code++ does not honour a
-    /// veto (deferred-queue model means the open is in flight by
-    /// the time the plugin runs); the notification is informational
-    /// only. Carries a buffer id of 0 because the buffer hasn't
-    /// been allocated yet — N++ uses the same convention.
-    FileBeforeOpen,
+    /// The styles changed ([`NPPN_WORDSTYLESUPDATED`]).
+    WordStylesUpdated {
+        buffer_id: isize,
+    },
+    /// A file is about to be read, ahead of [`Self::FileBeforeOpen`]. By
+    /// the time a plugin hears it the read is on its way.
+    FileBeforeLoad,
+    /// A file is being opened into the buffer named, which answers the
+    /// file's path already and holds nothing of it yet. Informational:
+    /// nothing a handler does stops the open. Until Phase 5 it named no
+    /// buffer, on the belief that Notepad++'s does not; it does
+    /// (measured).
+    FileBeforeOpen {
+        buffer_id: isize,
+    },
     FileOpened {
         buffer_id: isize,
     },
@@ -752,10 +836,34 @@ pub enum Notification {
     /// Tab order changed via the user's drag-to-reorder gesture
     /// or via `Shell::move_tab` (which the same gesture routes
     /// through). Plugins that maintain per-tab UI state can
-    /// re-sync from `NPPM_GETOPENFILENAMES` on receipt. Carries
-    /// no per-tab id — N++'s ABI fires this as a global "the
-    /// list shape changed" event.
-    DocOrderChanged,
+    /// re-sync from `NPPM_GETOPENFILENAMES` on receipt.
+    DocOrderChanged {
+        /// The buffer whose tab moved.
+        buffer_id: isize,
+        /// Where its tab is now. `hwndFrom` carries it.
+        index: usize,
+    },
+    /// An untitled buffer gets another name ([`NPPN_FILEBEFORERENAME`]).
+    FileBeforeRename {
+        buffer_id: isize,
+    },
+    /// An untitled buffer has another name.
+    FileRenamed {
+        buffer_id: isize,
+    },
+    /// A buffer's file is about to go to the Recycle Bin.
+    FileBeforeDelete {
+        buffer_id: isize,
+    },
+    /// It did not go there.
+    FileDeleteFailed {
+        buffer_id: isize,
+    },
+    /// A Replace All changed the buffer ([`NPPN_GLOBALMODIFIED`]).
+    /// `hwndFrom` carries the id.
+    GlobalModified {
+        buffer_id: isize,
+    },
     /// A session-restored buffer was rehydrated from its dirty
     /// backup file (untitled `new N` or a saved file whose
     /// last-edit was unsaved). Fires once per restored tab,
@@ -810,7 +918,14 @@ impl Notification {
             Self::Ready => NPPN_READY,
             Self::TbModification => NPPN_TBMODIFICATION,
             Self::FileBeforeClose { .. } => NPPN_FILEBEFORECLOSE,
-            Self::FileBeforeOpen => NPPN_FILEBEFOREOPEN,
+            Self::WordStylesUpdated { .. } => NPPN_WORDSTYLESUPDATED,
+            Self::FileBeforeLoad => NPPN_FILEBEFORELOAD,
+            Self::FileBeforeOpen { .. } => NPPN_FILEBEFOREOPEN,
+            Self::FileBeforeRename { .. } => NPPN_FILEBEFORERENAME,
+            Self::FileRenamed { .. } => NPPN_FILERENAMED,
+            Self::FileBeforeDelete { .. } => NPPN_FILEBEFOREDELETE,
+            Self::FileDeleteFailed { .. } => NPPN_FILEDELETEFAILED,
+            Self::GlobalModified { .. } => NPPN_GLOBALMODIFIED,
             Self::FileOpened { .. } => NPPN_FILEOPENED,
             Self::FileClosed { .. } => NPPN_FILECLOSED,
             Self::FileBeforeSave { .. } => NPPN_FILEBEFORESAVE,
@@ -818,7 +933,7 @@ impl Notification {
             Self::BufferActivated { .. } => NPPN_BUFFERACTIVATED,
             Self::LangChanged { .. } => NPPN_LANGCHANGED,
             Self::FileLoadFailed => NPPN_FILELOADFAILED,
-            Self::DocOrderChanged => NPPN_DOCORDERCHANGED,
+            Self::DocOrderChanged { .. } => NPPN_DOCORDERCHANGED,
             Self::SnapshotDirtyFileLoaded { .. } => NPPN_SNAPSHOTDIRTYFILELOADED,
             Self::BeforeShutdown => NPPN_BEFORESHUTDOWN,
             Self::FileDeleted { .. } => NPPN_FILEDELETED,
@@ -838,6 +953,13 @@ impl Notification {
             | Self::BufferActivated { buffer_id }
             | Self::LangChanged { buffer_id }
             | Self::SnapshotDirtyFileLoaded { buffer_id }
+            | Self::WordStylesUpdated { buffer_id }
+            | Self::FileBeforeOpen { buffer_id }
+            | Self::DocOrderChanged { buffer_id, .. }
+            | Self::FileBeforeRename { buffer_id }
+            | Self::FileRenamed { buffer_id }
+            | Self::FileBeforeDelete { buffer_id }
+            | Self::FileDeleteFailed { buffer_id }
             | Self::FileDeleted { buffer_id } => *buffer_id,
             // SHORTCUTREMAPPED's `nmhdr.idFrom` carries the cmd id —
             // we reuse the `buffer_id` slot as the generic
@@ -853,9 +975,10 @@ impl Notification {
             Self::ShortcutRemapped { cmd_id } => *cmd_id as isize,
             Self::Ready
             | Self::TbModification
-            | Self::FileBeforeOpen
+            | Self::FileBeforeLoad
             | Self::FileLoadFailed
-            | Self::DocOrderChanged
+            // The buffer is in `hwndFrom`.
+            | Self::GlobalModified { .. }
             | Self::BeforeShutdown
             | Self::DarkModeChanged
             | Self::Shutdown => 0,
@@ -874,6 +997,10 @@ impl Notification {
             // SHORTCUTREMAPPED is a removal, so `hwndFrom` is
             // always NULL per the upstream removal contract.
             Self::ShortcutRemapped { .. } => core::ptr::null_mut(),
+            // Numbers in the pointer's place, as upstream's header has
+            // it. No plugin may read through either.
+            Self::DocOrderChanged { index, .. } => *index as Hwnd,
+            Self::GlobalModified { buffer_id } => *buffer_id as Hwnd,
             _ => default,
         }
     }
@@ -1524,6 +1651,25 @@ pub trait HostServices {
     /// plugins can exhaust it.
     fn allocate_marker(&mut self, count: i32) -> Option<i32>;
 
+    /// Reserve `count` consecutive Scintilla indicator numbers. Drives
+    /// [`NPPM_ALLOCATEINDICATOR`]. Same shape as [`Self::allocate_marker`].
+    fn allocate_indicator(&mut self, count: i32) -> Option<i32>;
+
+    /// The colour, 0 to 4, of the tab at `index` in `view`, or -1 for a
+    /// tab with none and for no such tab. An `index` of -1 is the tab in
+    /// front, and a `view` that is neither [`MAIN_VIEW`] nor [`SUB_VIEW`]
+    /// the view in front. Drives [`NPPM_GETTABCOLORID`].
+    fn tab_color_id(&self, view: i32, index: i32) -> i32;
+
+    /// Name the untitled buffer `id` (0 and -1: the current one) `name`,
+    /// if Notepad++ would. `false` when nothing was renamed. Drives
+    /// [`NPPM_SETUNTITLEDNAME`].
+    fn set_untitled_name(&mut self, id: isize, name: &str) -> bool;
+
+    /// The arguments the host was started with, on one line, without the
+    /// program's name. Drives [`NPPM_GETCURRENTCMDLINE`].
+    fn command_line(&self) -> std::ffi::OsString;
+
     /// `true` when plugins installed under `%APPDATA%\Code++\plugins`
     /// (per-user, no admin rights) are honoured. Drives
     /// [`NPPM_GETAPPDATAPLUGINSALLOWED`]. Code++ always loads from
@@ -1634,17 +1780,14 @@ pub trait HostServices {
     fn is_doc_switcher_shown(&self) -> bool;
 
     /// Show / hide the doc-switcher panel. Drives
-    /// [`NPPM_SHOWDOCSWITCHER`]. Code++ has no doc-switcher
-    /// panel; the call is a no-op and the return is always
-    /// `false` (the previous state, since the panel is never
-    /// shown). The honest "we don't have it" answer matches
-    /// `NPPM_ALLOCATESUPPORTED`'s pattern — plugins gating on
-    /// `IS*SHOWN` already see the right answer.
+    /// [`NPPM_SHOWDOCSWITCHER`], which answers TRUE whatever this
+    /// returns. Code++ has no such panel: a no-op, returning `false`.
     fn set_doc_switcher_shown(&mut self, shown: bool) -> bool;
 
-    /// Disable a column in the doc-switcher's listview. Drives
-    /// [`NPPM_DOCSWITCHERDISABLECOLUMN`]. Code++'s no-op
-    /// equivalent — there's no listview to mutate.
+    /// Hide a column of the doc-switcher, 0 its extension column and 1
+    /// its path column. Drives [`NPPM_DOCSWITCHERDISABLECOLUMN`] and
+    /// [`NPPM_DOCLISTDISABLEPATHCOLUMN`]. Code++'s no-op equivalent —
+    /// there's no listview to mutate.
     fn doc_switcher_disable_column(&mut self, column_idx: i32, disable: bool);
 
     /// Current line-number margin width mode (`DYNAMIC` or
@@ -3323,6 +3466,77 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             1
         }
 
+        NPPM_ALLOCATEINDICATOR => {
+            // As `NPPM_ALLOCATEMARKER`, from a pool of its own. Nothing is
+            // written on failure, as in Notepad++ (measured; its header
+            // says 0 is).
+            if lparam <= 0 {
+                return Some(0);
+            }
+            let Some(start) = services.allocate_indicator(wparam as i32) else {
+                return Some(0);
+            };
+            // SAFETY: same contract as the cmd-id arm above.
+            unsafe {
+                core::ptr::write_unaligned(lparam as *mut i32, start);
+            }
+            1
+        }
+
+        NPPM_GETTABCOLORID => services.tab_color_id(wparam as i32, lparam as i32) as isize,
+
+        NPPM_SETUNTITLEDNAME => {
+            // SAFETY: lparam is the plugin's NUL-terminated string, as
+            // `plugin_string` needs it.
+            let Some(name) = (unsafe { plugin_string(lparam) }) else {
+                return Some(0);
+            };
+            isize::from(services.set_untitled_name(wparam as isize, &name))
+        }
+
+        NPPM_GETCURRENTCMDLINE => {
+            let line = services.command_line();
+            // The contract is the directory messages': the length to a
+            // NULL lparam and for a write, 0 and nothing written for one
+            // that does not fit (measured).
+            // SAFETY: as for NPPM_GETPLUGINSCONFIGDIR above.
+            unsafe {
+                answer_dir(
+                    wparam,
+                    lparam,
+                    Some(std::path::Path::new(&line)),
+                    DirWritten::Length,
+                )
+            }
+        }
+
+        NPPM_CREATELEXER => {
+            // SAFETY: lparam is the plugin's NUL-terminated string, as
+            // `plugin_string` needs it.
+            let Some(name) = (unsafe { plugin_string(lparam) }) else {
+                return Some(0);
+            };
+            codepp_editor::create_lexer(&name).map_or(0, |lexer| lexer.as_ptr() as isize)
+        }
+
+        NPPM_GETCURRENTNATIVELANGENCODING => 65001,
+
+        // Answered TRUE by Notepad++ whatever lparam is, with nothing done.
+        NPPM_DESTROYSCINTILLAHANDLE => 1,
+
+        NPPM_GETTOOLBARICONSETCHOICE => 4,
+
+        // Things Code++ does not have. Each answer is Notepad++'s for
+        // having none of it, and nothing is written through a pointer.
+        NPPM_GETEXTERNALLEXERAUTOINDENTMODE
+        | NPPM_SETEXTERNALLEXERAUTOINDENTMODE
+        | NPPM_ISAUTOINDENTON
+        | NPPM_GETCURRENTMACROSTATUS
+        | NPPM_GETNATIVELANGFILENAME
+        // No theme for a plugin's dialog either, so no flag was applied.
+        // See the constant for what Notepad++ answers.
+        | NPPM_DARKMODESUBCLASSANDTHEME => 0,
+
         NPPM_GETAPPDATAPLUGINSALLOWED => isize::from(services.appdata_plugins_allowed()),
 
         NPPM_GETCURRENTVIEW => services.current_view() as isize,
@@ -3474,19 +3688,25 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         NPPM_ISDOCSWITCHERSHOWN => isize::from(services.is_doc_switcher_shown()),
 
         NPPM_SHOWDOCSWITCHER => {
-            // wparam: BOOL — TRUE shows, FALSE hides. Returns the
-            // *previous* shown state. Code++'s impl is a no-op
-            // returning `false` (panel never shown).
-            isize::from(services.set_doc_switcher_shown(wparam != 0))
+            // lparam: BOOL — TRUE shows, FALSE hides. Returns TRUE
+            // whatever happens, as Notepad++ does (measured). Code++ has
+            // no such panel, and `NPPM_ISDOCSWITCHERSHOWN` says so. Until
+            // Phase 5 this read wparam and answered the state before.
+            services.set_doc_switcher_shown(lparam != 0);
+            1
         }
 
         NPPM_DOCSWITCHERDISABLECOLUMN => {
-            // wparam: column index. lparam: BOOL disable flag.
-            // Code++ has no doc-switcher columns; the call is a
-            // no-op and returns 0 (the column couldn't be
-            // disabled because it doesn't exist).
-            services.doc_switcher_disable_column(wparam as i32, lparam != 0);
-            0
+            // lparam: BOOL — TRUE hides the extension column, the first
+            // of the two; the path column has a message of its own. No
+            // such panel here: TRUE, as Notepad++ answers (measured).
+            services.doc_switcher_disable_column(0, lparam != 0);
+            1
+        }
+
+        NPPM_DOCLISTDISABLEPATHCOLUMN => {
+            services.doc_switcher_disable_column(1, lparam != 0);
+            1
         }
 
         NPPM_GETLINENUMBERWIDTHMODE => services.line_number_width_mode() as isize,
@@ -3649,11 +3869,6 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         }
         NPPM_GETCURRENTLINE => services.caret_line_column().0,
         NPPM_GETCURRENTCOLUMN => services.caret_line_column().1,
-
-        // Code++ has no dark mode for a plugin dialog to follow, so it
-        // themes nothing and answers that no flag was applied. See
-        // [`NPPM_DARKMODESUBCLASSANDTHEME`] for what Notepad++ answers.
-        NPPM_DARKMODESUBCLASSANDTHEME => 0,
 
         // RUNCOMMAND_USER family: the two host-environment queries,
         // with the path messages' contract above, measured for these
@@ -4572,6 +4787,10 @@ mod tests {
         alloc_cmd_id_limit: i32,
         next_alloc_marker: i32,
         alloc_marker_limit: i32,
+        /// What `allocate_indicator` hands out next, up to 21.
+        next_alloc_indicator: i32,
+        /// What `command_line` answers.
+        command_line: String,
         /// What `current_user_lang_name` answers: the User Defined
         /// Language the current buffer is in, if any.
         current_udl: Option<String>,
@@ -5035,6 +5254,25 @@ mod tests {
             self.next_alloc_marker = end;
             self.record(format!("alloc_marker[count={count}]={start}"));
             Some(start)
+        }
+        fn allocate_indicator(&mut self, count: i32) -> Option<i32> {
+            let start = self.next_alloc_indicator;
+            if count <= 0 || start + count > 21 {
+                return None;
+            }
+            self.next_alloc_indicator = start + count;
+            Some(start)
+        }
+        fn tab_color_id(&self, view: i32, index: i32) -> i32 {
+            self.record(format!("tab_color[{view},{index}]"));
+            2
+        }
+        fn set_untitled_name(&mut self, id: isize, name: &str) -> bool {
+            self.record(format!("set_untitled_name[{id}]={name}"));
+            name != "refused"
+        }
+        fn command_line(&self) -> std::ffi::OsString {
+            self.command_line.clone().into()
         }
         fn appdata_plugins_allowed(&self) -> bool {
             true
@@ -5545,7 +5783,7 @@ mod tests {
         let mut s = MockServices::default();
         let r = unsafe { dispatch_nppm(&mut s, NPPM_GETNPPVERSION, 0, 0) }.unwrap();
         let (major, minor) = ((r >> 16) as u16, (r & 0xFFFF) as u16);
-        assert_eq!((major, minor), (8, 41), "8.4.1, unpadded");
+        assert_eq!((major, minor), (8, 991), "8.9.9.1, unpadded");
         // The floor NppExec checks, and a couple of others plugins use.
         for (floor_major, floor_minor) in [(5u16, 1u16), (7, 0), (8, 0)] {
             let floor = pack_npp_version(floor_major, floor_minor, false);
@@ -5556,16 +5794,16 @@ mod tests {
         }
     }
 
-    /// `wParam` is `ADD_ZERO_PADDING`; ignoring it makes a padded
-    /// comparison order versions wrongly.
+    /// `wParam` is `ADD_ZERO_PADDING`. A version of three minor digits
+    /// reads the same either way, as 8.9.9.1's does in Notepad++
+    /// (measured); `pack_npp_version_matches_the_documented_examples`
+    /// covers the shorter ones.
     #[test]
     fn get_npp_version_honours_the_zero_padding_flag() {
         let mut s = MockServices::default();
         let plain = unsafe { dispatch_nppm(&mut s, NPPM_GETNPPVERSION, 0, 0) }.unwrap();
         let padded = unsafe { dispatch_nppm(&mut s, NPPM_GETNPPVERSION, 1, 0) }.unwrap();
-        assert_eq!(plain & 0xFFFF, 41);
-        assert_eq!(padded & 0xFFFF, 410);
-        assert_eq!(plain >> 16, padded >> 16);
+        assert_eq!((plain, padded), (0x803DF, 0x803DF));
     }
 
     /// Upstream's own documented examples, which are the only
@@ -7008,6 +7246,24 @@ mod tests {
         assert_eq!(NPPM_GETBOOKMARKID, NPPMSG + 111);
         assert_eq!(NPPM_GETNPPSETTINGSDIRPATH, NPPMSG + 119);
         assert_eq!(NPPM_ADDSCNMODIFIEDFLAGS, NPPMSG + 117);
+        for (ours, offset) in [
+            (NPPM_DESTROYSCINTILLAHANDLE, 21),
+            (NPPM_GETCURRENTNATIVELANGENCODING, 79),
+            (NPPM_DOCLISTDISABLEPATHCOLUMN, 102),
+            (NPPM_GETEXTERNALLEXERAUTOINDENTMODE, 103),
+            (NPPM_SETEXTERNALLEXERAUTOINDENTMODE, 104),
+            (NPPM_ISAUTOINDENTON, 105),
+            (NPPM_GETCURRENTMACROSTATUS, 106),
+            (NPPM_GETCURRENTCMDLINE, 109),
+            (NPPM_CREATELEXER, 110),
+            (NPPM_ALLOCATEINDICATOR, 113),
+            (NPPM_GETTABCOLORID, 114),
+            (NPPM_SETUNTITLEDNAME, 115),
+            (NPPM_GETNATIVELANGFILENAME, 116),
+            (NPPM_GETTOOLBARICONSETCHOICE, 118),
+        ] {
+            assert_eq!(ours, NPPMSG + offset);
+        }
         assert_eq!(NPPM_GETNPPDIRECTORY, RUNCOMMAND_USER + 7);
         assert_eq!(NPPM_GETNPPFULLFILEPATH, RUNCOMMAND_USER + 10);
         // The cursor messages, added in Phase 5 and checked against
@@ -9322,6 +9578,7 @@ mod tests {
         // Same kernel-mode-pointer guard as the cmd-id peer.
         let mut s = MockServices {
             next_alloc_marker: 25,
+            next_alloc_indicator: 9,
             alloc_marker_limit: 32,
             ..Default::default()
         };
@@ -10402,10 +10659,167 @@ mod tests {
         assert_eq!(out.key, 0xFF);
     }
 
+    /// Indicators are given out from 9 to 20, as Notepad++ gives them
+    /// out, and a request that fails writes nothing.
+    #[test]
+    fn allocate_indicator_is_notepad_plus_plus_pool() {
+        let mut host = crate::PluginHost::default();
+        assert_eq!(host.allocate_indicator(1), Some(9));
+        assert_eq!(host.allocate_indicator(3), Some(10));
+        for refused in [0, -1, 9, i32::MAX] {
+            assert_eq!(host.allocate_indicator(refused), None, "{refused}");
+        }
+        assert_eq!(host.allocate_indicator(8), Some(13));
+        assert_eq!(host.allocate_indicator(1), None);
+
+        let mut s = MockServices {
+            next_alloc_indicator: 9,
+            ..Default::default()
+        };
+        let mut start: i32 = 777;
+        let at = &raw mut start as isize;
+        let mut ask = |count: i32, at: isize| {
+            unsafe { dispatch_nppm(&mut s, NPPM_ALLOCATEINDICATOR, count as usize, at) }.unwrap()
+        };
+        assert_eq!(ask(0, at), 0);
+        assert_eq!(ask(13, at), 0);
+        assert_eq!(unsafe { *(at as *const i32) }, 777, "written on failure");
+        assert_eq!(ask(1, 0), 0);
+        assert_eq!(ask(1, -8), 0);
+        assert_eq!(ask(2, at), 1);
+        assert_eq!(start, 9);
+    }
+
+    /// The messages whose answer is a fact about Code++: each is
+    /// Notepad++'s answer for having none of it, or for its own English.
+    /// None reads or writes through its pointers, which here name nothing.
+    #[test]
+    fn messages_about_what_code_plus_plus_does_not_have() {
+        let mut s = MockServices::default();
+        for (msg, answer) in [
+            (NPPM_DESTROYSCINTILLAHANDLE, 1),
+            (NPPM_GETCURRENTNATIVELANGENCODING, 65001),
+            (NPPM_GETEXTERNALLEXERAUTOINDENTMODE, 0),
+            (NPPM_SETEXTERNALLEXERAUTOINDENTMODE, 0),
+            (NPPM_ISAUTOINDENTON, 0),
+            (NPPM_GETCURRENTMACROSTATUS, 0),
+            (NPPM_GETNATIVELANGFILENAME, 0),
+            (NPPM_GETTOOLBARICONSETCHOICE, 4),
+        ] {
+            let r = unsafe { dispatch_nppm(&mut s, msg, 8, 0x10) };
+            assert_eq!(r, Some(answer), "NPPMSG + {}", msg - NPPMSG);
+        }
+        assert!(s.calls().is_empty(), "{:?}", s.calls());
+    }
+
+    /// The command line follows the path messages' protocol: ask with
+    /// NULL, allocate one more, ask again; 0 and nothing written for a
+    /// buffer too small.
+    #[test]
+    fn the_command_line_is_probed_and_written() {
+        let mut s = MockServices {
+            command_line: "-x \"a b.txt\"".to_string(),
+            ..Default::default()
+        };
+        let mut ask = |cap: usize, at: isize| {
+            unsafe { dispatch_nppm(&mut s, NPPM_GETCURRENTCMDLINE, cap, at) }.unwrap()
+        };
+        assert_eq!(ask(0, 0), 12);
+        let mut buf = [0x7777u16; 14];
+        assert_eq!(ask(12, buf.as_mut_ptr() as isize), 0);
+        assert_eq!(buf, [0x7777; 14]);
+        assert_eq!(ask(13, buf.as_mut_ptr() as isize), 12);
+        assert_eq!(
+            String::from_utf16_lossy(&buf[..12]),
+            "-x \"a b.txt\"",
+            "{buf:?}"
+        );
+        assert_eq!(buf[12..], [0, 0x7777]);
+    }
+
+    /// A lexer by its Lexilla name, and NULL for what is none.
+    #[test]
+    fn create_lexer_answers_a_lexer_or_null() {
+        let mut s = MockServices::default();
+        let mut ask = |name: &str| {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            unsafe { dispatch_nppm(&mut s, NPPM_CREATELEXER, 0, wide.as_ptr() as isize) }.unwrap()
+        };
+        let first = ask("cpp");
+        assert_ne!(first, 0);
+        assert_ne!(ask("cpp"), first, "one lexer handed out twice");
+        assert_eq!(ask("nosuch"), 0);
+        assert_eq!(ask(""), 0);
+        assert_eq!(ask(&"x".repeat(64)), 0);
+        for at in [0, -8] {
+            assert_eq!(
+                unsafe { dispatch_nppm(&mut s, NPPM_CREATELEXER, 0, at) },
+                Some(0)
+            );
+        }
+    }
+
+    /// The colour and name messages hand their parameters on as sent, and
+    /// the host's answer back.
+    #[test]
+    fn tab_color_and_untitled_name_reach_the_host() {
+        let mut s = MockServices::default();
+        let r = unsafe { dispatch_nppm(&mut s, NPPM_GETTABCOLORID, usize::MAX, -1) };
+        assert_eq!(r, Some(2));
+        for (id, name, answer) in [(7usize, "notes", 1), (usize::MAX, "refused", 0)] {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let r =
+                unsafe { dispatch_nppm(&mut s, NPPM_SETUNTITLEDNAME, id, wide.as_ptr() as isize) };
+            assert_eq!(r, Some(answer), "{name}");
+        }
+        let r = unsafe { dispatch_nppm(&mut s, NPPM_SETUNTITLEDNAME, 7, 0) };
+        assert_eq!(r, Some(0));
+        assert_eq!(
+            s.calls(),
+            [
+                "tab_color[-1,-1]",
+                "set_untitled_name[7]=notes",
+                "set_untitled_name[-1]=refused"
+            ]
+        );
+    }
+
+    /// Two notifications carry a number where others carry the host's
+    /// handle, and which of the two fields holds the buffer differs.
+    #[test]
+    fn notifications_that_carry_a_number_in_hwnd_from() {
+        let npp = 0x1000 as Hwnd;
+        let fields = |n: &Notification| (n.code(), n.hwnd_from(npp) as isize, n.buffer_id());
+        assert_eq!(
+            fields(&Notification::DocOrderChanged {
+                buffer_id: 5,
+                index: 2
+            }),
+            (NPPN_DOCORDERCHANGED, 2, 5)
+        );
+        assert_eq!(
+            fields(&Notification::GlobalModified { buffer_id: 5 }),
+            (NPPN_GLOBALMODIFIED, 5, 0)
+        );
+        let buffer_id = 5;
+        for (n, code, id) in [
+            (Notification::WordStylesUpdated { buffer_id }, 12, 5),
+            (Notification::FileBeforeLoad, 14, 0),
+            (Notification::FileBeforeOpen { buffer_id }, 6, 5),
+            (Notification::FileBeforeRename { buffer_id }, 21, 5),
+            (Notification::FileRenamed { buffer_id }, 23, 5),
+            (Notification::FileBeforeDelete { buffer_id }, 24, 5),
+            (Notification::FileDeleteFailed { buffer_id }, 25, 5),
+        ] {
+            assert_eq!(fields(&n), (NPPN_FIRST + code, 0x1000, id), "{n:?}");
+        }
+    }
+
     #[test]
     fn allocate_marker_writes_start_and_advances() {
         let mut s = MockServices {
             next_alloc_marker: 25,
+            next_alloc_indicator: 9,
             alloc_marker_limit: 32,
             ..Default::default()
         };
@@ -10422,6 +10836,7 @@ mod tests {
         // that wouldn't fit fails cleanly.
         let mut s = MockServices {
             next_alloc_marker: 25,
+            next_alloc_indicator: 9,
             alloc_marker_limit: 32,
             ..Default::default()
         };
@@ -10757,21 +11172,37 @@ mod tests {
     }
 
     #[test]
-    fn show_doc_switcher_is_noop_returning_false() {
+    fn show_doc_switcher_reads_lparam_and_answers_true() {
         let mut s = MockServices::default();
-        let r = unsafe { dispatch_nppm(&mut s, NPPM_SHOWDOCSWITCHER, 1, 0) };
-        // Mock returns false (panel never shown). Dispatcher
-        // converts to 0.
-        assert_eq!(r, Some(0));
-        assert_eq!(s.calls(), vec!["set_doc_switcher_shown(true)"]);
+        for lparam in [1, 0] {
+            let r = unsafe { dispatch_nppm(&mut s, NPPM_SHOWDOCSWITCHER, 1, lparam) };
+            assert_eq!(r, Some(1));
+        }
+        assert_eq!(
+            s.calls(),
+            [
+                "set_doc_switcher_shown(true)",
+                "set_doc_switcher_shown(false)"
+            ]
+        );
     }
 
     #[test]
     fn doc_switcher_disable_column_routes_args() {
         let mut s = MockServices::default();
-        let r = unsafe { dispatch_nppm(&mut s, NPPM_DOCSWITCHERDISABLECOLUMN, 2, 1) };
-        assert_eq!(r, Some(0));
-        assert_eq!(s.calls(), vec!["doc_switcher_disable_column(2,true)"]);
+        for (msg, lparam) in [
+            (NPPM_DOCSWITCHERDISABLECOLUMN, 1),
+            (NPPM_DOCLISTDISABLEPATHCOLUMN, 0),
+        ] {
+            assert_eq!(unsafe { dispatch_nppm(&mut s, msg, 7, lparam) }, Some(1));
+        }
+        assert_eq!(
+            s.calls(),
+            [
+                "doc_switcher_disable_column(0,true)",
+                "doc_switcher_disable_column(1,false)"
+            ]
+        );
     }
 
     // --- Line-number width mode ---

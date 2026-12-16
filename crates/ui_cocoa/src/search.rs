@@ -430,6 +430,7 @@ pub(crate) fn do_replace_all() {
     .unwrap_or(0);
     refresh_chrome();
     set_status(&format!("{n} replaced"));
+    crate::deliver_queued();
 }
 
 /// F3 / Find Next from the menu: repeat the last search forward.

@@ -100,13 +100,15 @@ pub(crate) fn show() {
 
     // A nested modal session services the GCD main-queue source, so it
     // takes the same freeze every other modal on this backend does.
-    let _freeze = crate::DrainFreeze::new();
+    let freeze = crate::DrainFreeze::new();
     let (alert, controls) = build_dialog(&entry, &transparency, scheme, mtm);
     // `NSAlertFirstButtonReturn` is 1000 — "Save & Close".
     if alert.runModal() != 1000 {
         return;
     }
     let new_styles = read_styles(&controls, &entry, scheme);
+    // Down before the delivery below, which it would hold off.
+    drop(freeze);
 
     with_state(|st| {
         let (shell, mut ui) = st.split();
@@ -119,6 +121,7 @@ pub(crate) fn show() {
         let active_lang = shell.active().map_or(codepp_core::lang::L_TEXT, |t| t.lang);
         codepp_shell::UiPlatform::apply_lang(&mut ui, active_lang);
     });
+    crate::deliver_queued();
 }
 
 /// Build the dialog and its controls.

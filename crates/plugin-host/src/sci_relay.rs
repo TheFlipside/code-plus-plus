@@ -178,8 +178,39 @@ thread_local! {
     /// How many of the deliveries under way run inside a notification the
     /// document raised: see [`document_is_notifying`].
     static DOCUMENT_NOTIFYING: Cell<u32> = const { Cell::new(0) };
+    /// How many [`ModificationsWithheld`] are alive.
+    static WITHHELD: Cell<u32> = const { Cell::new(0) };
     /// Set while [`flush`] is delivering the queue.
     static FLUSHING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While one is alive on this thread, no `SCN_MODIFIED` is passed on. For
+/// a Replace All, for which Notepad++ has sent its plugins none since
+/// 8.6.4 and one `NPPN_GLOBALMODIFIED` at the end instead (its header);
+/// `Shell` queues that one. The other notifications go on, the save
+/// point's among them, which is what sets this apart from
+/// [`codepp_editor::HostPlumbing`].
+#[must_use = "modifications are withheld only while it is alive"]
+pub struct ModificationsWithheld(core::marker::PhantomData<*const ()>);
+
+impl ModificationsWithheld {
+    /// Withhold them from here until it is dropped.
+    pub fn enter() -> Self {
+        WITHHELD.with(|n| n.set(n.get() + 1));
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl Drop for ModificationsWithheld {
+    fn drop(&mut self) {
+        WITHHELD.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
+
+/// Whether a [`ModificationsWithheld`] is alive on this thread.
+#[must_use]
+pub fn modifications_are_withheld() -> bool {
+    WITHHELD.with(Cell::get) > 0
 }
 
 /// Have the plugin at registry index `idx` told of Scintilla's
@@ -342,7 +373,9 @@ pub unsafe fn relay(
     }
     // SAFETY: as above; `SCNotification` is `Copy`.
     let mut copy = unsafe { *notification };
-    if code == SCN_MODIFIED && copy.modification_type & modified_mask() == 0 {
+    if code == SCN_MODIFIED
+        && (copy.modification_type & modified_mask() == 0 || modifications_are_withheld())
+    {
         return Relayed::No;
     }
     if let Some(hwnd) = hwnd_from {
@@ -920,6 +953,30 @@ mod tests {
         let order: Vec<(usize, isize)> = seen().iter().map(|s| (s.handler, s.position)).collect();
         assert_eq!(order, [(0, 1), (1, 1), (0, 9), (1, 9)]);
         assert!(!has_queued());
+    }
+
+    /// A Replace All's modifications are nobody's to hear, whether the
+    /// host is free or not, and nothing else it raises is held back.
+    #[test]
+    fn modifications_are_withheld_and_nothing_else_is() {
+        add_test_targets(&[handler_1]);
+        let edit = modified(0x2011, 1, b"x");
+        let left = note(SCN_SAVEPOINTLEFT, 2);
+        {
+            let _outer = ModificationsWithheld::enter();
+            drop(ModificationsWithheld::enter());
+            assert_eq!(unsafe { relay(&raw const edit, None, true) }, Relayed::No);
+            assert_eq!(unsafe { relay(&raw const edit, None, false) }, Relayed::No);
+            assert_eq!(
+                unsafe { relay(&raw const left, None, true) },
+                Relayed::Delivered
+            );
+        }
+        assert_eq!(
+            unsafe { relay(&raw const edit, None, true) },
+            Relayed::Delivered
+        );
+        assert_eq!(positions(), [2, 1]);
     }
 
     #[test]

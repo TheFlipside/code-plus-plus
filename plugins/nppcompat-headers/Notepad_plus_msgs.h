@@ -347,7 +347,9 @@ typedef struct sessionInfo_ {
  *     and a parent named while the host is laying out its dock
  *     panels is refused. */
 #define NPPM_CREATESCINTILLAHANDLE        (NPPMSG + 20)
-#define NPPM_DESTROYSCINTILLAHANDLE       (NPPMSG + 21)  /* deprecated upstream */
+/* v3: deprecated upstream. Returns TRUE and does nothing: destroy the
+ *     control yourself, or leave it to go at exit. */
+#define NPPM_DESTROYSCINTILLAHANDLE       (NPPMSG + 21)
 /* v3: number of User Defined Languages the host has loaded. A
  *     non-NULL lParam, an int*, receives the command their rows count
  *     from, Notepad++'s IDM_LANG_USER (46180): NPPM_MENUCOMMAND with
@@ -729,9 +731,13 @@ typedef struct CommunicationInfo_ {
  *     Move-to-other-view / Rename / Delete-from-disk entries),
  *     so this is currently a no-op returning FALSE. */
 #define NPPM_TRIGGERTABBARCONTEXTMENU     (NPPMSG + 49)
-/* v1: returns Code++'s self-reported version, encoded high-word major,
- *     low-word minor — chosen to be range-compatible with Notepad++ for
- *     plugin gating that does `if (NPPM_GETNPPVERSION() >= ...)`. */
+/* v1: the Notepad++ release whose messages Code++ answers, not Code++'s
+ *     own version: 8.9.9.1. High word the major number, low word the
+ *     others run together (991); wParam TRUE pads the low word with zeros
+ *     to three digits, so that versions compare with a plain <. It was
+ *     8.4.1 until Phase 5. A message can be answered for something
+ *     Code++ does not have, so ask for the thing itself where the header
+ *     has a message for that. */
 #define NPPM_GETNPPVERSION                (NPPMSG + 50)
 
 /* v2: hide or show the tab strip. wParam = BOOL (TRUE hides,
@@ -904,6 +910,12 @@ typedef struct CommunicationInfo_ {
  *     Same shape as `NPPM_ALLOCATECMDID`. Code++ pool: 25..=31
  *     (seven markers above the bookmark slot at 24). */
 #define NPPM_ALLOCATEMARKER               (NPPMSG + 82)
+/* v3: BOOL NPPM_ALLOCATEINDICATOR(int count, int* start)
+ *     Reserve `count` consecutive Scintilla indicator numbers, as
+ *     NPPM_ALLOCATEMARKER reserves markers. The pool is Notepad++'s, 9 to
+ *     20. FALSE when it does not hold that many, and *start is then left
+ *     as it was. */
+#define NPPM_ALLOCATEINDICATOR            (NPPMSG + 113)
 /* v1: name (GETLANGUAGENAME) or description (GETLANGUAGEDESC) of the
  *     lang-type id in wParam, written as a wide string through lParam;
  *     a NULL lParam asks only for the length. Both calls return the
@@ -916,11 +928,10 @@ typedef struct CommunicationInfo_ {
  *     id has an empty name. */
 #define NPPM_GETLANGUAGENAME              (NPPMSG + 83)
 #define NPPM_GETLANGUAGEDESC              (NPPMSG + 84)
-/* v3: show or hide the doc-switcher panel.
- *     wParam: BOOL (TRUE shows, FALSE hides).
- *     Returns: previous shown state.
- *     Code++ has no doc-switcher panel; the call is a no-op and
- *     always returns FALSE. */
+/* v3: BOOL NPPM_SHOWDOCSWITCHER(0, BOOL show)
+ *     Show or hide the document list (NPPM_SHOWDOCLIST upstream). Returns
+ *     TRUE. Code++ has no such panel: nothing happens, and
+ *     NPPM_ISDOCSWITCHERSHOWN goes on answering FALSE. */
 #define NPPM_SHOWDOCSWITCHER              (NPPMSG + 85)
 /* v3: BOOL — doc-switcher currently shown? Code++ has no panel,
  *     so this is permanently FALSE. */
@@ -934,10 +945,11 @@ typedef struct CommunicationInfo_ {
  *     shows one view, and its second is always hidden → always
  *     MAIN_VIEW. */
 #define NPPM_GETCURRENTVIEW               (NPPMSG + 88)
-/* v3: disable a column in the doc-switcher's listview.
- *     wParam: column index. lParam: BOOL disable flag.
- *     Code++ has no doc-switcher panel; the call is a no-op and
- *     always returns 0. */
+/* v3: BOOL NPPM_DOCSWITCHERDISABLECOLUMN(0, BOOL hide) and
+ *     BOOL NPPM_DOCLISTDISABLEPATHCOLUMN(0, BOOL hide)
+ *     Hide the document list's extension or path column. TRUE, and
+ *     nothing done: there is no such panel. */
+#define NPPM_DOCLISTDISABLEPATHCOLUMN     (NPPMSG + 102)
 #define NPPM_DOCSWITCHERDISABLECOLUMN     (NPPMSG + 89)
 /* v3: returns the editor's default foreground colour as a Win32
  *     `COLORREF` (`0x00BBGGRR`). Reads
@@ -1161,6 +1173,49 @@ typedef struct NppDarkModeColors_ {
  *     %APPDATA%\Notepad++ or its own folder holds its settings.
  *     Until Phase 5 Code++ did not handle it, and returned 0. */
 #define NPPM_GETNPPSETTINGSDIRPATH        (NPPMSG + 119)
+
+/* v3: int NPPM_GETCURRENTCMDLINE(size_t capacity, wchar_t* out)
+ *     The arguments Code++ was started with, on one line, without the
+ *     program's name. Returns the length without the NUL: ask with a NULL
+ *     `out`, allocate one more, ask again. 0, and nothing written, when
+ *     `capacity` is too small. */
+#define NPPM_GETCURRENTCMDLINE            (NPPMSG + 109)
+/* v3: void* NPPM_CREATELEXER(0, const wchar_t* name)
+ *     A new ILexer5* of the Lexilla Code++ is built with, for SCI_SETILEXER
+ *     on a Scintilla of the plugin's own, which takes it over and releases
+ *     it. NULL for a name Lexilla does not know. `name` is Lexilla's
+ *     ("cpp", "python"). */
+#define NPPM_CREATELEXER                  (NPPMSG + 110)
+/* v3: int NPPM_GETTABCOLORID(int view, int index)
+ *     The colour of a tab: 0 yellow, 1 green, 2 blue, 3 orange, 4 pink, -1
+ *     none or no such tab. view: MAIN_VIEW, SUB_VIEW or -1 for the one in
+ *     front; index: -1 for the tab in front. */
+#define NPPM_GETTABCOLORID                (NPPMSG + 114)
+/* v3: BOOL NPPM_SETUNTITLEDNAME(BufferID id, const wchar_t* name)
+ *     Name an untitled buffer's tab. id 0 or -1 is the current buffer
+ *     (upstream's header says -1, and 8.9.9.1 takes only 0). FALSE, and
+ *     nothing changed, for a buffer with a file, for a name that is empty
+ *     once trimmed, has more than 63 characters or holds one of
+ *     < > : " / \ | ? * or a tab, and for one a buffer has already, ASCII
+ *     case aside. NPPN_FILEBEFORERENAME and NPPN_FILERENAMED are sent
+ *     before it returns. */
+#define NPPM_SETUNTITLEDNAME              (NPPMSG + 115)
+/* v3: answers about things Code++ does not have, each what Notepad++
+ *     answers for having none:
+ *     - the file name of the host's translation, char*: 0, nothing
+ *       written;
+ *     - whether new lines are indented as the one before: FALSE;
+ *     - the macro status: 0, idle;
+ *     - auto-indentation of a language whose lexer a plugin brings: FALSE,
+ *       nothing written;
+ *     - which of Notepad++'s toolbar icon sets is shown: 4, its standard
+ *       icons, the one a fresh Notepad++ 8.9.9.1 answers. */
+#define NPPM_GETNATIVELANGFILENAME        (NPPMSG + 116)
+#define NPPM_ISAUTOINDENTON               (NPPMSG + 105)
+#define NPPM_GETCURRENTMACROSTATUS        (NPPMSG + 106)
+#define NPPM_GETEXTERNALLEXERAUTOINDENTMODE (NPPMSG + 103)
+#define NPPM_SETEXTERNALLEXERAUTOINDENTMODE (NPPMSG + 104)
+#define NPPM_GETTOOLBARICONSETCHOICE      (NPPMSG + 118)
 
 /*
  * RUNCOMMAND_USER family. Notepad++ split a handful of host-state-
@@ -1414,12 +1469,10 @@ typedef enum LangType_ {
 #define NPPN_FILEOPENED            (NPPN_FIRST + 4)
 /* v1: a file was closed. */
 #define NPPN_FILECLOSED            (NPPN_FIRST + 5)
-/* v2: fired before the host begins reading a file from disk.
- *     Code++'s notifications are queue-deferred — by the time the
- *     plugin runs, the load is already in flight — but the queue
- *     ordering matches "BEFORE_OPEN before FILEOPENED" which is
- *     the contract plugins gate on. Carries no buffer id (the tab
- *     hasn't been allocated yet); N++ uses the same convention. */
+/* v2: a file is being opened into the buffer nmhdr.idFrom, which
+ *     answers the file's path already. Delivered with the read on its way,
+ *     so nothing a handler does stops it. Followed by NPPN_FILEOPENED or
+ *     NPPN_FILELOADFAILED. Until Phase 5 idFrom was 0. */
 #define NPPN_FILEBEFOREOPEN        (NPPN_FIRST + 6)
 /* v2: a buffer is about to be saved; nmhdr.idFrom is its id. Pairs
  *     with NPPN_FILESAVED.
@@ -1448,6 +1501,8 @@ typedef enum LangType_ {
 /* v1: the active buffer's lang-type changed. */
 #define NPPN_LANGCHANGED           (NPPN_FIRST + 11)
 
+/* v3: the user saved the Style Configurator. nmhdr.idFrom is the current
+ *     buffer. Sent once the editor is drawn in the new styles. */
 #define NPPN_WORDSTYLESUPDATED     (NPPN_FIRST + 12)
 /* v3: a plugin's command-shortcut binding was changed.
  *     `nmhdr.idFrom` is the cmd id whose binding moved.
@@ -1459,20 +1514,26 @@ typedef enum LangType_ {
  *     their own bindings see "the user removed your
  *     shortcut" by matching cmd id + NULL hwndFrom. */
 #define NPPN_SHORTCUTREMAPPED      (NPPN_FIRST + 13)
+/* v3: a file is about to be read. Sent just before NPPN_FILEBEFOREOPEN,
+ *     with nmhdr.idFrom 0. */
 #define NPPN_FILEBEFORELOAD        (NPPN_FIRST + 14)
 /* v3: a previously-issued open did not complete successfully —
  *     load worker reported an error or the file was missing /
- *     unreadable. Pairs with `NPPN_FILEBEFOREOPEN` (every BEFORE
- *     gets exactly one of FILEOPENED / FILELOADFAILED). Carries
- *     a buffer id of 0 — the load failed before a tab id was
- *     assigned. */
+ *     unreadable. nmhdr.idFrom is 0: a buffer made for the open is
+ *     gone by then. Do not pair the notifications of an open by id:
+ *     an open that is refused sends this with no
+ *     NPPN_FILEBEFOREOPEN before it, and a file that arrives at a
+ *     buffer the user has typed into meanwhile opens in another,
+ *     which is the one NPPN_FILEOPENED names. */
 #define NPPN_FILELOADFAILED        (NPPN_FIRST + 15)
+/* Never sent: Code++ has no read-only buffers. */
 #define NPPN_READONLYCHANGED       (NPPN_FIRST + 16)
 /* v3: tab order changed via the user's drag-to-reorder gesture
  *     or via `NPPM_*` paths that route through `Shell::move_tab`.
  *     Plugins that maintain per-tab UI state can re-sync from
- *     `NPPM_GETOPENFILENAMES`. No per-tab id — N++'s ABI fires
- *     this as a global "the list shape changed" event.
+ *     `NPPM_GETOPENFILENAMES`. nmhdr.idFrom is the buffer whose tab
+ *     moved and nmhdr.hwndFrom, a number here and no handle, its new
+ *     position. Both were the host's own until Phase 5.
  *     No-op moves (drag-and-drop back to the same slot) are
  *     filtered out by the host — plugins only see real
  *     reorders. */
@@ -1495,14 +1556,27 @@ typedef enum LangType_ {
  *     progress, so the notification is informational only.
  *     Carries no buffer id; `nmhdr.idFrom` is 0. */
 #define NPPN_BEFORESHUTDOWN        (NPPN_FIRST + 19)
+/* Never sent: a quit of Code++ is not called off. */
 #define NPPN_CANCELSHUTDOWN        (NPPN_FIRST + 20)
+/* v3: an untitled buffer, nmhdr.idFrom, got another name, from the user
+ *     or from NPPM_SETUNTITLEDNAME. The two come together, so a handler of
+ *     the first is answered the new name already, where Notepad++'s is
+ *     answered the old one. Renaming a buffer that has a file is a Save As
+ *     in Code++ and is announced as one. A rename that is announced has
+ *     happened, so NPPN_FILERENAMECANCEL is never sent. */
 #define NPPN_FILEBEFORERENAME      (NPPN_FIRST + 21)
 #define NPPN_FILERENAMECANCEL      (NPPN_FIRST + 22)
 #define NPPN_FILERENAMED           (NPPN_FIRST + 23)
+/* v3: the user is having the file of the buffer nmhdr.idFrom moved to the
+ *     Recycle Bin. The first is sent once that is confirmed and before
+ *     anything is done; NPPN_FILEDELETED or NPPN_FILEDELETEFAILED follows.
+ *     If a handler of the first brings another tab to the front, nothing
+ *     is deleted. */
 #define NPPN_FILEBEFOREDELETE      (NPPN_FIRST + 24)
 #define NPPN_FILEDELETEFAILED      (NPPN_FIRST + 25)
-/* v3: a file open in a tab was deleted (or moved out from
- *     under us) externally — by another process, the OS file
+/* v3: the file the user had moved to the Recycle Bin is gone (above),
+ *     its tab closed. Or a file open in a tab was deleted (or moved out
+ *     from under us) externally — by another process, the OS file
  *     manager, a sync client, etc. Code++'s file watcher
  *     reports the `FileChange::Removed` event; the host queues
  *     this notification when the path matches a currently-open
@@ -1531,6 +1605,10 @@ typedef enum LangType_ {
 #define NPPN_DARKMODECHANGED       (NPPN_FIRST + 27)
 #define NPPN_CMDLINEPLUGINMSG      (NPPN_FIRST + 28)
 #define NPPN_EXTERNALLEXERBUFFER   (NPPN_FIRST + 29)
+/* v3: a Replace All, or a Replace in Files, changed an open buffer.
+ *     nmhdr.hwndFrom is the buffer's id, a number and no handle, and
+ *     nmhdr.idFrom is 0. No SCN_MODIFIED is sent for any of its
+ *     replacements, so a plugin that follows the text reads it again. */
 #define NPPN_GLOBALMODIFIED        (NPPN_FIRST + 30)
 
 #endif /* CODEPP_NPPCOMPAT_NOTEPAD_PLUS_MSGS_H */

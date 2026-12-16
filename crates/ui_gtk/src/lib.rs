@@ -1475,6 +1475,37 @@ mod gesture_delivery_guard {
         depth_one_position(body, needle).unwrap_or_else(|| panic!("{what}"))
     }
 
+    /// The plugins are told that a file is to be deleted once that is
+    /// confirmed, and can move the front, so it is looked at again after
+    /// them and before the file goes; and each way out from there tells
+    /// them how it went.
+    #[test]
+    fn a_file_deletion_is_announced_then_looked_at_again() {
+        let body: String = fn_body(&source(include_str!("menu.rs")), "on_move_to_recycle_bin")
+            .split_whitespace()
+            .collect();
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is gone"))
+        };
+        let gate =
+            at("if!with_state(|st|st.shell.front_is_still(id,&path)).unwrap_or(false){return;}");
+        let told = at("crate::plugin::deliver_sync(&announced);");
+        let again = at(
+            "if!with_state(|st|st.shell.front_is_still(id,&path)).unwrap_or(false){tracing::warn!",
+        );
+        let gone = at(".trash(gio::Cancellable::NONE)");
+        assert!(gate < told && told < again && again < gone);
+        assert_eq!(
+            body[told..]
+                .matches("deletion_done(id,false);return;")
+                .count(),
+            2
+        );
+        assert_eq!(body[told..].matches("return;").count(), 2);
+        assert!(body.ends_with("deletion_done(id,true);}"));
+    }
+
     #[test]
     fn a_switch_captures_the_outgoing_tab_then_goes_through_the_shells_rule() {
         let lib = source(include_str!("lib.rs"));

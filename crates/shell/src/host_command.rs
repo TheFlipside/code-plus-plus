@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(told.len(), 3);
         assert!(told
             .iter()
-            .all(|n| matches!(n, Notification::DocOrderChanged)));
+            .all(|n| matches!(n, Notification::DocOrderChanged { .. })));
     }
 
     /// As many commands nest as may, the next is refused, and each that

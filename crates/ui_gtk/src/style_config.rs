@@ -123,6 +123,7 @@ pub(crate) fn show(window: &gtk::Window) {
         let active_lang = shell.active().map_or(codepp_core::lang::L_TEXT, |t| t.lang);
         codepp_shell::UiPlatform::apply_lang(&mut ui, active_lang);
     });
+    crate::deliver_queued();
 }
 
 /// Populate `content` with the dialog's widgets — the theme/language/style
