@@ -399,12 +399,28 @@ pub const DMN_SWITCHOFF: u32 = 1050 + 5;
 /// in Notepad++. Same delivery as [`DMN_SWITCHIN`].
 pub const DMN_FLOATDROPPED: u32 = 1050 + 6;
 
+/// Notepad++'s menu command ids, for [`NPPM_MENUCOMMAND`].
+pub use codepp_plugin_host::idm;
+/// `WM_COMMAND`, with Notepad++'s menu command ids in [`idm`]: sent to the
+/// npp handle it runs the command it names before the send returns, as
+/// [`NPPM_MENUCOMMAND`] does, on every platform; and it is the message a
+/// `messageProc` is handed, the id in `wParam`, when a command id a plugin
+/// allocated with [`NPPM_ALLOCATECMDID`] is chosen.
+pub use codepp_plugin_host::WM_COMMAND;
 /// `WM_NOTIFY` — the message every `DMN_*` arrives on: at the panel's
 /// window procedure on Windows, at the plugin's own `messageProc`
 /// elsewhere, with the panel's `h_client` in `wParam` (see
 /// `codepp_plugin_host::WM_NOTIFY`). Re-exported so a plugin needn't
 /// pull in a Win32 binding crate just to name it.
 pub use codepp_plugin_host::WM_NOTIFY;
+
+/// `NPPM_ALLOCATECMDID(count, int*)`: reserve `count` command ids in a
+/// row, for a toolbar button or a control of the plugin's own. Choosing
+/// one brings `WM_COMMAND` to every plugin's `messageProc`.
+pub use codepp_plugin_host::dispatch::NPPM_ALLOCATECMDID;
+/// `NPPM_MENUCOMMAND(0, cmdID)`: run a menu command. See
+/// [`run_menu_command`].
+pub use codepp_plugin_host::dispatch::NPPM_MENUCOMMAND;
 
 /// `NPPM_SETMENUITEMCHECK(cmdID, BOOL)` — tick or untick one of the
 /// plugin's own menu items, by the `cmd_id` the host wrote into its
@@ -841,6 +857,18 @@ pub fn set_status(text: &str) {
             wide.as_ptr() as isize,
         );
     }
+}
+
+/// Run one of Notepad++'s menu commands, by its id in [`idm`], or the
+/// plugin's own by its `cmd_id`: `NPPM_MENUCOMMAND`. The command has run
+/// when this returns. An id the host has no command for does nothing.
+pub fn run_menu_command(id: i32) {
+    let npp = npp_handle();
+    if npp.is_null() {
+        return;
+    }
+    // SAFETY: the handle is the host's, and the message carries a number.
+    unsafe { SendMessageW(npp, NPPM_MENUCOMMAND, 0, id as isize) };
 }
 
 /// Tick or untick one of this plugin's own menu items —

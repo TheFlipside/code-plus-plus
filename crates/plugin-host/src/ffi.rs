@@ -544,6 +544,12 @@ pub const DOCKCONT_MAX: u32 = 4;
 /// identifier, as Win32's `WM_NOTIFY` carries.
 pub const WM_NOTIFY: u32 = 0x004E;
 
+/// Windows' `WM_COMMAND`: what a plugin's `messageProc` is handed when a
+/// command id it allocated (`NPPM_ALLOCATECMDID`) is chosen, with the id
+/// in `wParam`, and what a plugin may send the host to run one of
+/// Notepad++'s menu commands, on every platform.
+pub const WM_COMMAND: u32 = 0x0111;
+
 /// First DMN_* code: 1050, as upstream defines it. It was `0x1000`
 /// until this was measured, which made every `DMN_*` this host sent a
 /// number no plugin built against the upstream headers recognises.

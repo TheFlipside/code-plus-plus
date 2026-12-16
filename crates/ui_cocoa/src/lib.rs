@@ -42,6 +42,7 @@
 )]
 
 mod caret;
+mod command;
 mod delegate;
 mod dock;
 mod docmap;
@@ -81,6 +82,7 @@ use codepp_core::perf::Perf;
 use codepp_core::preferences::RecentFilesHistoryConfig;
 use codepp_core::session::WindowGeometry;
 use codepp_editor::EditorHandle;
+use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_scintilla_sys::scintilla_cocoa_new;
 use codepp_shell::{PendingDialog, SessionRestoreEntry, Shell, UiPlatform};
 use dispatch2::DispatchQueue;
@@ -91,9 +93,9 @@ use objc2::MainThreadOnly as _;
 use objc2::Message as _;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSApplicationActivationPolicy, NSAutoresizingMaskOptions,
-    NSColorSpace, NSControlSize, NSEvent, NSEventMask, NSEventModifierFlags, NSOpenPanel,
-    NSSavePanel, NSScreen, NSScroller, NSScrollerStyle, NSView, NSWindow, NSWindowStyleMask,
-    NSWindowTabbingMode,
+    NSColorSpace, NSControlSize, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSOpenPanel, NSSavePanel, NSScreen, NSScroller, NSScrollerStyle, NSView, NSWindow,
+    NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSURL};
 
@@ -477,10 +479,11 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), CocoaUiError
     // outlive it, which the binding below guarantees.
     let autosave = actions.start_autosave(mtm);
 
-    // The two keyDown monitors: the `--perf` latency probe and the
-    // always-on plugin-shortcut firing authority (§6.4). Both must be
-    // kept alive for the session; see `install_event_monitors`.
-    let (key_probe, plugin_shortcut_monitor) = install_event_monitors(&sci_view, &window);
+    // The event monitors: the `--perf` latency probe, the always-on
+    // plugin-shortcut firing authority (§6.4) and the input gate. All
+    // must be kept alive for the session; see `install_event_monitors`.
+    let (key_probe, plugin_shortcut_monitor, input_gate) =
+        install_event_monitors(&sci_view, &window);
 
     // Ordering the window front and activating happens in the
     // application delegate's `applicationDidFinishLaunching:`, **not**
@@ -524,6 +527,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), CocoaUiError
         autosave,
         key_probe,
         plugin_shortcut_monitor,
+        input_gate,
     );
 
     // Blocks until the user quits. Everything after this is unreachable
@@ -1143,19 +1147,75 @@ fn build_content(
 ///
 /// Returns the monitor, which the caller must keep alive; dropping it
 /// unregisters the observation.
-/// Install both keyDown monitors and return them for the caller to
-/// keep alive: the `--perf` latency probe (only when `--perf` is set)
-/// and the always-on plugin-shortcut firing monitor. Grouped so `run`
+/// Install the event monitors and return them for the caller to keep
+/// alive: the `--perf` latency probe (only when `--perf` is set), the
+/// always-on plugin-shortcut firing monitor and the input gate. Grouped so `run`
 /// wires event observation in one place.
 type EventMonitor = Option<Retained<objc2::runtime::AnyObject>>;
-fn install_event_monitors(sci_view: &NSView, window: &NSWindow) -> (EventMonitor, EventMonitor) {
+fn install_event_monitors(
+    sci_view: &NSView,
+    window: &NSWindow,
+) -> (EventMonitor, EventMonitor, EventMonitor) {
     // `None` when the state is somehow unreachable, which only costs a
     // measurement — never a failed startup.
     let key_probe = PERF
         .with(|p| p.borrow().clone())
         .and_then(|perf| install_key_probe(sci_view, window, &perf));
     let plugin_shortcut_monitor = install_plugin_shortcut_monitor(window);
-    (key_probe, plugin_shortcut_monitor)
+    (
+        key_probe,
+        plugin_shortcut_monitor,
+        install_input_gate(window),
+    )
+}
+
+/// Hold back the user's input to the host's own windows while a plugin
+/// runs a run loop inside a notification of Scintilla's document.
+///
+/// Such a notification is raised with the document at work, and bringing
+/// another tab to the front takes the document off the view, or frees it
+/// (`document_is_notifying`). A plugin that loops in there, to wait on a
+/// window of its own say, still has the host's tabs and panels on screen.
+/// So presses, releases and keys for those windows go no further; the
+/// plugin's window, and its panel docked in the host's, stay usable,
+/// since the loop may be waiting for them. The menu bar belongs to no
+/// window: `menu::validate` refuses its items, and the content view a
+/// drop.
+fn install_input_gate(window: &NSWindow) -> EventMonitor {
+    let window = window.retain();
+    let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+        // SAFETY: AppKit hands the monitor a live, autoreleased event for
+        // the duration of the call.
+        let event: &NSEvent = unsafe { event.as_ref() };
+        let held = document_is_notifying()
+            && at_callback_boundary("input_gate", false, || {
+                let Some(target) = MainThreadMarker::new().and_then(|mtm| event.window(mtm)) else {
+                    return false;
+                };
+                // A key is for the view with the focus; the menu bar's
+                // equivalents find nothing enabled.
+                let theirs = if event.r#type() == NSEventType::KeyDown {
+                    plugin::focus_is_in_plugin_panel(&target)
+                } else {
+                    plugin::is_over_plugin_panel(&target, event.locationInWindow())
+                };
+                plugin::is_host_window(&target, &window) && !theirs
+            });
+        if held {
+            std::ptr::null_mut()
+        } else {
+            std::ptr::from_ref::<NSEvent>(event).cast_mut()
+        }
+    });
+    let mask = NSEventMask::KeyDown
+        | NSEventMask::LeftMouseDown
+        | NSEventMask::LeftMouseUp
+        | NSEventMask::RightMouseDown
+        | NSEventMask::RightMouseUp
+        | NSEventMask::OtherMouseDown
+        | NSEventMask::OtherMouseUp;
+    // SAFETY: as for the monitors above.
+    unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) }
 }
 
 fn install_key_probe(
@@ -1874,6 +1934,21 @@ fn apply_startup_styles() {
     });
 }
 
+/// Call [`drain_shell`] once the document's notification it ran into may
+/// be over.
+fn drain_later() {
+    thread_local! {
+        static SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    }
+    if SCHEDULED.with(|scheduled| scheduled.replace(true)) {
+        return;
+    }
+    command::later(command::RETRY, || {
+        SCHEDULED.with(|scheduled| scheduled.set(false));
+        drain_shell();
+    });
+}
+
 /// Drain everything worker threads have produced, then resync chrome.
 ///
 /// Reached from the §5.4 wake, hopped onto the main thread by
@@ -1883,6 +1958,13 @@ pub(crate) fn drain_shell() {
     // is deferred, not dropped: the channels are unbounded and the
     // modal's caller flushes on release.
     if DrainFreeze::active() {
+        return;
+    }
+    // And put off while a plugin runs a run loop of its own inside a
+    // notification of Scintilla's document: a load that lands can take
+    // that document off the view (`document_is_notifying`).
+    if document_is_notifying() {
+        drain_later();
         return;
     }
     // And stopped for good once the quit has begun: a plugin's shutdown
@@ -2764,9 +2846,13 @@ pub(crate) fn eol_conversion_offered_by_tag(tag: isize) -> bool {
 /// `on_sci_notify` from inside the edit, while the borrow is held, where
 /// `with_state` declines it.
 pub(crate) fn convert_active_eol_by_tag(tag: isize) {
-    let Some(ending) = eol_conversion_target(tag) else {
-        return;
-    };
+    if let Some(ending) = eol_conversion_target(tag) {
+        convert_active_eol(ending);
+    }
+}
+
+/// [`convert_active_eol_by_tag`], for the kind itself.
+pub(crate) fn convert_active_eol(ending: codepp_core::Ending) {
     let converted = with_state(|st| {
         let (shell, mut ui) = st.split();
         shell.convert_active_eol(&mut ui, ending)
@@ -2812,6 +2898,11 @@ pub(crate) fn apply_encoding_by_tag(tag: isize) {
         // Tag 0 is the disabled ANSI row, which cannot be chosen.
         _ => return,
     };
+    apply_encoding(encoding);
+}
+
+/// [`apply_encoding_by_tag`], for the encoding itself.
+pub(crate) fn apply_encoding(encoding: codepp_core::Encoding) {
     if with_state(|st| st.shell.set_buffer_encoding(encoding)) == Some(true) {
         // `refresh_title` as well as the status bar, unlike
         // `ui_gtk::refresh_active_status`: on this backend the window
@@ -3293,8 +3384,12 @@ fn sync_window_geometry_to_shell() {
 /// A no-op once [`quit`] has begun: it has saved the session it pinned,
 /// and an autosave tick landing in a plugin's shutdown handler's nested
 /// run loop must not re-capture what the handler has changed since.
+///
+/// Nothing either while a plugin runs inside a notification of
+/// Scintilla's document, which the save would take off the view for a
+/// moment for each other modified tab. The next tick saves.
 pub(crate) fn save_session_now() {
-    if QUITTING.with(Cell::get) {
+    if QUITTING.with(Cell::get) || document_is_notifying() {
         return;
     }
     capture_ui_state_to_shell();
@@ -5280,6 +5375,108 @@ mod source_invariants {
         );
     }
 
+    /// What only a live run could see otherwise. A plugin's command is
+    /// declined off the main thread, waits while the state is borrowed,
+    /// and runs at once when it is not, so the plugin finds the new tab on
+    /// its next line. A run is counted, does nothing once the quit has
+    /// begun, and ends by delivering what it raised. A placement moved
+    /// compiles all the same.
+    #[test]
+    fn a_plugins_command_runs_at_once_where_the_state_is_free() {
+        let src = include_str!("command.rs");
+        let body =
+            |name: &str| -> String { code_only(&fn_body(src, name)).split_whitespace().collect() };
+        let answer = body("answer");
+        assert!(
+            answer.starts_with("{if!crate::plugin::on_main_thread(){return0;}"),
+            "{answer}"
+        );
+        assert!(
+            answer.ends_with("if!state_is_free()||in_notification{wait(id);return1;}run(id);1}"),
+            "{answer}"
+        );
+        let run = body("run");
+        assert!(
+            run.starts_with(
+                "{ifcrate::quitting(){return;}letSome(_under_way)=CommandUnderWay::enter()else{"
+            ),
+            "{run}"
+        );
+        assert!(
+            run.ends_with(
+                "crate::plugin::flush_sci_notifications();crate::present_deferred_dialogs();}"
+            ),
+            "{run}"
+        );
+        let waiting = body("run_waiting");
+        assert!(
+            waiting.ends_with(
+                "if!state_is_free()||document_is_notifying(){schedule();return;}foridinWAITING.take(){run(id);}}"
+            ),
+            "{waiting}"
+        );
+    }
+
+    /// What a run loop inside a notification of Scintilla's document could
+    /// hand the application, and the document it would take off the view:
+    /// the user's input to the host's windows, a menu item, a drop, what
+    /// the workers bring, the autosave and the quit. Each is held back
+    /// there. (Commands wait: the guard above.)
+    #[test]
+    fn nothing_can_switch_the_document_inside_its_notification() {
+        let squash = |s: &str| -> String { code_only(s).split_whitespace().collect::<String>() };
+        let lib = production_src();
+        let gate = squash(&fn_body(lib, "install_input_gate"));
+        assert!(
+            gate.contains("letheld=document_is_notifying()&&at_callback_boundary("),
+            "{gate}"
+        );
+        assert!(
+            gate.contains("ifheld{std::ptr::null_mut()}else{"),
+            "what is held is handed on: {gate}"
+        );
+        assert!(
+            squash(&fn_body(lib, "install_event_monitors")).contains("install_input_gate(window),")
+        );
+        let drain = squash(&fn_body(lib, "drain_shell"));
+        assert!(
+            drain.starts_with(
+                "{ifDrainFreeze::active(){return;}\
+                 ifdocument_is_notifying(){drain_later();return;}"
+            ),
+            "{drain}"
+        );
+        assert!(squash(&fn_body(lib, "save_session_now"))
+            .starts_with("{ifQUITTING.with(Cell::get)||document_is_notifying(){return;}"));
+        assert!(
+            squash(&fn_body(include_str!("menu.rs"), "validate")).starts_with(
+                "{ifcodepp_plugin_host::sci_relay::document_is_notifying(){returnfalse;}"
+            )
+        );
+        assert!(squash(&fn_body(
+            include_str!("dropview.rs"),
+            "perform_drag_operation"
+        ))
+        .contains("ifpaths.is_empty()||codepp_plugin_host::sci_relay::document_is_notifying(){"));
+        let command = include_str!("command.rs");
+        assert!(
+            squash(&fn_body(include_str!("delegate.rs"), "should_terminate")).starts_with(
+                "{ifcodepp_plugin_host::sci_relay::document_is_notifying(){\
+                 crate::command::exit_later();\
+                 returnNSApplicationTerminateReply::TerminateCancel;}"
+            )
+        );
+        assert!(squash(&fn_body(command, "carry_out")).contains("later(0.0,exit);"));
+        let again = squash(&fn_body(command, "exit_later"));
+        assert!(
+            again.contains(
+                "ifASKING.with(|a|a.replace(true)){return;}\
+                 later(RETRY,||{ASKING.with(|a|a.set(false));exit();});"
+            ),
+            "each quit that was put off asks again by itself: {again}"
+        );
+    }
+
     /// A plugin's `NPPM_SAVE*` message is answered before the dispatch
     /// takes the state, by `answer_plugin_save`: the save tells the plugins
     /// before it reads the buffer, and their handlers send messages that
@@ -5300,9 +5497,11 @@ mod source_invariants {
         assert!(
             squash(&code_only(&fn_body(plugin, "dispatch_nppm"))).starts_with(
                 "{ifletSome(message)=unsafe{codepp_plugin_host::plugin_save(msg,wparam,lparam)}{\
-                  returncrate::answer_plugin_save(message.save());}letrouted=with_state(|st|{"
+                  returncrate::answer_plugin_save(message.save());}\
+                  ifletSome(message)=codepp_plugin_host::plugin_command(msg,wparam,lparam){\
+                  returncrate::command::answer(message.id());}letrouted=with_state(|st|{"
             ),
-            "`dispatch_nppm` no longer asks for a plugin's save before it takes the state"
+            "`dispatch_nppm` no longer asks for a plugin's save, then its menu command, before it takes the state"
         );
         assert_eq!(
             squash(&code_only(&fn_body(production_src(), "answer_plugin_save"))),
@@ -8518,7 +8717,7 @@ let msg = \"found scintilla_cocoa_new() calls\";
             "validateMenuItem: no longer greys the rows from the shell"
         );
         let lib = code_only(production_src());
-        let body = fn_body(&lib, "convert_active_eol_by_tag");
+        let body = fn_body(&lib, "convert_active_eol");
         assert_eq!(
             body.matches("with_state(").count(),
             1,

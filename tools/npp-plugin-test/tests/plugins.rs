@@ -171,6 +171,20 @@ fn example_hello_loads_and_its_command_reaches_the_real_scintilla() {
     assert!(out.lines("declined: ").is_empty(), "{}", out.shown());
 }
 
+/// A plugin's command asks for one of Notepad++'s, which the harness has no
+/// counterpart of and records, and goes on.
+#[test]
+fn example_hello_asks_for_a_new_tab_and_writes_on() {
+    let Some(dll) = in_tree("example_hello") else {
+        return;
+    };
+    let args = ["--text", "", "--run", "New Tab With Hello"].map(OsStr::new);
+    let out = run(&[args[0], args[1], args[2], args[3], dll.as_os_str()]);
+    out.assert_pass();
+    assert!(out.has("request: menu command 41001"), "{}", out.shown());
+    assert!(out.has("buffer: \"Hello from plugin\""), "{}", out.shown());
+}
+
 /// Scintilla's own notifications reach a plugin's `beNotified`: with its
 /// "Close Brackets While Typing" ticked, example-hello answers the
 /// `SCN_CHARADDED` of a typed opening bracket with the closing one, by a

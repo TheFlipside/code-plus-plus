@@ -165,7 +165,7 @@ fn is_known_scintilla(hwnd: *mut c_void) -> bool {
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
 /// Whether the caller is on the thread that owns the GTK main loop.
-fn on_main_thread() -> bool {
+pub(crate) fn on_main_thread() -> bool {
     MAIN_THREAD.get() == Some(&std::thread::current().id())
 }
 
@@ -385,6 +385,11 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // it, which is `plugin_save`'s contract.
     if let Some(message) = unsafe { codepp_plugin_host::plugin_save(msg, wparam, lparam) } {
         return crate::menu::answer_plugin_save(message.save());
+    }
+    // A menu command is carried out here for the same reason, and before
+    // the plugin's `SendMessage` returns (`crate::command`).
+    if let Some(message) = codepp_plugin_host::plugin_command(msg, wparam, lparam) {
+        return crate::command::answer(message.id());
     }
     let routed = with_state(|st| {
         let handles = HostHandles {
@@ -1725,7 +1730,12 @@ pub(crate) fn add_toolbar_icon(
             .ok()
             .and_then(|labels| labels.get(&cmd_id).cloned())
     });
-    let Some(label) = label else {
+    // An id a plugin allocated has no menu item, and so no label.
+    let allocated = || {
+        (codepp_plugin_host::PLUGIN_ALLOC_CMD_BASE..codepp_plugin_host::PLUGIN_ALLOC_CMD_LIMIT)
+            .contains(&cmd_id)
+    };
+    let Some(label) = label.or_else(|| allocated().then(String::new)) else {
         tracing::warn!(
             cmd_id,
             "NPPM_ADDTOOLBARICON: refused: no loaded plugin publishes that command"
@@ -2770,7 +2780,7 @@ fn rebuild_menu(menu: &gtk::Menu, loading: bool) {
 /// `<plugins_config_dir>/disabled.txt` via `Shell::set_plugin_disabled`;
 /// the change takes effect on the next launch (Notepad++'s
 /// restart-required semantics), mirroring the Win32 Plugin Manager.
-fn show_plugin_manager() {
+pub(crate) fn show_plugin_manager() {
     let Some(window) = with_state(|st| st.window.clone()) else {
         return;
     };
@@ -2913,7 +2923,7 @@ fn append_admin_text_column(tree: &gtk::TreeView, title: &str, model_col: u32, w
 /// analogue of Win32's "Open Plugin Folder" (`ShellExecute` open on the
 /// folder). `create_dir_all` first so a click before any plugin has been
 /// staged still targets a valid path.
-fn open_plugin_folder() {
+pub(crate) fn open_plugin_folder() {
     let Some(window) = with_state(|st| st.window.clone()) else {
         return;
     };
@@ -2977,6 +2987,7 @@ pub(crate) fn on_plugin_command(cmd_id: i32) {
     }
     let cmd = with_state(|st| st.shell.lookup_plugin_command(cmd_id)).flatten();
     let Some(cmd) = cmd else {
+        tell_of_allocated_command(cmd_id);
         return;
     };
     if UNANNOUNCED.with(|unannounced| unannounced.borrow().contains(&cmd.owner())) {
@@ -2993,6 +3004,32 @@ pub(crate) fn on_plugin_command(cmd_id: i32) {
     crate::at_callback_boundary("plugin:command", (), || unsafe { cmd.run() });
     // A command may have edited the buffer, changed status, or queued
     // notifications; flush the wake pipeline.
+    crate::drain_shell();
+}
+
+/// Tell every plugin that the command `cmd_id`, one a plugin allocated with
+/// `NPPM_ALLOCATECMDID`, was chosen: from a toolbar button of the plugin's,
+/// or because a plugin asked for it. An id nobody allocated is nobody's.
+/// The plugins hear it at their `messageProc`, all of them, as in
+/// Notepad++, but those a stopped load pass left unannounced.
+fn tell_of_allocated_command(cmd_id: i32) {
+    let targets = with_state(|st| st.shell.allocated_command_targets(cmd_id)).unwrap_or_default();
+    if targets.is_empty() {
+        return;
+    }
+    for target in targets {
+        if crate::quitting() {
+            return;
+        }
+        if UNANNOUNCED.with(|unannounced| unannounced.borrow().contains(&target.owner())) {
+            continue;
+        }
+        // SAFETY: on the UI thread with nothing borrowed; the plugin's
+        // library stays mapped. The boundary is for the host's own code.
+        crate::at_callback_boundary("plugin:allocated_command", (), || unsafe {
+            target.send_command(cmd_id);
+        });
+    }
     crate::drain_shell();
 }
 

@@ -99,6 +99,7 @@ mod dlgtemplate;
 mod dock_panels;
 mod instance;
 mod menu_bar_plus;
+mod plugin_command;
 mod preferences;
 mod print;
 mod print_preview;
@@ -137,22 +138,7 @@ use codepp_editor::theme::{
     LIGHT,
 };
 use codepp_plugin_host::ffi::SCNotification;
-// The Notepad++ menu-command ids (IDM_*) plugins pass to
-// `NPPM_MENUCOMMAND` and `NPPM_SETMENUITEMCHECK`, the ones Code++ maps
-// onto a command of its own. They live in `codepp_plugin_host::idm`,
-// where `tools/npp-abi-check/check.py` compares each with Notepad++'s
-// own `menuCmdID.h`: until Phase 5 this crate kept copies of its own,
-// eleven of them wrong (DESIGN.md §7.4). A new mapping adds its
-// constant there.
-use codepp_plugin_host::idm::{
-    IDM_EDIT_COPY, IDM_EDIT_CUT, IDM_EDIT_DELETE, IDM_EDIT_PASTE, IDM_EDIT_REDO,
-    IDM_EDIT_SELECTALL, IDM_EDIT_UNDO, IDM_FILE_CLOSE, IDM_FILE_CLOSEALL, IDM_FILE_EXIT,
-    IDM_FILE_NEW, IDM_FILE_OPEN, IDM_FILE_PRINT, IDM_FILE_RELOAD, IDM_FILE_RENAME, IDM_FILE_SAVE,
-    IDM_FILE_SAVEALL, IDM_FILE_SAVEAS, IDM_FORMAT_ANSI, IDM_FORMAT_AS_UTF_8, IDM_FORMAT_UTF_16BE,
-    IDM_FORMAT_UTF_16LE, IDM_FORMAT_UTF_8, IDM_SEARCH_FIND, IDM_SEARCH_FINDINFILES,
-    IDM_SEARCH_FINDNEXT, IDM_SEARCH_GOTOLINE, IDM_SEARCH_REPLACE, IDM_VIEW_WRAP, IDM_VIEW_ZOOMIN,
-    IDM_VIEW_ZOOMOUT, IDM_VIEW_ZOOMRESTORE,
-};
+use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_plugin_host::{
     is_plugin_cmd_id, Notification, NppData, PluginAdminEntry, CODEPPMSG, CODEPPMSG_RANGE, NPPMSG,
     NPPMSG_RANGE, RUNCOMMAND_RANGE, RUNCOMMAND_USER,
@@ -277,14 +263,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_APP,
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
-    WM_ERASEBKGND, WM_HSCROLL, WM_INITDIALOG, WM_INITMENUPOPUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_STATICEDGE,
-    WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_GROUP, WS_HSCROLL, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    WM_ERASEBKGND, WM_HSCROLL, WM_INITDIALOG, WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
+    WS_EX_LAYERED, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_GROUP, WS_HSCROLL,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
 // --- Built-in menu command ids ----------------------------------------
@@ -2219,80 +2206,6 @@ struct Win32Ui {
     docmap_editor: EditorHandle,
 }
 
-/// The `WM_COMMAND` id a plugin means by `idm` in `NPPM_MENUCOMMAND`
-/// or `NPPM_SETMENUITEMCHECK`: a Notepad++ menu command mapped onto
-/// Code++'s own ([`map_npp_idm_to_local`]), a plugin's own command as
-/// it is, or `None` for anything else, which the caller drops.
-///
-/// **Anything else must be dropped, not passed on.** A plugin may name
-/// any number, and `main_wnd_proc`'s `WM_COMMAND` handler keys off only
-/// the low 16 bits of `wparam`. A Notepad++ id Code++ does not map, or
-/// a number past `u16::MAX`, would otherwise reach whatever Code++
-/// command or plugin command sits at that id: a plugin's command, for
-/// Notepad++'s auto-completion commands at 50000 to 50011 until Phase 5
-/// moved the plugin range above them, or Code++'s own `ID_FILE_SAVE`,
-/// 1000, for `65_536 + 1000`.
-fn npp_menu_target(idm: i32) -> Option<u32> {
-    if let Some(local) = map_npp_idm_to_local(idm) {
-        return Some(u32::from(local));
-    }
-    if is_plugin_cmd_id(idm) {
-        return u32::try_from(idm).ok();
-    }
-    None
-}
-
-/// Translate a Notepad++-ABI `IDM_*` command id into the Code++
-/// internal `ID_*` `WM_COMMAND` id that runs the equivalent action.
-/// Returns `None` for `IDM_*` values Code++ has no target for
-/// (e.g. Notepad++ features Code++ doesn't implement yet).
-///
-/// Plugin-allocated cmd ids (from `getFuncsArray` `FuncItem` entries
-/// or `NPPM_ALLOCATECMDID`) are **not** mapped — [`npp_menu_target`]
-/// detects those with `is_plugin_cmd_id` and passes them through
-/// untouched so a plugin's own menu items dispatch through the same
-/// route.
-fn map_npp_idm_to_local(idm: i32) -> Option<u16> {
-    match idm {
-        IDM_FILE_NEW => Some(ID_FILE_NEW),
-        IDM_FILE_OPEN => Some(ID_FILE_OPEN),
-        IDM_FILE_CLOSE => Some(ID_FILE_CLOSE),
-        IDM_FILE_CLOSEALL => Some(ID_FILE_CLOSE_ALL),
-        IDM_FILE_SAVE => Some(ID_FILE_SAVE),
-        IDM_FILE_SAVEALL => Some(ID_FILE_SAVE_ALL),
-        IDM_FILE_SAVEAS => Some(ID_FILE_SAVE_AS),
-        IDM_FILE_PRINT => Some(ID_FILE_PRINT),
-        IDM_FILE_EXIT => Some(ID_FILE_EXIT),
-        IDM_FILE_RELOAD => Some(ID_FILE_RELOAD),
-        IDM_FILE_RENAME => Some(ID_FILE_RENAME),
-        IDM_EDIT_CUT => Some(ID_EDIT_CUT),
-        IDM_EDIT_COPY => Some(ID_EDIT_COPY),
-        IDM_EDIT_UNDO => Some(ID_EDIT_UNDO),
-        IDM_EDIT_REDO => Some(ID_EDIT_REDO),
-        IDM_EDIT_PASTE => Some(ID_EDIT_PASTE),
-        IDM_EDIT_DELETE => Some(ID_EDIT_DELETE),
-        IDM_EDIT_SELECTALL => Some(ID_EDIT_SELECTALL),
-        IDM_SEARCH_FIND => Some(ID_SEARCH_FIND),
-        IDM_SEARCH_FINDNEXT => Some(ID_SEARCH_FINDNEXT),
-        IDM_SEARCH_REPLACE => Some(ID_SEARCH_REPLACE),
-        IDM_SEARCH_GOTOLINE => Some(ID_SEARCH_GOTOLINE),
-        IDM_SEARCH_FINDINFILES => Some(ID_SEARCH_FINDINFILES),
-        IDM_VIEW_ZOOMIN => Some(ID_VIEW_ZOOMIN),
-        IDM_VIEW_ZOOMOUT => Some(ID_VIEW_ZOOMOUT),
-        IDM_VIEW_ZOOMRESTORE => Some(ID_VIEW_ZOOMRESET),
-        IDM_VIEW_WRAP => Some(ID_VIEW_WORDWRAP),
-        IDM_FORMAT_ANSI => Some(ID_ENCODING_ANSI),
-        // Notepad++'s names mislead: its `IDM_FORMAT_UTF_8` is UTF-8 with
-        // the byte-order mark and `IDM_FORMAT_AS_UTF_8` without. Until
-        // Phase 5 these two were paired the other way round.
-        IDM_FORMAT_UTF_8 => Some(ID_ENCODING_UTF8_BOM),
-        IDM_FORMAT_AS_UTF_8 => Some(ID_ENCODING_UTF8),
-        IDM_FORMAT_UTF_16LE => Some(ID_ENCODING_UTF16_LE),
-        IDM_FORMAT_UTF_16BE => Some(ID_ENCODING_UTF16_BE),
-        _ => None,
-    }
-}
-
 impl UiPlatform for Win32Ui {
     fn activate_tab(&mut self, _idx: usize, scintilla_doc: isize) -> isize {
         // Resolve the document pointer. A zero `scintilla_doc` is
@@ -4104,50 +4017,8 @@ impl UiPlatform for Win32Ui {
     }
 
     #[cfg(target_os = "windows")]
-    fn dispatch_npp_menu_command(&mut self, idm: i32) -> bool {
-        // A Notepad++ command maps onto Code++'s own, and a plugin's
-        // command — already installed as an item in the plugin's own
-        // submenu — dispatches as it is. Every other id is logged and
-        // dropped; `npp_menu_target` says why.
-        let Some(target) = npp_menu_target(idm) else {
-            tracing::trace!(idm, "NPPM_MENUCOMMAND: no target for idm");
-            return false;
-        };
-        // Post rather than send: this method runs inside
-        // `dispatch_plugin_message`, which holds `&mut Shell` +
-        // `&mut Win32Ui` borrows. A synchronous `SendMessageW`
-        // would re-enter `main_wnd_proc` on this thread and hit
-        // `PluginCallGuard`'s re-borrow refusal (or worse, land
-        // in a WM_COMMAND handler that expects those borrows to
-        // be free). PostMessage defers the dispatch to the next
-        // pump iteration.
-        //
-        // SAFETY: `self.tab_hwnd`'s parent is the main window,
-        // owned by `WindowState` which outlives every `Win32Ui`
-        // instance. `PostMessageW` only enqueues; no wnd_proc
-        // reentry happens synchronously.
-        unsafe {
-            let Ok(main_hwnd) = GetParent(self.tab_hwnd) else {
-                tracing::warn!("NPPM_MENUCOMMAND: no parent HWND on tab strip");
-                return false;
-            };
-            let _ = PostMessageW(
-                Some(main_hwnd),
-                WM_COMMAND,
-                WPARAM(target as usize),
-                LPARAM(0),
-            );
-        }
-        true
-    }
-
-    #[cfg(target_os = "windows")]
     fn set_npp_menu_item_check(&mut self, idm: i32, checked: bool) -> bool {
-        // The same decoding as `dispatch_npp_menu_command`, and the
-        // same refusal: `CheckMenuItem` does not truncate an id, but
-        // marking the item of whatever command sits at an id the
-        // plugin did not mean is as wrong as running it.
-        let Some(target) = npp_menu_target(idm) else {
+        let Some(target) = plugin_command::menu_item(idm) else {
             tracing::trace!(idm, "NPPM_SETMENUITEMCHECK: no target for idm");
             return false;
         };
@@ -4982,8 +4853,10 @@ unsafe fn save_announced(
 /// macOS decline every message sent from inside a dispatch.
 ///
 /// This is bug containment for saves, which run every plugin's handlers
-/// (DESIGN.md §6.5). Any other message such code sends this window still
-/// takes the state a second time, as it always has.
+/// (DESIGN.md §6.5). A command such code sends this window, or a click in a
+/// loop it runs, waits until the dispatch has ended
+/// ([`plugin_command::route`]). Any other message still takes the state a
+/// second time, as it always has.
 struct NppmDispatchUnderWay(());
 
 thread_local! {
@@ -5005,6 +4878,9 @@ impl NppmDispatchUnderWay {
 impl Drop for NppmDispatchUnderWay {
     fn drop(&mut self) {
         NPPM_DISPATCHES_UNDER_WAY.with(|n| n.set(n.get().saturating_sub(1)));
+        // The state is free again once the outermost has ended, so the
+        // commands that waited for it go to the window's queue.
+        plugin_command::post_deferred();
     }
 }
 
@@ -16370,6 +16246,13 @@ impl Drop for ScintillaRedrawGuard {
 /// and reset the dock state so the next set of results lands in a
 /// clean listview.
 unsafe fn start_fif_from_snapshot(dlg: HWND, state: &mut FindReplaceState, snap: FifSnapshot) {
+    // A replacement goes through the open buffers here, showing each one's
+    // document in the editor for a moment. Not from a message loop a
+    // plugin runs inside a notification of the document's own.
+    if document_is_notifying() {
+        unsafe { set_error_status(state, "Find in Files: the editor is busy, try again") };
+        return;
+    }
     let mut walk_opts = codepp_core::FifWalkOpts::default();
     walk_opts.recurse = snap.recurse;
     walk_opts.walk_hidden_dirs = snap.hidden_folders;
@@ -20369,6 +20252,10 @@ extern "system" fn workspace_panel_wnd_proc(
                     }
                     // Return 0 = allow the expand/collapse to proceed.
                     // Non-zero would suppress it (which we never want).
+                    return LRESULT(0);
+                }
+                // Either can bring another tab to the front.
+                if matches!(nmhdr.code, NM_DBLCLK | NM_RCLICK) && document_is_notifying() {
                     return LRESULT(0);
                 }
                 if nmhdr.code == NM_DBLCLK {
@@ -24574,14 +24461,16 @@ impl Drop for StartupRestore {
 /// Nothing once the quit has begun: [`quit`] has captured what is saved
 /// and the window's `WM_DESTROY` saves it. A tick reaching here before
 /// that — a shutdown handler's own loop dispatching the timer — would
-/// capture again.
+/// capture again. Nothing either while a plugin runs inside a
+/// notification of Scintilla's document, whose document the pass would
+/// take off the view for a moment; the next tick saves.
 ///
 /// # Safety
 ///
 /// `hwnd` must be the main window. UI thread only, with no `WindowState`
 /// borrow held.
 unsafe fn save_session_now(hwnd: HWND) {
-    if quitting() {
+    if quitting() || document_is_notifying() {
         return;
     }
     // Each borrow ends with its statement: the `sync_*` captures take
@@ -25385,6 +25274,24 @@ extern "system" fn tab_subclass_proc(
             // state and leaves the strip to the theme.
             WM_ERASEBKGND if dark_chrome::is_dark() => dark_chrome::erase(hwnd, wparam),
             WM_PAINT if dark_chrome::is_dark() && paint_tab_strip_dark(hwnd) => LRESULT(0),
+            // Input in a message loop a plugin runs inside a notification
+            // of Scintilla's document. A press, a key or a right click can
+            // bring another tab to the front, and so can the release of an
+            // earlier press on a close X, which is disarmed.
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONUP | WM_KEYDOWN
+                if document_is_notifying() =>
+            {
+                if msg == WM_LBUTTONUP {
+                    let parent = GetParent(hwnd).unwrap_or_default();
+                    if let Some(state) = state_from_hwnd(parent) {
+                        state.tab_close_armed = None;
+                        state.tab_pin_armed = None;
+                        state.tab_drag = None;
+                    }
+                    let _ = ReleaseCapture();
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN => {
                 let x = i32::from((lparam.0 & 0xFFFF) as i16);
                 let y = i32::from(((lparam.0 >> 16) & 0xFFFF) as i16);
@@ -27134,6 +27041,11 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 instance::on_forwarded(hwnd);
                 LRESULT(0)
             }
+            WM_DROPFILES if document_is_notifying() => {
+                // Refused: an open can bring another tab to the front.
+                DragFinish(HDROP(wparam.0 as *mut c_void));
+                LRESULT(0)
+            }
             WM_DROPFILES => {
                 // Dragging files onto an untouched "new 1" replaces it
                 // rather than piling up alongside — the same rule File
@@ -27158,7 +27070,14 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 LRESULT(0)
             }
             WM_COMMAND => {
-                let cmd_u16 = (wparam.0 & 0xFFFF) as u16;
+                // One of Notepad++'s menu command ids becomes Code++'s
+                // own here, and an id a plugin allocated goes to the
+                // plugins (`plugin_command`). What is held is released
+                // once the command is done.
+                let Some((cmd_u16, _under_way)) = plugin_command::route(hwnd, wparam, lparam)
+                else {
+                    return LRESULT(0);
+                };
                 let cmd_i32 = i32::from(cmd_u16);
                 match cmd_u16 {
                     ID_FILE_SAVE => {
@@ -27874,14 +27793,28 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // UX-only, not a security boundary. Same
                         // rationale documented on
                         // `ID_FILE_OPEN_IN_DEFAULT_VIEWER`.
-                        let path: Option<PathBuf> = state_from_hwnd(hwnd)
-                            .and_then(|state| state.shell.active().and_then(|t| t.path.clone()));
-                        let Some(path) = path else {
+                        let asked: Option<(i32, PathBuf)> =
+                            state_from_hwnd(hwnd).and_then(|state| {
+                                let tab = state.shell.active()?;
+                                Some((tab.id, tab.path.clone()?))
+                            });
+                        let Some((asked_id, path)) = asked else {
                             return LRESULT(0);
                         };
                         let prompt = move_to_recycle_bin_prompt_for(&path);
                         let confirmed = show_ok_cancel_dialog(hwnd, "Delete file", &prompt);
                         if !confirmed {
+                            return LRESULT(0);
+                        }
+                        // A plugin's timer can bring another tab to the
+                        // front while the question is up. What follows
+                        // discards the edits of the tab in front, so only
+                        // if that is the one asked about, as on GTK.
+                        if !active_tab_is(hwnd, asked_id) {
+                            tracing::warn!(
+                                asked_id,
+                                "the tab in front changed while asking to delete a file; nothing done"
+                            );
                             return LRESULT(0);
                         }
                         // Force the buffer to clean state so the
@@ -28029,11 +27962,10 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         ensure_one_tab(hwnd);
                     }
                     ID_FILE_EXIT => {
-                        // The same request as the window's close. A
-                        // plugin's `NPPM_MENUCOMMAND(IDM_FILE_EXIT)` is
-                        // posted (`dispatch_npp_menu_command`), so it
-                        // arrives from a message pump, which may be a
-                        // loop of the plugin's own.
+                        // The same request as the window's close, and
+                        // like it only a request: a plugin's
+                        // `NPPM_MENUCOMMAND(IDM_FILE_EXIT)` arrives here
+                        // from inside the plugin's own call.
                         request_quit(hwnd);
                     }
                     // Edit menu — every entry is a single Scintilla
@@ -29230,6 +29162,15 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 // contract.
                 if let Some(message) = codepp_plugin_host::plugin_save(m, wparam.0, lparam.0) {
                     LRESULT(answer_plugin_save(hwnd, message.save()))
+                } else if let Some(message) =
+                    codepp_plugin_host::plugin_command(m, wparam.0, lparam.0)
+                {
+                    // A menu command runs here too, before the dispatch
+                    // takes the state, and before the plugin's
+                    // `SendMessage` returns. Notepad++ answers TRUE
+                    // whatever the id.
+                    plugin_command::run_menu_command(hwnd, message.id());
+                    LRESULT(1)
                 } else if let Some(state) = state_from_hwnd(hwnd) {
                     // Snapshot the active tab before dispatch so
                     // we can detect plugin-driven flips
@@ -29430,7 +29371,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         ..=codepp_plugin_host::sci_relay::SCN_LAST)
                         .contains(&nmhdr.code)
                     {
-                        sci_relay::relay(lparam.0 as *const SCNotification);
+                        sci_relay::relay(hwnd, lparam.0 as *const SCNotification);
                     }
                     // Toolbar background custom-draw. The default
                     // `ToolbarWindow32` UxTheme paints a system-
@@ -29819,7 +29760,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 }
                             }
                         }
-                    } else if nmhdr.code == NM_DBLCLK {
+                    } else if nmhdr.code == NM_DBLCLK && !document_is_notifying() {
                         // Source-filter on the FIF listview so we
                         // don't poach double-clicks meant for the
                         // tab strip or any future listview.
@@ -30571,193 +30512,10 @@ mod colour_helpers_tests {
 
 #[cfg(test)]
 mod idm_mapping_tests {
-    use codepp_plugin_host::idm::{
-        IDM_EDIT_AUTOCOMPLETE, IDM_EDIT_FUNCCALLTIP_NEXT, IDM_FILE_PRINTNOW,
-        IDM_VIEW_GOTO_ANOTHER_VIEW,
-    };
-    use codepp_plugin_host::{
-        PLUGIN_ALLOC_CMD_BASE, PLUGIN_ALLOC_CMD_LIMIT, PLUGIN_CMD_ID_BASE, PLUGIN_CMD_ID_LIMIT,
-    };
+    use codepp_plugin_host::idm::{IDM_FILE_PRINTNOW, IDM_VIEW_GOTO_ANOTHER_VIEW};
+    use codepp_plugin_host::PLUGIN_CMD_ID_BASE;
 
-    use super::{
-        map_npp_idm_to_local, npp_menu_target, IDM_EDIT_COPY, IDM_EDIT_CUT, IDM_EDIT_DELETE,
-        IDM_EDIT_PASTE, IDM_EDIT_REDO, IDM_EDIT_SELECTALL, IDM_EDIT_UNDO, IDM_FILE_CLOSE,
-        IDM_FILE_CLOSEALL, IDM_FILE_EXIT, IDM_FILE_NEW, IDM_FILE_OPEN, IDM_FILE_PRINT,
-        IDM_FILE_RELOAD, IDM_FILE_RENAME, IDM_FILE_SAVE, IDM_FILE_SAVEALL, IDM_FILE_SAVEAS,
-        IDM_FORMAT_ANSI, IDM_FORMAT_AS_UTF_8, IDM_FORMAT_UTF_16BE, IDM_FORMAT_UTF_16LE,
-        IDM_FORMAT_UTF_8, IDM_SEARCH_FIND, IDM_SEARCH_FINDINFILES, IDM_SEARCH_FINDNEXT,
-        IDM_SEARCH_GOTOLINE, IDM_SEARCH_REPLACE, IDM_VIEW_WRAP, IDM_VIEW_ZOOMIN, IDM_VIEW_ZOOMOUT,
-        IDM_VIEW_ZOOMRESTORE, ID_EDIT_COPY, ID_EDIT_CUT, ID_EDIT_DELETE, ID_EDIT_PASTE,
-        ID_EDIT_REDO, ID_EDIT_SELECTALL, ID_EDIT_UNDO, ID_ENCODING_ANSI, ID_ENCODING_UTF16_BE,
-        ID_ENCODING_UTF16_LE, ID_ENCODING_UTF8, ID_ENCODING_UTF8_BOM, ID_FILE_CLOSE,
-        ID_FILE_CLOSE_ALL, ID_FILE_EXIT, ID_FILE_NEW, ID_FILE_OPEN, ID_FILE_PRINT, ID_FILE_RELOAD,
-        ID_FILE_RENAME, ID_FILE_SAVE, ID_FILE_SAVE_ALL, ID_FILE_SAVE_AS,
-        ID_PLUGIN_SHORTCUT_SHIM_END, ID_SEARCH_FIND, ID_SEARCH_FINDINFILES, ID_SEARCH_FINDNEXT,
-        ID_SEARCH_GOTOLINE, ID_SEARCH_REPLACE, ID_VIEW_WORDWRAP, ID_VIEW_ZOOMIN, ID_VIEW_ZOOMOUT,
-        ID_VIEW_ZOOMRESET,
-    };
-
-    /// Every entry in the File / Edit / Search / View / Format
-    /// sections we care about maps to the equivalent Code++ `ID_*`
-    /// that runs the same action. If a mapping regresses, this
-    /// test surfaces it before the plugin ABI does.
-    #[test]
-    fn every_wired_idm_maps_to_expected_local_id() {
-        // File.
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_NEW), Some(ID_FILE_NEW));
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_OPEN), Some(ID_FILE_OPEN));
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_CLOSE), Some(ID_FILE_CLOSE));
-        assert_eq!(
-            map_npp_idm_to_local(IDM_FILE_CLOSEALL),
-            Some(ID_FILE_CLOSE_ALL)
-        );
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_SAVE), Some(ID_FILE_SAVE));
-        assert_eq!(
-            map_npp_idm_to_local(IDM_FILE_SAVEALL),
-            Some(ID_FILE_SAVE_ALL)
-        );
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_SAVEAS), Some(ID_FILE_SAVE_AS));
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_PRINT), Some(ID_FILE_PRINT));
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_EXIT), Some(ID_FILE_EXIT));
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_RELOAD), Some(ID_FILE_RELOAD));
-        assert_eq!(map_npp_idm_to_local(IDM_FILE_RENAME), Some(ID_FILE_RENAME));
-        // Edit.
-        assert_eq!(map_npp_idm_to_local(IDM_EDIT_CUT), Some(ID_EDIT_CUT));
-        assert_eq!(map_npp_idm_to_local(IDM_EDIT_COPY), Some(ID_EDIT_COPY));
-        assert_eq!(map_npp_idm_to_local(IDM_EDIT_UNDO), Some(ID_EDIT_UNDO));
-        assert_eq!(map_npp_idm_to_local(IDM_EDIT_REDO), Some(ID_EDIT_REDO));
-        assert_eq!(map_npp_idm_to_local(IDM_EDIT_PASTE), Some(ID_EDIT_PASTE));
-        assert_eq!(map_npp_idm_to_local(IDM_EDIT_DELETE), Some(ID_EDIT_DELETE));
-        assert_eq!(
-            map_npp_idm_to_local(IDM_EDIT_SELECTALL),
-            Some(ID_EDIT_SELECTALL)
-        );
-        // Search.
-        assert_eq!(map_npp_idm_to_local(IDM_SEARCH_FIND), Some(ID_SEARCH_FIND));
-        assert_eq!(
-            map_npp_idm_to_local(IDM_SEARCH_FINDNEXT),
-            Some(ID_SEARCH_FINDNEXT)
-        );
-        assert_eq!(
-            map_npp_idm_to_local(IDM_SEARCH_REPLACE),
-            Some(ID_SEARCH_REPLACE)
-        );
-        assert_eq!(
-            map_npp_idm_to_local(IDM_SEARCH_GOTOLINE),
-            Some(ID_SEARCH_GOTOLINE)
-        );
-        assert_eq!(
-            map_npp_idm_to_local(IDM_SEARCH_FINDINFILES),
-            Some(ID_SEARCH_FINDINFILES)
-        );
-        // View.
-        assert_eq!(map_npp_idm_to_local(IDM_VIEW_ZOOMIN), Some(ID_VIEW_ZOOMIN));
-        assert_eq!(
-            map_npp_idm_to_local(IDM_VIEW_ZOOMOUT),
-            Some(ID_VIEW_ZOOMOUT)
-        );
-        // IDM_VIEW_ZOOMRESTORE has an intentional name difference
-        // from ID_VIEW_ZOOMRESET — verify the cross-name mapping.
-        assert_eq!(
-            map_npp_idm_to_local(IDM_VIEW_ZOOMRESTORE),
-            Some(ID_VIEW_ZOOMRESET)
-        );
-        assert_eq!(map_npp_idm_to_local(IDM_VIEW_WRAP), Some(ID_VIEW_WORDWRAP));
-        // Format / encoding — Notepad++'s `IDM_FORMAT_UTF_8` is UTF-8
-        // with the byte-order mark and `IDM_FORMAT_AS_UTF_8` without,
-        // whatever the names suggest; the cross-name pairing is the
-        // load-bearing part.
-        assert_eq!(
-            map_npp_idm_to_local(IDM_FORMAT_ANSI),
-            Some(ID_ENCODING_ANSI)
-        );
-        assert_eq!(
-            map_npp_idm_to_local(IDM_FORMAT_UTF_8),
-            Some(ID_ENCODING_UTF8_BOM)
-        );
-        assert_eq!(
-            map_npp_idm_to_local(IDM_FORMAT_AS_UTF_8),
-            Some(ID_ENCODING_UTF8)
-        );
-        assert_eq!(
-            map_npp_idm_to_local(IDM_FORMAT_UTF_16LE),
-            Some(ID_ENCODING_UTF16_LE)
-        );
-        assert_eq!(
-            map_npp_idm_to_local(IDM_FORMAT_UTF_16BE),
-            Some(ID_ENCODING_UTF16_BE)
-        );
-    }
-
-    /// Unmapped IDM_* values (Notepad++ features Code++ doesn't
-    /// implement yet — session save/load, macro record, etc.) must
-    /// return `None` so the caller can log-and-drop instead of
-    /// falling through into an unrelated Code++ command.
-    #[test]
-    fn unmapped_idm_returns_none() {
-        // Unmapped IDM_* — Notepad++'s Language, About, Settings, Tools
-        // and Run section bases have no mapped children.
-        for base in [46_000, 47_000, 48_000, 48_500, 49_000] {
-            assert_eq!(map_npp_idm_to_local(base), None, "{base}");
-        }
-        // Middle of the IDM_FILE range that's not a wired command
-        // (IDM_FILE_LOADSESSION == 41012).
-        assert_eq!(map_npp_idm_to_local(41012), None);
-        // The numbers this crate used before Phase 5 for Print, Find in
-        // Files and Encode in ANSI, which are Notepad++'s Close All to
-        // the Left, Go to Matching Brace and Convert EOL to Windows.
-        for old in [41_009, 43_009, 45_001] {
-            assert_eq!(map_npp_idm_to_local(old), None, "{old}");
-        }
-        // Notepad++'s auto-completion commands, which Code++ has no
-        // command for.
-        assert_eq!(map_npp_idm_to_local(IDM_EDIT_AUTOCOMPLETE), None);
-        // Plugin-cmd space is intentionally NOT in the mapping —
-        // the dispatcher passes those through untouched.
-        assert_eq!(map_npp_idm_to_local(PLUGIN_CMD_ID_BASE), None);
-        assert_eq!(map_npp_idm_to_local(PLUGIN_CMD_ID_BASE + 100), None);
-        // Negative / zero — plugin bug or garbage; must be dropped.
-        assert_eq!(map_npp_idm_to_local(0), None);
-        assert_eq!(map_npp_idm_to_local(-1), None);
-    }
-
-    /// What a plugin's `NPPM_MENUCOMMAND` or `NPPM_SETMENUITEMCHECK`
-    /// reaches: a mapped Notepad++ command reaches Code++'s, a plugin's
-    /// command reaches itself, and every other id reaches nothing.
-    /// Notepad++'s auto-completion commands above all, which until
-    /// Phase 5 sat inside the plugin range and ran a plugin's command
-    /// (DESIGN.md §7.4), and an id whose low 16 bits are one of Code++'s
-    /// own, which `main_wnd_proc`'s `WM_COMMAND` would run.
-    #[test]
-    fn a_menu_command_reaches_only_what_the_plugin_meant() {
-        assert_eq!(npp_menu_target(IDM_FILE_NEW), Some(u32::from(ID_FILE_NEW)));
-        for plugin in [
-            PLUGIN_CMD_ID_BASE,
-            PLUGIN_CMD_ID_LIMIT - 1,
-            PLUGIN_ALLOC_CMD_BASE,
-            PLUGIN_ALLOC_CMD_LIMIT - 1,
-        ] {
-            assert_eq!(
-                npp_menu_target(plugin),
-                u32::try_from(plugin).ok(),
-                "{plugin}"
-            );
-        }
-        for other in [
-            IDM_EDIT_AUTOCOMPLETE,
-            IDM_EDIT_FUNCCALLTIP_NEXT,
-            // Notepad++'s first Scintilla key command.
-            PLUGIN_CMD_ID_LIMIT,
-            PLUGIN_CMD_ID_BASE - 1,
-            PLUGIN_ALLOC_CMD_LIMIT,
-            65_536 + i32::from(super::ID_FILE_SAVE),
-            0,
-            -1,
-            i32::MAX,
-        ] {
-            assert_eq!(npp_menu_target(other), None, "{other}");
-        }
-    }
+    use super::ID_PLUGIN_SHORTCUT_SHIM_END;
 
     /// Every command id of Code++'s own, the highest being the end of
     /// the shortcut shims, sits below the plugin range, so a number
@@ -31358,14 +31116,15 @@ mod idm_mapping_tests {
         }
     }
 
-    /// The Notepad++ ids come from `codepp_plugin_host::idm`, which the
-    /// ABI checker compares with Notepad++'s `menuCmdID.h`, and this
+    /// The Notepad++ ids are read by `codepp_shell::host_command`, from
+    /// `codepp_plugin_host::idm`, which the ABI checker compares with
+    /// Notepad++'s `menuCmdID.h`, and this
     /// crate keeps no copy of its own, in any of its source files. A
     /// private copy, which nothing compared with anything, is how eleven
     /// of them came to be wrong (DESIGN.md §7.4).
     #[test]
     fn the_notepad_plus_plus_ids_come_from_plugin_host() {
-        use super::plugin_reentry_guards::{code_only, production_src};
+        use super::plugin_reentry_guards::code_only;
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut scanned = 0;
         for entry in std::fs::read_dir(&src_dir).expect("ui_win32's src directory") {
@@ -31393,10 +31152,6 @@ mod idm_mapping_tests {
             scanned > 1,
             "found {scanned} source files in {}",
             src_dir.display()
-        );
-        assert!(
-            code_only(production_src()).contains("use codepp_plugin_host::idm::{"),
-            "the Notepad++ menu ids are no longer imported from `codepp_plugin_host::idm`"
         );
     }
 }
@@ -33647,6 +33402,98 @@ mod drain_freeze_tests {
 }
 
 #[cfg(test)]
+mod document_notification_guard {
+    use super::plugin_reentry_guards::{code_only, fn_body, production_src};
+
+    fn squash(s: &str) -> String {
+        code_only(s).split_whitespace().collect()
+    }
+
+    /// What a message loop inside a notification of Scintilla's document
+    /// could hand the window, and the document it would take off the view:
+    /// a click on the tab strip, a dropped file, a double click in the
+    /// results or the workspace tree, the Find dialog's replacing in open
+    /// buffers, and the autosave. Each is refused
+    /// there. (Commands wait, and so do the workers' wakes; both have live
+    /// tests.)
+    #[test]
+    fn what_can_switch_the_document_is_refused_inside_its_notification() {
+        let strip = squash(&fn_body(production_src(), "tab_subclass_proc"));
+        let held = strip
+            .find(
+                "WM_LBUTTONDOWN|WM_LBUTTONDBLCLK|WM_LBUTTONUP|WM_RBUTTONUP|WM_KEYDOWN\
+                 ifdocument_is_notifying()=>{",
+            )
+            .expect("the tab strip takes input inside the document's notification");
+        assert!(
+            held < strip
+                .find("WM_LBUTTONDOWN=>{")
+                .expect("the press's own arm")
+        );
+
+        let main = squash(&fn_body(production_src(), "main_wnd_proc"));
+        let refused = main
+            .find("WM_DROPFILESifdocument_is_notifying()=>{DragFinish(")
+            .expect("a drop is taken inside the document's notification");
+        assert!(refused < main.find("WM_DROPFILES=>{").expect("the drop's own arm"));
+        assert!(
+            main.contains("ifnmhdr.code==NM_DBLCLK&&!document_is_notifying(){"),
+            "a result opens inside the document's notification"
+        );
+
+        let src = squash(production_src());
+        let tree = src
+            .find(
+                "ifmatches!(nmhdr.code,NM_DBLCLK|NM_RCLICK)&&document_is_notifying()\
+                 {returnLRESULT(0);}",
+            )
+            .expect("the workspace tree takes a click inside the document's notification");
+        let opens = src
+            .find("handle_tree_double_click(parent,tree);")
+            .expect("the tree's double click");
+        assert!(tree < opens);
+
+        let search = squash(&fn_body(production_src(), "start_fif_from_snapshot"));
+        assert!(
+            search.starts_with("{ifdocument_is_notifying(){"),
+            "a search that can replace in open buffers starts inside it: {search}"
+        );
+
+        let save = squash(&fn_body(production_src(), "save_session_now"));
+        assert!(
+            save.starts_with("{ifquitting()||document_is_notifying(){return;}"),
+            "{save}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recycle_bin_guard {
+    use super::plugin_reentry_guards::{code_only, production_src};
+
+    /// Deleting the file discards the edits of the tab in front and closes
+    /// it, so the arm looks again, once the question is answered, at
+    /// whether that is still the tab it asked about.
+    #[test]
+    fn deleting_a_file_looks_again_after_the_question() {
+        let src = code_only(production_src());
+        let start = src
+            .find("ID_FILE_MOVE_TO_RECYCLE_BIN => {")
+            .expect("the arm");
+        let arm: String = src[start..].split_whitespace().collect();
+        let at = |needle: &str| {
+            arm.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is gone from the arm"))
+        };
+        let asked = at("if!confirmed{returnLRESULT(0);}");
+        let looked = at("if!active_tab_is(hwnd,asked_id){");
+        let cleaned = at("state.editor.send(SCI_SETSAVEPOINT,0,0);");
+        let closed = at("handle_close_active_tab_with_outcome(hwnd)");
+        assert!(asked < looked && looked < cleaned && cleaned < closed);
+    }
+}
+
+#[cfg(test)]
 mod drain_freeze_guards {
     //! Source-level guards for the rule that the `WM_APP_WAKE` drain is
     //! frozen for the span of a tab close. Both halves are invisible to
@@ -34066,9 +33913,12 @@ mod drain_freeze_guards {
                 "(CODEPPMSG..CODEPPMSG+CODEPPMSG_RANGE).contains(&m)=>{\
                  ifletSome(message)=codepp_plugin_host::plugin_save(m,wparam.0,lparam.0){\
                  LRESULT(answer_plugin_save(hwnd,message.save()))}\
+                 elseifletSome(message)=codepp_plugin_host::plugin_command(m,wparam.0,lparam.0){\
+                 plugin_command::run_menu_command(hwnd,message.id());LRESULT(1)}\
                  elseifletSome(state)=state_from_hwnd(hwnd){"
             ),
-            "the NPPM arm no longer asks for a plugin's save before it takes the state"
+            "the NPPM arm no longer asks for a plugin's save, then its menu command, before it \
+             takes the state"
         );
         let body: String = code_only(&fn_body(production_src(), "answer_plugin_save"))
             .split_whitespace()
@@ -35119,7 +34969,7 @@ mod quit_guards {
         assert!(queued < capture && capture < pair);
         let save = squashed(&code_without_strings(&fn_body(lib, "save_session_now")));
         assert!(
-            save.starts_with("{ifquitting(){return;}"),
+            save.starts_with("{ifquitting()||document_is_notifying(){return;}"),
             "the autosave runs after the quit has begun"
         );
         // The host's own deliveries — after a command, a plugin's message,
@@ -38644,7 +38494,7 @@ mod sci_relay_guards {
         let relay = arm
             .find(
                 "if(codepp_plugin_host::sci_relay::SCN_FIRST..=codepp_plugin_host::sci_relay::SCN_LAST)\
-                 .contains(&nmhdr.code){sci_relay::relay(lparam.0as*constSCNotification);}",
+                 .contains(&nmhdr.code){sci_relay::relay(hwnd,lparam.0as*constSCNotification);}",
             )
             .expect("the `WM_NOTIFY` arm no longer passes Scintilla's notifications on");
         let first_borrow = arm
@@ -38818,6 +38668,21 @@ mod sci_relay_live_tests {
         /// Whether the handler tries to edit the document from
         /// `SCN_MODIFIED`.
         static EDIT_FROM_MODIFIED: Cell<bool> = const { Cell::new(false) };
+        /// The menu commands the handler asks for, each by the notification
+        /// it asks from.
+        static ASK: RefCell<Vec<(u32, i32)>> = const { RefCell::new(Vec::new()) };
+        /// Those of them that ran inside the notification.
+        static RAN: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+        /// The notification the handler finds a wake in, as a message loop
+        /// of its own would, and whether the wake was held back.
+        static WAKE_IN: Cell<u32> = const { Cell::new(0) };
+        static WAKE_HELD: Cell<Option<bool>> = const { Cell::new(None) };
+        /// The commands an earlier notification held back, posted by the
+        /// time a later one was raised.
+        static LANDED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+        /// The commands posted before the notification they waited for
+        /// was over.
+        static EARLY: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     }
 
     unsafe extern "C" fn handler(n: *const SCNotification) {
@@ -38844,6 +38709,36 @@ mod sci_relay_live_tests {
                 doc_len,
             });
         });
+        if WAKE_IN.with(Cell::get) == code {
+            WAKE_HELD.with(|h| h.set(Some(crate::DrainFreeze::defer_wake())));
+        }
+        let asked = ASK.with(|a| a.borrow().clone());
+        if !asked.is_empty() {
+            // What an earlier notification held back was posted at its end.
+            LANDED.with(|l| {
+                l.borrow_mut()
+                    .extend(crate::plugin_command::tests::posted());
+            });
+        }
+        for &(from, id) in &asked {
+            let wparam = WPARAM(usize::try_from(id).unwrap());
+            // What a `WM_COMMAND` sent from here does in the main window.
+            if from == code
+                && unsafe { crate::plugin_command::route(HWND::default(), wparam, LPARAM(0)) }
+                    .is_some()
+            {
+                RAN.with(|r| r.borrow_mut().push(id));
+            }
+        }
+        if !asked.is_empty() {
+            // An `NPPM_*` the handler sends is dispatched, and ends, inside
+            // the notification still.
+            drop(crate::NppmDispatchUnderWay::enter());
+            EARLY.with(|e| {
+                e.borrow_mut()
+                    .extend(crate::plugin_command::tests::posted());
+            });
+        }
         if code == SCN_MODIFIED && EDIT_FROM_MODIFIED.with(Cell::get) {
             unsafe {
                 SendMessageW(
@@ -38879,7 +38774,7 @@ mod sci_relay_live_tests {
         if msg == WM_NOTIFY && lparam.0 != 0 {
             let code = unsafe { (*(lparam.0 as *const super::NMHDR)).code };
             if (SCN_FIRST..=SCN_LAST).contains(&code) {
-                unsafe { sci_relay::relay(lparam.0 as *const SCNotification) };
+                unsafe { sci_relay::relay(hwnd, lparam.0 as *const SCNotification) };
                 // The host's own arms take the state after it.
                 sci_relay::note_borrow();
             }
@@ -39051,6 +38946,78 @@ mod sci_relay_live_tests {
         assert_eq!(seen[3].text.as_deref(), Some(&b")"[..]));
         assert!(seen.iter().all(|s| s.free), "{seen:?}");
         assert_eq!(rig.editor.send(SCI_GETLENGTH, 0, 0), 2);
+    }
+
+    /// A menu command asked for from inside a notification the document
+    /// raised waits until it is over, since it can take that document off
+    /// the view or free it; a plugin's own command does not, and neither
+    /// does one asked for from inside a notification of the view's.
+    #[test]
+    fn a_command_asked_for_inside_the_documents_notification_waits_for_its_end() {
+        use crate::plugin_command::tests::posted;
+        use codepp_plugin_host::idm::{IDM_EDIT_UNDO, IDM_FILE_CLOSE, IDM_FILE_NEW};
+        const OWN: i32 = codepp_plugin_host::PLUGIN_CMD_ID_BASE;
+        let rig = rig();
+        add_test_targets(&[handler]);
+        let _ = posted();
+        ASK.with(|a| {
+            a.replace(vec![
+                (SCN_SAVEPOINTLEFT, IDM_FILE_CLOSE),
+                (SCN_MODIFIED, IDM_FILE_NEW),
+                (SCN_MODIFIED, OWN),
+            ])
+        });
+        type_char(rig.view, b'a');
+        ASK.with(RefCell::take);
+        assert_eq!(RAN.with(RefCell::take), [OWN]);
+        assert_eq!(EARLY.with(RefCell::take), [0usize; 0], "posted too early");
+        let waited = [IDM_FILE_CLOSE, IDM_FILE_NEW].map(|id| usize::try_from(id).unwrap());
+        let mut landed = LANDED.with(RefCell::take);
+        landed.extend(posted());
+        assert_eq!(landed, waited, "what waited was not posted");
+
+        ASK.with(|a| a.replace(vec![(SCN_CHARADDED, IDM_EDIT_UNDO)]));
+        type_char(rig.view, b'b');
+        ASK.with(RefCell::take);
+        assert_eq!(RAN.with(RefCell::take), [IDM_EDIT_UNDO]);
+    }
+
+    /// What the workers bring is held back while a plugin is told of a
+    /// notification the document raised, and comes once it is over; not
+    /// while it is told of one the view raised.
+    #[test]
+    fn a_wake_inside_the_documents_notification_waits_for_its_end() {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE};
+        let rig = rig();
+        add_test_targets(&[handler]);
+        let wakes = || {
+            let mut msg = MSG::default();
+            let mut n = 0;
+            // SAFETY: this thread's queue, for the rig's own window.
+            while unsafe {
+                PeekMessageW(
+                    &raw mut msg,
+                    Some(rig.parent),
+                    crate::WM_APP_WAKE,
+                    crate::WM_APP_WAKE,
+                    PM_REMOVE,
+                )
+            }
+            .as_bool()
+            {
+                n += 1;
+            }
+            n
+        };
+        WAKE_IN.with(|w| w.set(SCN_MODIFIED));
+        type_char(rig.view, b'a');
+        assert_eq!(WAKE_HELD.with(Cell::take), Some(true));
+        assert_eq!(wakes(), 1, "the wake was not given back");
+        WAKE_IN.with(|w| w.set(SCN_CHARADDED));
+        type_char(rig.view, b'b');
+        WAKE_IN.with(|w| w.set(0));
+        assert_eq!(WAKE_HELD.with(Cell::take), Some(false));
+        assert_eq!(wakes(), 0);
     }
 
     /// Scintilla refuses a change to the document from inside its

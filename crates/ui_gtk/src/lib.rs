@@ -37,9 +37,11 @@
     clippy::cast_sign_loss
 )]
 
+mod command;
 mod dock;
 mod docmap;
 mod fif;
+mod input_gate;
 mod instance;
 mod menu;
 mod platform;
@@ -70,6 +72,7 @@ use gtk::prelude::*;
 
 use codepp_core::perf::Perf;
 use codepp_editor::EditorHandle;
+use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_scintilla_sys::scintilla_new;
 use codepp_shell::{PendingDialog, SessionRestoreEntry, Shell};
 
@@ -133,6 +136,20 @@ impl fmt::Display for GtkUiError {
 
 impl std::error::Error for GtkUiError {}
 
+/// Start GTK, with the input gate in place (`input_gate`).
+fn init_gtk() -> Result<(), GtkUiError> {
+    // Log the underlying `BoolError` before collapsing it: the
+    // `Display` impl on `GtkUiError::GtkInit` names the overwhelmingly
+    // likely cause (no display), which would misreport any other
+    // failure mode if the real message were discarded entirely.
+    gtk::init().map_err(|err| {
+        tracing::error!(?err, "gtk::init failed");
+        GtkUiError::GtkInit
+    })?;
+    input_gate::install();
+    Ok(())
+}
+
 /// Build the window, wire `Shell`, and run the GTK main loop until the
 /// user closes the window.
 ///
@@ -151,14 +168,7 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     let Some(_claim) = instance::handed_over(&mut initial_path)? else {
         return Ok(());
     };
-    // Log the underlying `BoolError` before collapsing it: the
-    // `Display` impl on `GtkUiError::GtkInit` names the overwhelmingly
-    // likely cause (no display), which would misreport any other
-    // failure mode if the real message were discarded entirely.
-    gtk::init().map_err(|err| {
-        tracing::error!(?err, "gtk::init failed");
-        GtkUiError::GtkInit
-    })?;
+    init_gtk()?;
 
     stage_plugins();
 
@@ -1287,6 +1297,25 @@ pub(crate) fn at_callback_boundary<R>(
     })
 }
 
+/// Call [`drain_shell`] once the document's notification it ran into may
+/// be over. From a timeout: an idle would be handed straight back to the
+/// loop that runs inside it.
+fn drain_later() {
+    thread_local! {
+        static SCHEDULED: Cell<bool> = const { Cell::new(false) };
+    }
+    if SCHEDULED.with(|scheduled| scheduled.replace(true)) {
+        return;
+    }
+    glib::timeout_add_local(std::time::Duration::from_millis(50), || {
+        crate::at_callback_boundary("lib:drain_later", glib::ControlFlow::Break, || {
+            SCHEDULED.with(|scheduled| scheduled.set(false));
+            drain_shell();
+            glib::ControlFlow::Break
+        })
+    });
+}
+
 /// Drain everything `Shell` has queued and present any dialogs it
 /// returned. Runs on the main thread, from the wake handler.
 pub(crate) fn drain_shell() {
@@ -1300,6 +1329,13 @@ pub(crate) fn drain_shell() {
     // the freeze and flushes once, so nothing a worker finished meanwhile
     // is lost; it just lands after the close rather than during it.
     if DrainFreeze::active() {
+        return;
+    }
+    // And put off while a plugin runs a main loop of its own inside a
+    // notification of Scintilla's document: a load that lands can take
+    // that document off the view (`document_is_notifying`).
+    if document_is_notifying() {
+        drain_later();
         return;
     }
     // And stopped for good once the quit has begun. A plugin's shutdown
@@ -1864,9 +1900,11 @@ mod gesture_delivery_guard {
         assert!(
             squash(&fn_body(&plugin, "dispatch_nppm")).starts_with(
                 "{ifletSome(message)=unsafe{codepp_plugin_host::plugin_save(msg,wparam,lparam)}{\
-                  returncrate::menu::answer_plugin_save(message.save());}letrouted=with_state(|st|{"
+                  returncrate::menu::answer_plugin_save(message.save());}\
+                  ifletSome(message)=codepp_plugin_host::plugin_command(msg,wparam,lparam){\
+                  returncrate::command::answer(message.id());}letrouted=with_state(|st|{"
             ),
-            "`dispatch_nppm` no longer asks for a plugin's save before it takes the state"
+            "`dispatch_nppm` no longer asks for a plugin's save, then its menu command, before it takes the state"
         );
         let menu = source(include_str!("menu.rs"));
         assert_eq!(
@@ -3301,8 +3339,12 @@ fn window_geometry_to_persist(
 /// state it saves first and pins the dock layout, so an autosave tick
 /// landing in a plugin's shutdown handler's nested main loop must not
 /// re-capture what the handler has changed since.
+///
+/// Nothing either while a plugin runs inside a notification of
+/// Scintilla's document, which the save would take off the view for a
+/// moment for each other modified tab. The next tick saves.
 pub(crate) fn save_session_now() {
-    if QUITTING.with(Cell::get) {
+    if QUITTING.with(Cell::get) || document_is_notifying() {
         return;
     }
     capture_ui_state_to_shell();
@@ -3322,7 +3364,7 @@ mod autosave_guard {
     fn the_autosave_stops_once_the_quit_has_begun() {
         let lib = strip_test_modules(&code_only(include_str!("lib.rs")));
         let body = fn_body(&lib, "save_session_now");
-        let gate = "if QUITTING.with(Cell::get) {";
+        let gate = "if QUITTING.with(Cell::get) || document_is_notifying() {";
         assert!(
             occurs_at_depth_one(&body, gate)
                 && occurs_at_depth_one(&block_after(&body, gate), "return;"),
@@ -5719,5 +5761,7 @@ mod display_tests {
         crate::tabs::icon_display_tests::tab_icons_keep_their_square();
         crate::tab_menu::display_tests::the_menu_is_the_shells_tree();
         crate::scheme::display_tests::the_scheme_follows_the_theme();
+        // Last: it has a stand-in plugin told of notifications from here on.
+        crate::input_gate::display_tests::input_waits_out_the_documents_notification();
     }
 }

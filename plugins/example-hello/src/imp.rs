@@ -45,7 +45,7 @@ const fn make_plugin_name() -> [u16; 14] {
 /// host indexes the array with the number we report — so a literal
 /// left stale after adding an item is an out-of-bounds read on the
 /// host's side.
-const FUNCS_COUNT: usize = 8;
+const FUNCS_COUNT: usize = 9;
 
 /// Index of "Show Dock Panel" in [`FUNCS`] — the first panel's
 /// `tTbData.dlgID`.
@@ -150,6 +150,13 @@ static FUNCS: SyncCell<[FuncItem; FUNCS_COUNT]> = SyncCell::new([
     FuncItem {
         item_name: sdk::menu_label(b"Close Brackets While Typing"),
         p_func: Some(plugin_cmd_close_brackets),
+        cmd_id: 0,
+        init2_check: 0,
+        p_sh_key: core::ptr::null_mut(),
+    },
+    FuncItem {
+        item_name: sdk::menu_label(b"New Tab With Hello"),
+        p_func: Some(plugin_cmd_new_tab_with_hello),
         cmd_id: 0,
         init2_check: 0,
         p_sh_key: core::ptr::null_mut(),
@@ -314,6 +321,15 @@ extern "C" fn plugin_cmd_trim_on_save() {
 /// Menu callback: turn "close a bracket as it is typed" on or off.
 extern "C" fn plugin_cmd_close_brackets() {
     crate::pairs::toggle();
+}
+
+/// Menu callback: ask the host for a new tab, by Notepad++'s id for File →
+/// New, and write into it. The host has run the command by the time
+/// `NPPM_MENUCOMMAND` returns, as Notepad++ has, so the text goes into the
+/// new tab and not into the one the user was in.
+extern "C" fn plugin_cmd_new_tab_with_hello() {
+    sdk::run_menu_command(sdk::idm::IDM_FILE_NEW);
+    plugin_cmd_insert_hello();
 }
 
 #[cfg(test)]

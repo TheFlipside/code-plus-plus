@@ -30,4 +30,5 @@ libc                 = { workspace = true }
 tracing              = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+codepp-plugin-host = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }

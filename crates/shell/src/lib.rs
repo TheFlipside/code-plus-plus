@@ -88,6 +88,7 @@ use codepp_plugin_host::{
 };
 
 pub mod fif;
+pub mod host_command;
 pub mod tab_menu;
 #[cfg(target_os = "windows")]
 pub mod updater;
@@ -97,6 +98,9 @@ pub use codepp_core::colour::ColourScheme;
 pub use codepp_core::ViewPosition;
 pub use codepp_editor::CursorText;
 pub use fif::{FifError, FifEvent, FifJobId, FifRequest, FifStats, OpenBufferOutcome};
+pub use host_command::{
+    host_command, CommandUnderWay, HostCommand, TabTarget, ViewToggle, MAX_NESTED_COMMANDS,
+};
 pub use tab_menu::{
     is_guest_instance, set_guest_instance, spawn_new_instance, tab_bar_rgb, ClipboardPart,
     TabColor, TabCommand, TabMenuItem, DEFAULT_TAB_BAR_RGB, NEW_INSTANCE_FLAG,
@@ -874,28 +878,11 @@ pub trait UiPlatform {
     /// "nothing was converted" from "converted, changing nothing".
     fn convert_doc_eols(&mut self, doc: isize, eol: Eol) -> bool;
 
-    /// Dispatch a Notepad++-ABI `IDM_*` command id. Drives
-    /// `NPPM_MENUCOMMAND`. The implementation maps the N++
-    /// command id to whichever internal command routes to the
-    /// same action (File → Open, View → Word Wrap, …) and fires
-    /// it — typically by posting an equivalent `WM_COMMAND` on
-    /// Win32 so the built-in menu handler runs the same code
-    /// path a user click would take. Plugin-allocated cmd ids
-    /// (from `NPPM_ALLOCATECMDID` or the plugin's own `FuncItem`
-    /// entries) fall through untouched. Returns `true` if a
-    /// dispatch was attempted, `false` for command ids the
-    /// backend has no target for (unmapped built-in ids). The
-    /// default, `false`, is what a backend that maps no built-in id
-    /// answers — GTK and Cocoa today.
-    fn dispatch_npp_menu_command(&mut self, _idm: i32) -> bool {
-        false
-    }
-
     /// Set the checked state of the menu item bound to N++-ABI
     /// command id `idm`. Drives `NPPM_SETMENUITEMCHECK`. The Win32
-    /// implementation maps built-in `IDM_*` ids through the same
-    /// table as [`Self::dispatch_npp_menu_command`], falls through
-    /// for plugin-allocated cmd ids, and issues the native
+    /// implementation reads a built-in `IDM_*` id as
+    /// [`crate::host_command::host_command`] does, takes a plugin's
+    /// own command id as it is, and issues the native
     /// "check menu item by command" call. The GTK and Cocoa ones take
     /// plugin cmd ids only, record the mark for the Plugins menu to
     /// paint whenever it is built or shown, and show it on the command's
@@ -12203,20 +12190,12 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
     }
 
     fn menu_command(&mut self, cmd_id: i32) {
-        // Routes the plugin's N++-ABI `IDM_*` id through the
-        // UI-side mapping onto the equivalent Code++ `ID_*`, then
-        // fires it via `PostMessage(WM_COMMAND)` — same code path
-        // a user's menu click takes. Plugin-allocated cmd ids
-        // (from `NPPM_ALLOCATECMDID` / FuncItem entries) pass
-        // through untouched.
-        //
-        // `dispatch_npp_menu_command` returns `false` for
-        // unmapped built-in ids (Notepad++ features Code++
-        // doesn't implement yet). We don't propagate that up —
-        // the `NPPM_MENUCOMMAND` ABI has no rejection channel;
-        // the trace-log in the UI method is enough for
-        // diagnostics.
-        let _ = self.ui.dispatch_npp_menu_command(cmd_id);
+        // Every backend carries a plugin's menu command out itself, before
+        // the dispatch takes the state this bridge holds
+        // (`codepp_plugin_host::plugin_command`): a command is announced to
+        // the plugins and may put up a dialog. One that reaches the
+        // dispatcher all the same is not run.
+        tracing::warn!(cmd_id, "NPPM_MENUCOMMAND reached the dispatcher; not run");
     }
 
     fn make_current_buffer_dirty(&mut self) {
@@ -14354,18 +14333,10 @@ mod tests {
         /// document there and then, so any later use of its pointer is a
         /// use-after-free; the fixture panics on one instead.
         freed_docs: std::collections::HashSet<isize>,
-        /// Recorded N++-ABI menu command ids dispatched through
-        /// `dispatch_npp_menu_command` — one entry per call, in
-        /// order. Lets `NPPM_MENUCOMMAND` tests assert the
-        /// dispatcher forwarded the exact id. `cfg(windows)`-gated
-        /// with the tests that read it, since Win32 is the backend
-        /// that maps built-in ids for `NPPM_MENUCOMMAND`.
-        #[cfg(target_os = "windows")]
-        npp_menu_commands: Vec<i32>,
         /// Recorded `(cmd_id, checked)` pairs from
         /// `set_npp_menu_item_check` — lets `NPPM_SETMENUITEMCHECK`
-        /// tests assert both the id and the requested state. Same
-        /// `cfg(windows)` gate rationale as `npp_menu_commands`.
+        /// tests assert both the id and the requested state.
+        /// `cfg(windows)`-gated with the tests that read it.
         #[cfg(target_os = "windows")]
         npp_menu_checks: Vec<(i32, bool)>,
         /// Counter incremented each time `mark_active_buffer_dirty`
@@ -15031,17 +15002,6 @@ mod tests {
                 self.doc_dirty.insert(doc, true);
             }
             self.converted_docs.push((doc, eol));
-            true
-        }
-        #[cfg(target_os = "windows")]
-        fn dispatch_npp_menu_command(&mut self, idm: i32) -> bool {
-            // Record the id so tests can assert the shell routed
-            // the plugin's `NPPM_MENUCOMMAND` through the UI
-            // dispatcher. Returns `true` unconditionally — the
-            // real Win32 impl filters unmapped built-in ids, but
-            // the shell-side contract only exercises the routing
-            // path.
-            self.npp_menu_commands.push(idm);
             true
         }
         #[cfg(target_os = "windows")]
@@ -17759,33 +17719,6 @@ mod tests {
         let expected =
             "branch: main\u{FFFD}Ctrl+R\u{FFFD}\u{FFFD}inv\u{FFFD}exe.pdf\u{FFFD}!".to_string();
         assert_eq!(ui.plugin_status_calls, vec![(1usize, expected)]);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn plugin_dispatch_menu_command_routes_id_through_ui() {
-        // Plugin sends NPPM_MENUCOMMAND(IDM_FILE_OPEN); the shell
-        // must forward the id verbatim through `HostBridge` into
-        // the UI's `dispatch_npp_menu_command`. FakeUi records
-        // the id — real Win32 would `PostMessage(WM_COMMAND)`.
-        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
-        let mut shell = Shell::new(wake).unwrap();
-        let mut ui = FakeUi::default();
-
-        const NPPM_MENUCOMMAND: u32 = (0x0400 + 1000) + 48;
-        const IDM_FILE_OPEN: isize = codepp_plugin_host::idm::IDM_FILE_OPEN as isize;
-
-        let r = unsafe {
-            shell.dispatch_plugin_message(
-                &mut ui,
-                HostHandles::null(),
-                NPPM_MENUCOMMAND,
-                0,
-                IDM_FILE_OPEN,
-            )
-        };
-        assert_eq!(r, Some(1));
-        assert_eq!(ui.npp_menu_commands, vec![IDM_FILE_OPEN as i32]);
     }
 
     #[cfg(target_os = "windows")]

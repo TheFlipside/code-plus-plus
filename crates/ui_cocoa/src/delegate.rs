@@ -25,7 +25,7 @@
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSApplicationDelegate};
+use objc2_app_kit::{NSApplication, NSApplicationDelegate, NSApplicationTerminateReply};
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 
 define_class!(
@@ -116,6 +116,25 @@ define_class!(
                 (),
                 crate::dock::order_floats_front,
             );
+        }
+
+        /// Put a quit off while a plugin runs a run loop inside a
+        /// notification of Scintilla's document.
+        ///
+        /// The quit saves the session, which shows each modified tab's
+        /// document for a moment, and takes that document off the view
+        /// (`document_is_notifying`). Every way out comes by here, the
+        /// Dock's Quit, a logout and the updater's included. Cancelled and
+        /// asked for again, not `NSTerminateLater`: AppKit waits for that
+        /// answer in a run loop of its own, in a mode the plugin's loop
+        /// need not end in. A logout is called off by it.
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            if codepp_plugin_host::sci_relay::document_is_notifying() {
+                crate::command::exit_later();
+                return NSApplicationTerminateReply::TerminateCancel;
+            }
+            NSApplicationTerminateReply::TerminateNow
         }
 
         /// Persist and tear down before `exit()`.

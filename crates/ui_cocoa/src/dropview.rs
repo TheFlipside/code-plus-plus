@@ -70,7 +70,9 @@ define_class!(
             // is what AppKit should be told if we could not complete it.
             crate::at_callback_boundary("performDragOperation:", Bool::NO, || {
                 let paths = dragged_paths(sender);
-                if paths.is_empty() {
+                // Refused inside a notification of Scintilla's document
+                // too, where an open could take that document off the view.
+                if paths.is_empty() || codepp_plugin_host::sci_relay::document_is_notifying() {
                     return Bool::NO;
                 }
                 for path in paths {

@@ -1056,7 +1056,7 @@ fn recent_region_items() -> Vec<gtk::Widget> {
 /// loop is single-threaded, so the list cannot change between show and
 /// click, and `take_recent_file_at` re-validates the bound anyway (`None`
 /// out of range, never a panic).
-fn open_recent_at(index: usize) {
+pub(crate) fn open_recent_at(index: usize) {
     let path = with_state(|st| st.shell.take_recent_file_at(index)).flatten();
     if let Some(path) = path {
         open_paths(vec![path]);
@@ -1065,7 +1065,7 @@ fn open_recent_at(index: usize) {
 
 /// Ctrl+Shift+T / Restore Recent Closed File: reopen the most-recently
 /// closed file.
-fn restore_recent_closed() {
+pub(crate) fn restore_recent_closed() {
     let path = with_state(|st| st.shell.pop_last_recent_file()).flatten();
     if let Some(path) = path {
         open_paths(vec![path]);
@@ -1073,13 +1073,13 @@ fn restore_recent_closed() {
 }
 
 /// Open every recent file, most-recent first, emptying the list.
-fn open_all_recent() {
+pub(crate) fn open_all_recent() {
     let paths = with_state(|st| st.shell.take_all_recent_files()).unwrap_or_default();
     open_paths(paths);
 }
 
 /// Drop every tracked recent path.
-fn empty_recent() {
+pub(crate) fn empty_recent() {
     with_state(|st| st.shell.clear_recent_files());
 }
 
@@ -1424,7 +1424,7 @@ fn build_eol_conversion_submenu() -> gtk::MenuItem {
 /// repaints the status bar). The tab strip is repainted once the borrow
 /// has ended: the conversion's own `SCN_SAVEPOINTLEFT` arrives from inside
 /// the edit, while the borrow is held, where `with_state` declines it.
-fn convert_active_eol(ending: codepp_core::Ending) {
+pub(crate) fn convert_active_eol(ending: codepp_core::Ending) {
     let converted = with_state(|st| {
         let (shell, mut ui) = st.split();
         shell.convert_active_eol(&mut ui, ending)
@@ -2225,7 +2225,7 @@ fn build_encoding_menu(bar: &gtk::MenuBar) {
 /// Apply a chosen save encoding to the active buffer, then repaint the
 /// status bar. Skips the work while a `show`-driven mark refresh is in
 /// flight (see [`REFRESHING_MARKS`]).
-fn apply_encoding(encoding: codepp_core::Encoding) {
+pub(crate) fn apply_encoding(encoding: codepp_core::Encoding) {
     if REFRESHING_MARKS.with(std::cell::Cell::get) {
         return;
     }
@@ -2266,7 +2266,8 @@ fn same_encoding_family(active: &codepp_core::Encoding, item: &codepp_core::Enco
 /// Notepad++'s community UDL collection, opened by the Language menu's
 /// User-Defined-language submenu. Compile-time constant — no user string
 /// reaches the URI handler. Matches `ui_win32`'s `UDL_COLLECTION_URL`.
-const UDL_COLLECTION_URL: &str = "https://github.com/notepad-plus-plus/userDefinedLanguages";
+pub(crate) const UDL_COLLECTION_URL: &str =
+    "https://github.com/notepad-plus-plus/userDefinedLanguages";
 
 /// Build the Language menu from `codepp_core::lang::LANG_TABLE`, mirroring
 /// Notepad++/`ui_win32`: "Normal Text" on top, a separator, then the ~88
@@ -2408,7 +2409,7 @@ fn add_lang_item(menu: &gtk::Menu, label: &str, lang_id: i32) -> (i32, gtk::Chec
 /// away, as Windows does, instead of leaving it for a later one. Skips
 /// the work during a `show`-driven mark refresh (see
 /// [`REFRESHING_MARKS`]).
-fn apply_language(lang_id: i32) {
+pub(crate) fn apply_language(lang_id: i32) {
     if REFRESHING_MARKS.with(std::cell::Cell::get) {
         return;
     }
@@ -2570,7 +2571,7 @@ fn build_udl_submenu(window: &gtk::Window) -> gtk::MenuItem {
 /// Open the `userDefineLangs` folder in the desktop file manager.
 /// `create_dir_all` first — matching Win32 — so a click that races a
 /// between-boots deletion still targets a valid path.
-fn open_udl_folder(window: &gtk::Window) {
+pub(crate) fn open_udl_folder(window: &gtk::Window) {
     let Some(dir) = codepp_platform::user_define_langs_dir() else {
         tracing::warn!("no config dir; cannot open the User Defined Language folder");
         return;
@@ -2586,7 +2587,7 @@ fn open_udl_folder(window: &gtk::Window) {
 }
 
 /// Open `uri` with the desktop's default handler (file manager / browser).
-fn open_uri(window: &gtk::Window, uri: &str) {
+pub(crate) fn open_uri(window: &gtk::Window, uri: &str) {
     if let Err(e) = gtk::show_uri_on_window(Some(window), uri, gtk::current_event_time()) {
         tracing::warn!(?e, uri, "show_uri_on_window failed");
     }
@@ -2987,7 +2988,7 @@ fn report_save_as_refused(for_tab: i32, name: &str, path: &Path) {
 /// the live view's for the tab the view shows, and the one the shell kept
 /// for every other tab. The intricate build lives in the shared
 /// `Shell::save_npp_session`; this only picks the path.
-fn on_save_session() {
+pub(crate) fn on_save_session() {
     let Some(path) = choose_save_path("Save Session") else {
         return;
     };
@@ -3024,7 +3025,7 @@ fn on_save_session() {
 /// the same pristine-scratch gate as `open_file_replacing_scratch`.
 /// All three backends reach this through that one parameter, so they
 /// cannot disagree on it.
-fn on_load_session() {
+pub(crate) fn on_load_session() {
     let Some(path) = choose_open_paths().into_iter().next() else {
         return;
     };
@@ -3308,12 +3309,12 @@ pub(crate) fn on_paste() {
     refresh_tab_chrome();
 }
 
-fn on_delete() {
+pub(crate) fn on_delete() {
     editor_cmd(codepp_scintilla_sys::SCI_CLEAR);
     refresh_tab_chrome();
 }
 
-fn on_select_all() {
+pub(crate) fn on_select_all() {
     editor_cmd(codepp_scintilla_sys::SCI_SELECTALL);
 }
 
@@ -3325,7 +3326,7 @@ pub(crate) fn on_zoom_out() {
     editor_cmd(codepp_scintilla_sys::SCI_ZOOMOUT);
 }
 
-fn on_zoom_reset() {
+pub(crate) fn on_zoom_reset() {
     with_state(|st| {
         st.editor.send(codepp_scintilla_sys::SCI_SETZOOM, 0, 0);
     });
@@ -3459,13 +3460,13 @@ pub(crate) fn on_indent_guide(active: bool) {
 /// Code++ home page, the About dialog's website link and the ? →
 /// "Code++ Home" entry. Mirrors `ui_win32`'s `HELP_HOME_URL`; the two
 /// backends must agree.
-const HELP_HOME_URL: &str = "https://code-plus-plus.org/";
+pub(crate) const HELP_HOME_URL: &str = "https://code-plus-plus.org/";
 /// ? → "Code++ Project Page". Mirrors `ui_win32`'s `HELP_PROJECT_URL`.
-const HELP_PROJECT_URL: &str = "https://github.com/TheFlipside/code-plus-plus";
+pub(crate) const HELP_PROJECT_URL: &str = "https://github.com/TheFlipside/code-plus-plus";
 /// ? → "Code++ Community (Forum)". Mirrors `ui_win32`'s `HELP_COMMUNITY_URL`.
-const HELP_COMMUNITY_URL: &str = "https://community.code-plus-plus.org/";
+pub(crate) const HELP_COMMUNITY_URL: &str = "https://community.code-plus-plus.org/";
 
-fn on_about() {
+pub(crate) fn on_about() {
     let parent = with_state(|st| st.window.clone());
     let dialog = gtk::AboutDialog::new();
     dialog.set_program_name("Code++");

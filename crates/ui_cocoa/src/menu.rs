@@ -697,12 +697,7 @@ define_class!(
         /// Open the N++ community UDL collection in the browser.
         #[unsafe(method(codeppOpenUdlCollection:))]
         fn open_udl_collection(&self, _sender: Option<&NSObject>) {
-            crate::at_callback_boundary("menu:openUdlCollection", (), || {
-                let Some(url) = NSURL::URLWithString(&NSString::from_str(UDL_COLLECTION_URL)) else {
-                    return;
-                };
-                NSWorkspace::sharedWorkspace().openURL(&url);
-            });
+            crate::at_callback_boundary("menu:openUdlCollection", (), open_udl_collection);
         }
 
         /// Window-menu buffer switch. Carries `Tab.id`, like every other
@@ -855,6 +850,12 @@ fn workspace_command(sender: Option<&NSMenuItem>, command: crate::workspace::Com
 /// covers the Edit menu's responder-chain items, whose enabling AppKit
 /// resolves against the Scintilla view rather than against us.
 fn validate(item: &NSMenuItem) -> bool {
+    // Open above a run loop a plugin runs inside a notification of
+    // Scintilla's document, the menu offers nothing: a command could take
+    // that document off the view.
+    if codepp_plugin_host::sci_relay::document_is_notifying() {
+        return false;
+    }
     let Some(action) = item.action() else {
         return true;
     };
@@ -913,7 +914,7 @@ fn validate(item: &NSMenuItem) -> bool {
 /// `create_dir_all` first — matching `ui_gtk` and Win32 — so a click
 /// that races a between-boots deletion still targets a valid path
 /// rather than silently doing nothing.
-fn open_udl_folder() {
+pub(crate) fn open_udl_folder() {
     let Some(dir) = codepp_platform::user_define_langs_dir() else {
         tracing::warn!("no config dir; cannot open the User Defined Language folder");
         return;
@@ -930,12 +931,19 @@ fn open_udl_folder() {
     NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
+/// Open the Notepad++ community's User Defined Language collection.
+pub(crate) fn open_udl_collection() {
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(UDL_COLLECTION_URL)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
 /// Open one of the fixed help URLs in the default browser.
 ///
 /// The URL is chosen by tag from a compile-time table — no user- or
 /// plugin-supplied string ever reaches `NSWorkspace`, which is the same
 /// property `ui_gtk::open_uri`'s call sites hold.
-fn open_help_url(tag: isize) {
+pub(crate) fn open_help_url(tag: isize) {
     let Some(url) = HELP_URLS.get(usize::try_from(tag).unwrap_or(usize::MAX)) else {
         return;
     };
@@ -2053,7 +2061,7 @@ const ABOUT_COPYRIGHT: &str =
 /// The credits block carries what does not fit the panel's fixed fields:
 /// the summary line, the home page, and the upstream acknowledgement
 /// DESIGN.md's own README considers due.
-fn show_about(mtm: MainThreadMarker) {
+pub(crate) fn show_about(mtm: MainThreadMarker) {
     let credits = format!(
         "{ABOUT_SUMMARY}\n\n{}\n\nBuilt on Scintilla and Lexilla by Neil Hodgson and \
          contributors.\n\n{ABOUT_COPYRIGHT}",

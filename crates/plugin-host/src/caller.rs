@@ -233,6 +233,24 @@ impl PluginMessageProc {
         // exported `messageProc`, whose C signature this matches.
         unsafe { (self.func)(msg, wparam, lparam) }
     }
+
+    /// Tell the plugin that the menu command `id`, one a plugin allocated
+    /// with `NPPM_ALLOCATECMDID`, was chosen: `messageProc(WM_COMMAND, id,
+    /// 0)`, which is what Notepad++ hands it whatever else the command's
+    /// own message carried (measured, 8.9.9.1). The answer is dropped, as
+    /// there.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::send`], which also needs nothing of the arguments
+    /// here: neither is a pointer.
+    pub unsafe fn send_command(self, id: i32) {
+        let Ok(wparam) = usize::try_from(id) else {
+            return;
+        };
+        // SAFETY: forwarded from the caller; the arguments are numbers.
+        let _ = unsafe { self.send(crate::ffi::WM_COMMAND, wparam, 0) };
+    }
 }
 
 /// How many plugins have a route of their own: those at registry indices

@@ -202,9 +202,14 @@ typedef struct FuncItem_ {
  *          conversion, a save's save point) arrives when that work is
  *          done, in the order raised: before the NPPM_ message that
  *          asked for it returns, and before the NPPN_ notifications
- *          of the same command. On Windows NPPM_MENUCOMMAND posts its
- *          command, so what that command raises follows the
- *          message's return.
+ *          of the same command. A menu command asked for from inside
+ *          a notification of the document itself (SCN_MODIFIED, the
+ *          save points, SCN_MODIFYATTEMPTRO, SCN_STYLENEEDED,
+ *          SCN_NEEDSHOWN) runs once that notification is over, since it may switch or
+ *          close the document that is raising it; from any other, at
+ *          once. For the same reason the host's own windows take no
+ *          input while a message loop of the plugin's runs inside one
+ *          of those; the plugin's windows and its docked panels do.
  *          The text of one that waited (SCN_MODIFIED's, and the
  *          string of an autocompletion, user-list or URI-dropped
  *          notification) is a copy; position and the other numbers

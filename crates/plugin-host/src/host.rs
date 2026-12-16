@@ -946,6 +946,30 @@ impl PluginHost {
         let func = self.plugins.get(idx)?.message_proc_fn()?;
         Some(crate::PluginMessageProc { owner: idx, func })
     }
+
+    /// Whether `id` is a command id [`Self::allocate_cmd_id`] has handed
+    /// out. [`is_plugin_cmd_id`] answers for the whole pool.
+    #[must_use]
+    pub fn is_allocated_cmd_id(&self, id: i32) -> bool {
+        (PLUGIN_ALLOC_CMD_BASE..self.next_alloc_cmd_id).contains(&id)
+    }
+
+    /// The `messageProc` of every loaded plugin, in registry order, when
+    /// `id` is an allocated command id ([`Self::is_allocated_cmd_id`]);
+    /// none otherwise. Each is told of the command with
+    /// [`crate::PluginMessageProc::send_command`], the plugins that did
+    /// not allocate it too, as in Notepad++ (measured, 8.9.9.1): the host
+    /// does not know who did, since on Windows `SendMessage` names no
+    /// sender.
+    #[must_use]
+    pub fn allocated_command_targets(&self, id: i32) -> Vec<crate::PluginMessageProc> {
+        if !self.is_allocated_cmd_id(id) {
+            return Vec::new();
+        }
+        (0..self.plugins.len())
+            .filter_map(|idx| self.message_target(idx))
+            .collect()
+    }
 }
 
 /// Wrap a plugin's library the moment it is mapped, so that no handle
@@ -2972,6 +2996,69 @@ mod commit_tests {
                 .to_string_lossy()
                 .into_owned(),
         }
+    }
+
+    /// What [`record_message`] was handed, with the plugin the host was
+    /// calling.
+    type Recorded = (Option<usize>, u32, usize, isize);
+
+    thread_local! {
+        static MESSAGES: std::cell::RefCell<Vec<Recorded>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    extern "C" fn record_message(msg: u32, wparam: usize, lparam: isize) -> isize {
+        MESSAGES.with_borrow_mut(|m| m.push((crate::calling_plugin(), msg, wparam, lparam)));
+        9
+    }
+
+    /// An id a plugin allocated is told to every loaded plugin, in
+    /// registry order and each as itself, with nothing but the id; one
+    /// nobody allocated, or a menu item's, to none; and a plugin that is
+    /// not loaded is not among them.
+    #[test]
+    fn an_allocated_command_reaches_every_loaded_plugin() {
+        let (_dir, mut host) = host_with_two_plugins();
+        let load = |host: &mut PluginHost, fails: bool| {
+            let pending = host.next_pending_load().expect("a pending plugin");
+            let mut loaded = loaded_without_a_library(&pending, 1);
+            loaded.message_proc = record_message;
+            let outcome = if fails { Err("no".into()) } else { Ok(loaded) };
+            assert_eq!(host.commit_load(&pending, outcome).is_err(), fails);
+        };
+        load(&mut host, false);
+        let first = host.allocate_cmd_id(2).expect("two ids");
+        assert_eq!(first, PLUGIN_ALLOC_CMD_BASE);
+        assert_eq!(host.allocated_command_targets(first).len(), 1);
+        load(&mut host, false);
+
+        for target in host.allocated_command_targets(first + 1) {
+            // SAFETY: `record_message` takes anything.
+            unsafe { target.send_command(first + 1) };
+        }
+        let id = usize::try_from(first + 1).unwrap();
+        assert_eq!(
+            MESSAGES.take(),
+            [
+                (Some(0), crate::ffi::WM_COMMAND, id, 0),
+                (Some(1), crate::ffi::WM_COMMAND, id, 0)
+            ]
+        );
+        for other in [first - 1, first + 2, PLUGIN_CMD_ID_BASE, 0, -1] {
+            assert!(!host.is_allocated_cmd_id(other), "{other}");
+            assert!(host.allocated_command_targets(other).is_empty(), "{other}");
+        }
+
+        let (_dir, mut host) = host_with_two_plugins();
+        load(&mut host, true);
+        load(&mut host, false);
+        let id = host.allocate_cmd_id(1).expect("an id");
+        let told: Vec<usize> = host
+            .allocated_command_targets(id)
+            .iter()
+            .map(|t| t.owner())
+            .collect();
+        assert_eq!(told, [1], "a plugin that failed to load was told");
     }
 
     /// A load that succeeded releases the latch as one that failed

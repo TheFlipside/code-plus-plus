@@ -192,8 +192,8 @@ pub(crate) fn claim_borrow_free() {
 ///
 /// `notification` points at least at the `NMHDR` of a `WM_NOTIFY`, valid
 /// for the call, and at a whole `SCNotification` when a Scintilla
-/// control sent it.
-pub(crate) unsafe fn relay(notification: *const SCNotification) {
+/// control sent it. `main` is the main window.
+pub(crate) unsafe fn relay(main: HWND, notification: *const SCNotification) {
     if !sci_relay::is_active() || crate::quitting() {
         return;
     }
@@ -208,8 +208,18 @@ pub(crate) unsafe fn relay(notification: *const SCNotification) {
     // holds it.
     let free = FRAME_FREE.with(Cell::get)
         && !crate::PLUGIN_CALL_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    // A handler may run a message loop. What the workers bring would land
+    // in it, and a load that lands can take the document that is raising
+    // this off the view (`document_is_notifying`).
+    // SAFETY: as above.
+    let code = unsafe { (*notification).nmhdr.code };
+    let freeze = sci_relay::is_documents(code).then(|| crate::DrainFreeze::new(main));
     // SAFETY: the caller's contract is the engine's.
     unsafe { sci_relay::relay(notification, None, free) };
+    drop(freeze);
+    // What a handler asked for inside the document's notification waited
+    // for it to end.
+    crate::plugin_command::post_deferred();
 }
 
 /// Whether `hwnd` is a window of Scintilla's class.

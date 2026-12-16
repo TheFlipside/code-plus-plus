@@ -176,10 +176,9 @@ pub(crate) fn show() {
     // so a second `show()` dispatched into that window would overwrite
     // `JOB` and then clear it on *its* way out, leaving the outer
     // operation to render its remaining pages against `None` and emit
-    // blank paper with nothing reported. Unreachable from the menu today
-    // (AppKit disables the bar during the panel) but reachable the moment
-    // `dispatch_npp_menu_command` is wired on this backend, which §7.5
-    // still lists as outstanding.
+    // blank paper with nothing reported. The menu cannot do it (AppKit
+    // disables the bar during the panel); a plugin's timer asking for
+    // the Print command can (`crate::command`).
     if JOB.with(|j| j.borrow().is_some()) {
         tracing::warn!("print: a job is already running; ignoring the request");
         return;

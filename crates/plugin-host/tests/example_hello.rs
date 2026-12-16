@@ -81,8 +81,8 @@ fn example_hello_loads_and_publishes_its_func_items() {
     let funcs = info.func_items().expect("loaded plugin has func items");
     assert_eq!(
         funcs.len(),
-        8,
-        "example-hello publishes the eight commands listed below"
+        9,
+        "example-hello publishes the nine commands listed below"
     );
     assert_eq!(
         funcs[0].cmd_id, PLUGIN_CMD_ID_BASE,
@@ -134,6 +134,7 @@ fn example_hello_loads_and_publishes_its_func_items() {
             "Show Modeless Dialog",
             "Trim Trailing Spaces on Save",
             "Close Brackets While Typing",
+            "New Tab With Hello",
         ]
     );
 }

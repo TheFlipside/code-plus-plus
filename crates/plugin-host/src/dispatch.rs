@@ -1214,6 +1214,10 @@ pub trait HostServices {
     /// a file that does not need saving too; Code++ writes that buffer and
     /// answers `true`.
     fn save_current_file(&mut self) -> bool;
+    /// Run the menu command `cmd_id`, from [`NPPM_MENUCOMMAND`], for a
+    /// host that hands that message to the dispatcher. Code++'s backends do
+    /// not: a command runs plugin code, so each carries it out before the
+    /// dispatch ([`plugin_command`]).
     fn menu_command(&mut self, cmd_id: i32);
     fn make_current_buffer_dirty(&mut self);
     /// Set buffer `id`'s language, from [`NPPM_SETBUFFERLANGTYPE`] and
@@ -2541,6 +2545,9 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         }
 
         NPPM_MENUCOMMAND => {
+            // For a host that hands the message here. Code++'s backends
+            // carry a command out before the dispatch (`plugin_command`).
+            //
             // A User Defined Language's command switches the current
             // buffer to it here, since only the shell knows the UDLs, and
             // an EOL Conversion command converts the current buffer as
@@ -4180,6 +4187,68 @@ impl PluginSaveMessage {
     }
 }
 
+/// The menu command `(msg, wparam, lparam)` asks for, when it is a message
+/// a host carries out itself, before [`dispatch_nppm`] and outside the
+/// borrow of its state that a dispatch holds.
+///
+/// Two messages ask for one, and Notepad++ treats them alike:
+/// `NPPM_MENUCOMMAND`, whose `lParam` is the id, and a `WM_COMMAND` sent
+/// to the main window, whose `wParam` holds it in the low word. Both run
+/// the command before the plugin's `SendMessage` returns (measured,
+/// 8.9.9.1): a plugin asks for a new tab and writes into it on the next
+/// line. A command runs plugin code, the notifications of what it changed,
+/// and can put up a dialog, so it cannot be run from inside a dispatch.
+/// Handed to [`dispatch_nppm`] instead, `NPPM_MENUCOMMAND` still reaches
+/// [`HostServices::menu_command`].
+///
+/// `None` for every other message. On Windows a `WM_COMMAND` reaches the
+/// main window's own procedure, which reads it without this.
+///
+/// The host holds what this returns until the command has run
+/// ([`PluginCommandMessage`]).
+#[must_use]
+pub fn plugin_command(msg: u32, wparam: usize, lparam: isize) -> Option<PluginCommandMessage> {
+    match msg {
+        NPPM_MENUCOMMAND => {
+            // As `dispatch_nppm` does for the messages it is handed.
+            FULL_PATH_PROBE.set(None);
+            Some(PluginCommandMessage {
+                // The whole `int`, as Notepad++ reads it.
+                id: lparam as i32,
+                _ends_the_probe: Some(NextProbe(None)),
+            })
+        }
+        // Not an NPPM message, so it leaves the probe alone, as on
+        // Windows, where the dispatcher never sees it.
+        crate::ffi::WM_COMMAND => Some(PluginCommandMessage {
+            id: (wparam & 0xFFFF) as i32,
+            _ends_the_probe: None,
+        }),
+        _ => None,
+    }
+}
+
+/// A plugin's command message while its host carries the command out: the
+/// id it asks for ([`plugin_command`]).
+///
+/// An `NPPM_MENUCOMMAND` ends the `NPPM_GETFULLPATHFROMBUFFERID` probe on
+/// its thread as every NPPM message does, for the reason
+/// [`PluginSaveMessage`] gives: once as it arrives, and again when this is
+/// dropped.
+#[must_use = "hold it until the command has run"]
+pub struct PluginCommandMessage {
+    id: i32,
+    _ends_the_probe: Option<NextProbe>,
+}
+
+impl PluginCommandMessage {
+    /// The menu command id the message names.
+    #[must_use]
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+}
+
 /// The probe [`dispatch_nppm`] leaves for the next message, set as the
 /// message ends however it ends: none, unless the message is an
 /// `NPPM_GETFULLPATHFROMBUFFERID` probe. Setting it on the way out, rather
@@ -5787,6 +5856,52 @@ mod tests {
         // A message that is no save leaves the probe to the dispatcher.
         probe(&mut s);
         assert!(unsafe { plugin_save(NPPM_GETCURRENTBUFFERID, 0, 0) }.is_none());
+        assert_eq!(
+            full_path_into(&mut s, 7, &mut buf),
+            Some(MAX_PATH_TCHARS as isize)
+        );
+    }
+
+    /// Which messages ask for a menu command, and which id each names: the
+    /// whole `lParam` of `NPPM_MENUCOMMAND`, the low word of a
+    /// `WM_COMMAND`'s `wParam`.
+    #[test]
+    fn a_menu_command_is_read_from_the_two_messages_that_ask_for_one() {
+        let id = |msg, wparam, lparam| plugin_command(msg, wparam, lparam).map(|m| m.id());
+        let wm_command = crate::ffi::WM_COMMAND;
+        assert_eq!(id(NPPM_MENUCOMMAND, 7, 41_001), Some(41_001));
+        assert_eq!(id(NPPM_MENUCOMMAND, 0, 65_536 + 41_001), Some(106_537));
+        assert_eq!(id(NPPM_MENUCOMMAND, 0, -1), Some(-1));
+        assert_eq!(id(wm_command, 41_001, 7), Some(41_001));
+        assert_eq!(id(wm_command, 5 * 0x1_0000 + 41_001, 0), Some(41_001));
+        for msg in [NPPM_SETMENUITEMCHECK, NPPM_SAVECURRENTFILE, 0x0112, 0] {
+            assert_eq!(id(msg, 41_001, 41_001), None, "{msg}");
+        }
+    }
+
+    /// `NPPM_MENUCOMMAND` ends a full-path probe, as it arrives and again
+    /// when the command is done, as a save does; a `WM_COMMAND`, which is
+    /// no NPPM message, leaves it.
+    #[test]
+    fn a_menu_command_a_host_runs_itself_ends_the_full_path_probe() {
+        let long = "z".repeat(MAX_PATH_TCHARS);
+        let mut s = MockServices {
+            buffer_paths: vec![(7, PathBuf::from(&long))],
+            ..Default::default()
+        };
+        let probe =
+            |s: &mut MockServices| unsafe { dispatch_nppm(s, NPPM_GETFULLPATHFROMBUFFERID, 7, 0) };
+        let mut buf = vec![0xFFFFu16; 2 * MAX_PATH_TCHARS];
+        probe(&mut s);
+        let message = plugin_command(NPPM_MENUCOMMAND, 0, 41_001).expect("a command");
+        assert_eq!(full_path_into(&mut s, 7, &mut buf), Some(-1));
+        probe(&mut s);
+        drop(message);
+        assert_eq!(full_path_into(&mut s, 7, &mut buf), Some(-1));
+        assert!(buf.iter().all(|&u| u == 0xFFFF), "nothing written");
+
+        probe(&mut s);
+        drop(plugin_command(crate::ffi::WM_COMMAND, 41_001, 0).expect("a command"));
         assert_eq!(
             full_path_into(&mut s, 7, &mut buf),
             Some(MAX_PATH_TCHARS as isize)

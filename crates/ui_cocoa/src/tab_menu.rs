@@ -328,7 +328,7 @@ fn swatch_bmp(rgb: u32, side: u32, border: u32) -> Vec<u8> {
 
 /// Carry out `command` on the tab in front, which is the tab with buffer
 /// id `id`.
-fn run(command: TabCommand, id: i32) {
+pub(crate) fn run(command: TabCommand, id: i32) {
     match command {
         TabCommand::Close => {
             crate::action_close_tab();

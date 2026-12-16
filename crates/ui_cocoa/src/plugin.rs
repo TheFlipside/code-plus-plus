@@ -210,7 +210,7 @@ fn is_known_scintilla(hwnd: *mut c_void) -> bool {
 /// our thread" and marshal a call that is already on the right one —
 /// which on this backend is a **process abort**, not a detour. See
 /// [`send_sci_on_main`].
-fn on_main_thread() -> bool {
+pub(crate) fn on_main_thread() -> bool {
     MainThreadMarker::new().is_some()
 }
 
@@ -403,6 +403,11 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     // it, which is `plugin_save`'s contract.
     if let Some(message) = unsafe { codepp_plugin_host::plugin_save(msg, wparam, lparam) } {
         return crate::answer_plugin_save(message.save());
+    }
+    // A menu command is carried out here for the same reason, and before
+    // the plugin's `SendMessage` returns (`crate::command`).
+    if let Some(message) = codepp_plugin_host::plugin_command(msg, wparam, lparam) {
+        return crate::command::answer(message.id());
     }
     let routed = with_state(|st| {
         let handles = HostHandles {
@@ -1283,8 +1288,28 @@ fn plugin_scintilla_parent(
 /// in: the main window, or a floating dock window. What a plugin can
 /// reach of them is its own docked panel's window — `[view window]` — and
 /// passing that for a window of its own is the mistake the callers name.
-fn is_host_window(window: &NSWindow, main_window: &NSWindow) -> bool {
+pub(crate) fn is_host_window(window: &NSWindow, main_window: &NSWindow) -> bool {
     std::ptr::eq(window, main_window) || window.downcast_ref::<crate::dock::FloatWindow>().is_some()
+}
+
+/// Whether what is at `point` in `window`, in the window's coordinates,
+/// is a plugin's docked panel or inside one.
+pub(crate) fn is_over_plugin_panel(window: &NSWindow, point: objc2_foundation::NSPoint) -> bool {
+    // The content view fills the frame view it sits in, whose coordinates
+    // are the window's, and `hitTest:` takes its superview's.
+    window
+        .contentView()
+        .and_then(|content| content.hitTest(point))
+        .is_some_and(|view| inside_plugin_panel(&view))
+}
+
+/// Whether the view with `window`'s keyboard focus is in a plugin's docked
+/// panel.
+pub(crate) fn focus_is_in_plugin_panel(window: &NSWindow) -> bool {
+    window
+        .firstResponder()
+        .and_then(|responder| responder.downcast::<NSView>().ok())
+        .is_some_and(|view| inside_plugin_panel(&view))
 }
 
 /// Whether `view` is a plugin's docked panel or inside one: some view
@@ -1528,7 +1553,13 @@ pub(crate) fn add_toolbar_icon(
         );
         return false;
     }
-    let Some(label) = COMMAND_LABELS.with(|labels| labels.borrow().get(&cmd_id).cloned()) else {
+    let label = COMMAND_LABELS.with(|labels| labels.borrow().get(&cmd_id).cloned());
+    // An id a plugin allocated has no menu item, and so no label.
+    let allocated = || {
+        (codepp_plugin_host::PLUGIN_ALLOC_CMD_BASE..codepp_plugin_host::PLUGIN_ALLOC_CMD_LIMIT)
+            .contains(&cmd_id)
+    };
+    let Some(label) = label.or_else(|| allocated().then(String::new)) else {
         tracing::warn!(
             cmd_id,
             "NPPM_ADDTOOLBARICON: refused: no loaded plugin publishes that command"
@@ -3653,10 +3684,8 @@ thread_local! {
 /// Record the mark a plugin set on one of its items through
 /// `NPPM_SETMENUITEMCHECK`, and show it on the item at once if the
 /// Plugins menu is open. `false` when `cmd_id` is none of the loaded
-/// plugins' commands — the built-in `IDM_*` ids are not mapped on this
-/// backend, as they are not for `NPPM_MENUCOMMAND` (the dispatcher maps
-/// only a User Defined Language's command there), and the View menu's
-/// own marks come from live state in `validateMenuItem:` anyway.
+/// plugins' commands — a built-in `IDM_*` id marks nothing on this
+/// backend, and the View menu's own marks come from live state in `validateMenuItem:` anyway.
 ///
 /// Called from inside the dispatch's state borrow, so it touches only
 /// this module's own record and the menu item itself: `main_menu` is the
@@ -3837,6 +3866,7 @@ fn rebuild_menu(menu: &NSMenu, actions: &Actions, mtm: MainThreadMarker) {
 pub(crate) fn on_plugin_command(cmd_id: i32) {
     let cmd = with_state(|st| st.shell.lookup_plugin_command(cmd_id)).flatten();
     let Some(cmd) = cmd else {
+        tell_of_allocated_command(cmd_id);
         return;
     };
     // SAFETY: `cmd` is a plugin `FuncItem.p_func`, invoked on the UI
@@ -3848,6 +3878,30 @@ pub(crate) fn on_plugin_command(cmd_id: i32) {
     // chrome half matters for the same reason every other buffer-mutating
     // path here needs it: `SCN_MODIFIED` fired synchronously inside the
     // edit, while the borrow above was held, and was declined.
+    crate::drain_shell();
+    crate::refresh_tab_chrome();
+}
+
+/// Tell every plugin that the command `cmd_id`, one a plugin allocated with
+/// `NPPM_ALLOCATECMDID`, was chosen: from a toolbar button of the plugin's,
+/// or because a plugin asked for it. An id nobody allocated is nobody's.
+/// The plugins hear it at their `messageProc`, all of them, as in
+/// Notepad++.
+fn tell_of_allocated_command(cmd_id: i32) {
+    let targets = with_state(|st| st.shell.allocated_command_targets(cmd_id)).unwrap_or_default();
+    if targets.is_empty() {
+        return;
+    }
+    for target in targets {
+        if crate::quitting() {
+            return;
+        }
+        // SAFETY: on the UI thread with nothing borrowed; the plugin's
+        // library stays mapped. The boundary is for the host's own code.
+        crate::at_callback_boundary("plugin:allocated_command", (), || unsafe {
+            target.send_command(cmd_id);
+        });
+    }
     crate::drain_shell();
     crate::refresh_tab_chrome();
 }

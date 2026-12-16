@@ -76,8 +76,7 @@ pub(crate) const SECOND_VIEW_BUFFER_ID: isize = i32::MAX as isize;
 pub(crate) const SECOND_VIEW_BUFFER_NAME: &str = "new 1";
 
 /// How long the harness pumps messages after each step, so messages a
-/// plugin posted (to itself, or `NPPM_MENUCOMMAND`'s `WM_COMMAND`) land
-/// before the next step and before the report.
+/// plugin posted land before the next step and before the report.
 const SETTLE: Duration = Duration::from_millis(250);
 
 /// How old a scratch folder from an earlier run must be before a new
@@ -716,6 +715,22 @@ unsafe extern "system" fn host_proc(
 fn on_host_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
     if is_host_message(msg) {
         LOG.with_borrow_mut(|log| *log.host.entry(msg).or_insert(0) += 1);
+        // A plugin's command, asked for with `NPPM_MENUCOMMAND`, runs
+        // before the message returns, as in the editor, so outside the
+        // borrow a dispatch holds. One of Notepad++'s goes to the
+        // dispatcher, which records it: the harness has no such commands.
+        let command = codepp_plugin_host::plugin_command(msg, wparam.0, lparam.0)
+            .filter(|message| is_plugin_cmd_id(message.id()));
+        if let Some(message) = command {
+            let id = message.id();
+            let recorded = with_state(|h| h.rec.request(format!("menu command {id}")));
+            if recorded.is_some() {
+                run_plugin_command(id);
+                return Some(1);
+            }
+            LOG.with_borrow_mut(|log| *log.declined.entry(msg).or_insert(0) += 1);
+            return Some(0);
+        }
         let answered = with_state(|h| {
             let mut bridge = Bridge(h);
             // SAFETY: the plugin's pointers are its own to keep valid
@@ -760,13 +775,7 @@ fn on_host_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
             if !is_plugin_cmd_id(id) {
                 return None;
             }
-            let command: Option<PluginCommand> =
-                with_state(|h| h.host.lookup_command(id)).flatten();
-            if let Some(command) = command {
-                // SAFETY: on the UI thread, nothing borrowed, the host
-                // alive; the plugin's library stays mapped.
-                unsafe { command.run() };
-            }
+            run_plugin_command(id);
             Some(0)
         }
         WM_SIZE => {
@@ -803,6 +812,24 @@ fn on_host_message(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
             Some(0)
         }
         _ => None,
+    }
+}
+
+/// Run the plugin command `id`: the plugin's menu item, or, for one a
+/// plugin allocated with `NPPM_ALLOCATECMDID`, every plugin's
+/// `messageProc`, as in the editor.
+fn run_plugin_command(id: i32) {
+    let command: Option<PluginCommand> = with_state(|h| h.host.lookup_command(id)).flatten();
+    if let Some(command) = command {
+        // SAFETY: on the UI thread, nothing borrowed, the host alive; the
+        // plugin's library stays mapped.
+        unsafe { command.run() };
+        return;
+    }
+    let targets = with_state(|h| h.host.allocated_command_targets(id)).unwrap_or_default();
+    for target in targets {
+        // SAFETY: as above.
+        unsafe { target.send_command(id) };
     }
 }
 

@@ -54,6 +54,12 @@ pub const SCN_FIRST: u32 = 2000;
 pub const SCN_LAST: u32 = 2999;
 /// `SCN_CHARADDED`.
 pub const SCN_CHARADDED: u32 = 2001;
+/// `SCN_SAVEPOINTREACHED`.
+pub const SCN_SAVEPOINTREACHED: u32 = 2002;
+/// `SCN_SAVEPOINTLEFT`.
+pub const SCN_SAVEPOINTLEFT: u32 = 2003;
+/// `SCN_MODIFYATTEMPTRO`.
+pub const SCN_MODIFYATTEMPTRO: u32 = 2004;
 /// `SCN_UPDATEUI`.
 pub const SCN_UPDATEUI: u32 = 2007;
 /// `SCN_MODIFIED`.
@@ -61,6 +67,8 @@ pub const SCN_MODIFIED: u32 = 2008;
 /// `SCN_MACRORECORD`: `lParam` is the recorded message's, which for
 /// `SCI_REPLACESEL` and its like points at text.
 pub const SCN_MACRORECORD: u32 = 2009;
+/// `SCN_NEEDSHOWN`.
+pub const SCN_NEEDSHOWN: u32 = 2011;
 /// `SCN_USERLISTSELECTION`: `text` is a NUL-terminated string.
 pub const SCN_USERLISTSELECTION: u32 = 2014;
 /// `SCN_URIDROPPED`: `text` is a NUL-terminated string.
@@ -167,6 +175,9 @@ thread_local! {
     static DROPPED: Cell<u64> = const { Cell::new(0) };
     /// How many deliveries are under way, one inside the other.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// How many of the deliveries under way run inside a notification the
+    /// document raised: see [`document_is_notifying`].
+    static DOCUMENT_NOTIFYING: Cell<u32> = const { Cell::new(0) };
     /// Set while [`flush`] is delivering the queue.
     static FLUSHING: Cell<bool> = const { Cell::new(false) };
 }
@@ -245,6 +256,44 @@ pub fn is_flushing() -> bool {
     FLUSHING.with(Cell::get)
 }
 
+/// Whether a plugin is being told of something from inside a notification
+/// Scintilla's document raised, so that the caller runs with that document
+/// still on the stack.
+///
+/// The document walks its list of views as it raises one, and goes on with
+/// itself afterwards. A view taken off it meanwhile, as bringing another
+/// tab to the front does, changes the list under the walk, and the last
+/// reference dropped, as closing the tab does, frees the document that is
+/// running (read in Scintilla's `Document.cxx`). So a backend keeps a menu
+/// command a plugin asks for from there until the notification is over.
+///
+/// A plugin may also run a message loop of its own in there, and whatever
+/// that loop hands the host has the same reach. Each backend holds back
+/// what can bring another document to the view: the user's input to the
+/// host's own windows, a dropped file, what the workers bring, and the
+/// autosave, which shows each modified tab's document for a moment.
+#[must_use]
+pub fn document_is_notifying() -> bool {
+    DOCUMENT_NOTIFYING.with(Cell::get) > 0
+}
+
+/// Whether `code` is a notification raised while the document is at work,
+/// as against one of the view's: `Document`'s own `Notify*` walks, the
+/// styling it asks for, and `SCN_NEEDSHOWN`, which a view raises from its
+/// part of the walk for a modification of folded lines.
+#[must_use]
+pub fn is_documents(code: u32) -> bool {
+    matches!(
+        code,
+        SCN_FIRST
+            | SCN_MODIFIED
+            | SCN_SAVEPOINTREACHED
+            | SCN_SAVEPOINTLEFT
+            | SCN_MODIFYATTEMPTRO
+            | SCN_NEEDSHOWN
+    )
+}
+
 /// Whether [`relay`] would do anything at all: a plugin is loaded and
 /// the shutdown has not been announced. For a backend that has work of
 /// its own to do before it can call [`relay`].
@@ -300,6 +349,8 @@ pub unsafe fn relay(
         copy.nmhdr.hwnd_from = hwnd;
     }
     if free && !FLUSHING.with(Cell::get) && DEPTH.with(Cell::get) < MAX_NESTED {
+        // Over the flush too: its handlers run inside this notification.
+        let _document = is_documents(code).then(DocumentNotifying::enter);
         // What waited was raised earlier. A flush stops at its budget, so
         // it can leave some waiting, and this one then waits behind them.
         flush();
@@ -378,6 +429,23 @@ struct Flushing;
 impl Drop for Flushing {
     fn drop(&mut self) {
         FLUSHING.with(|f| f.set(false));
+    }
+}
+
+/// Counts a delivery from inside a document's notification until dropped
+/// ([`document_is_notifying`]).
+struct DocumentNotifying;
+
+impl DocumentNotifying {
+    fn enter() -> Self {
+        DOCUMENT_NOTIFYING.with(|n| n.set(n.get() + 1));
+        Self
+    }
+}
+
+impl Drop for DocumentNotifying {
+    fn drop(&mut self) {
+        DOCUMENT_NOTIFYING.with(|n| n.set(n.get().saturating_sub(1)));
     }
 }
 
@@ -619,6 +687,63 @@ mod tests {
         assert_eq!(seen[1].position, 5);
         assert_eq!(n.position, 5, "the original was written to");
         assert_eq!(crate::calling_plugin(), None);
+    }
+
+    /// A handler can ask whether it runs inside a notification of the
+    /// document's own, the queue's delivered from there included, and the
+    /// answer is gone with the notification.
+    #[test]
+    fn a_documents_own_notification_is_known_for_as_long_as_it_lasts() {
+        thread_local! {
+            static INSIDE: RefCell<Vec<(u32, bool)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn ask(n: *const SCNotification) {
+            let code = unsafe { (*n).nmhdr.code };
+            INSIDE.with(|i| i.borrow_mut().push((code, document_is_notifying())));
+            if code == SCN_SAVEPOINTLEFT {
+                // One of the view's, raised from inside the document's.
+                let nested = note(SCN_UPDATEUI, 0);
+                unsafe { relay(&raw const nested, None, true) };
+            }
+        }
+        add_test_targets(&[ask]);
+        let raise = |n: SCNotification, free: bool| {
+            unsafe { relay(&raw const n, None, free) };
+            assert!(!document_is_notifying());
+            INSIDE.with(|i| std::mem::take(&mut *i.borrow_mut()))
+        };
+        for code in [
+            SCN_FIRST,
+            SCN_SAVEPOINTREACHED,
+            SCN_MODIFYATTEMPTRO,
+            SCN_NEEDSHOWN,
+        ] {
+            assert_eq!(raise(note(code, 0), true), [(code, true)]);
+        }
+        assert_eq!(
+            raise(modified(SC_MOD_INSERTTEXT, 0, b"a"), true),
+            [(SCN_MODIFIED, true)]
+        );
+        for code in [SCN_CHARADDED, SCN_UPDATEUI] {
+            assert_eq!(raise(note(code, 0), true), [(code, false)]);
+        }
+        assert_eq!(
+            raise(note(SCN_SAVEPOINTLEFT, 0), true),
+            [(SCN_SAVEPOINTLEFT, true), (SCN_UPDATEUI, true)]
+        );
+        // One that waited is told of outside Scintilla, whatever it is;
+        // unless the delivery it goes out with is made inside another.
+        assert_eq!(raise(note(SCN_SAVEPOINTREACHED, 0), false), []);
+        flush();
+        assert_eq!(
+            INSIDE.with(|i| std::mem::take(&mut *i.borrow_mut())),
+            [(SCN_SAVEPOINTREACHED, false)]
+        );
+        assert_eq!(raise(note(SCN_CHARADDED, 0), false), []);
+        assert_eq!(
+            raise(note(SCN_SAVEPOINTREACHED, 0), true),
+            [(SCN_CHARADDED, true), (SCN_SAVEPOINTREACHED, true)]
+        );
     }
 
     #[test]
@@ -1011,8 +1136,15 @@ mod tests {
         };
         assert_eq!(value("SCN_STYLENEEDED"), i64::from(SCN_FIRST));
         assert_eq!(value("SCN_CHARADDED"), i64::from(SCN_CHARADDED));
+        assert_eq!(
+            value("SCN_SAVEPOINTREACHED"),
+            i64::from(SCN_SAVEPOINTREACHED)
+        );
+        assert_eq!(value("SCN_SAVEPOINTLEFT"), i64::from(SCN_SAVEPOINTLEFT));
+        assert_eq!(value("SCN_MODIFYATTEMPTRO"), i64::from(SCN_MODIFYATTEMPTRO));
         assert_eq!(value("SCN_UPDATEUI"), i64::from(SCN_UPDATEUI));
         assert_eq!(value("SCN_MODIFIED"), i64::from(SCN_MODIFIED));
+        assert_eq!(value("SCN_NEEDSHOWN"), i64::from(SCN_NEEDSHOWN));
         assert_eq!(value("SCN_MACRORECORD"), i64::from(SCN_MACRORECORD));
         assert_eq!(
             value("SCN_USERLISTSELECTION"),

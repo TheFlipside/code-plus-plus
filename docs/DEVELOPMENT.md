@@ -669,8 +669,8 @@ disagrees. A second pass fetches upstream's `Docking.h` and
 `crates/plugin-host/src/ffi.rs` and `crates/plugin-sdk/src/lib.rs`. A
 third pass fetches upstream's `menuCmdID.h` and diffs the `IDM_*` menu
 command ids in `plugins/nppcompat-headers/menuCmdID.h` and
-`crates/plugin-host/src/idm.rs`, which is where `ui_win32` takes the ids
-it maps for `NPPM_MENUCOMMAND`. A fourth pass reads the `enum LangType`
+`crates/plugin-host/src/idm.rs`, whose ids `codepp_shell`'s
+`host_command` reads for `NPPM_MENUCOMMAND` on every backend. A fourth pass reads the `enum LangType`
 in upstream's `Notepad_plus_msgs.h`, which numbers the languages by
 position, and diffs the enum in our header of that name and the
 `lang_ids!` list in `crates/core/src/lang.rs`. There a language

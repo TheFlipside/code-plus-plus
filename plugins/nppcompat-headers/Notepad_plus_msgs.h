@@ -605,15 +605,13 @@ typedef struct sessionInfo_ {
  *     immediately after this call returns.
  *     wParam must be a plugin command id: any other id, a
  *     Notepad++ command's included, returns FALSE, where
- *     Notepad++ adds the button. On Windows that is one of a
- *     plugin's menu commands or an NPPM_ALLOCATECMDID id; on
- *     macOS and Linux, one of the loaded plugins' own menu
- *     commands only (below).
+ *     Notepad++ adds the button. That is one of a plugin's menu
+ *     commands or an NPPM_ALLOCATECMDID id, on every platform.
  *     On macOS hToolbarIcon is an NSImage*, which the host
  *     retains, so the plugin may release its own reference once
- *     this returns. wParam must be one of the loaded plugins'
- *     own commands; the button runs it as the menu item does,
- *     shows the item's label as its tooltip and its check mark
+ *     this returns. The button runs a menu command as the menu
+ *     item does, shows the item's label as its tooltip (one with
+ *     an allocated id has none) and its check mark
  *     (NPPM_SETMENUITEMCHECK) as pressed, and a second call for
  *     the same command replaces the image. Plugins may add 64
  *     buttons in all.
@@ -710,12 +708,17 @@ typedef struct CommunicationInfo_ {
     void*        info;            /* sender-defined opaque payload */
 } CommunicationInfo;
 #endif
-/* v1: invoke the menu command identified by lParam (cmdID). A User
- *     Defined Language's command (see NPPM_GETNBUSERLANG) switches the
- *     current buffer to that language, and IDM_FORMAT_TODOS,
- *     IDM_FORMAT_TOUNIX and IDM_FORMAT_TOMAC (Edit -> EOL Conversion)
- *     convert its line endings as NPPM_SETBUFFERFORMAT does, whatever its
- *     format already is, on every platform. */
+/* v1: run the menu command lParam names: one of menuCmdID.h's, a
+ *     plugin's own menu item by its FuncItem._cmdID, or an id allocated
+ *     with NPPM_ALLOCATECMDID. The command has run when the message
+ *     returns; menuCmdID.h has the two exceptions. A User Defined
+ *     Language's command (see NPPM_GETNBUSERLANG) switches the current
+ *     buffer to that language. Returns 1 whatever lParam is; from a
+ *     thread other than the host's UI thread, 0 on Linux and macOS,
+ *     with nothing run. A WM_COMMAND sent to the npp handle, with the
+ *     id in wParam's low word, does the same on every platform.
+ *     Commands nest eight deep: one asked for from inside eight others,
+ *     by a handler of what they changed, is not run. */
 #define NPPM_MENUCOMMAND                  (NPPMSG + 48)
 /* v3: open the tab-bar context menu programmatically.
  *     wParam: view (0 = primary, 1 = secondary).
@@ -882,7 +885,12 @@ typedef struct CommunicationInfo_ {
  *             `*lParam .. *lParam + wParam`),
  *             FALSE on bad args (count <= 0, NULL out) or pool
  *             exhaustion. Code++ pool: 61_000..65_500 (4500 ids).
- *             Allocations are durable for the host's lifetime. */
+ *             Allocations are durable for the host's lifetime.
+ *     When one of the ids is chosen, from a toolbar button or a
+ *     control of the plugin's or by NPPM_MENUCOMMAND or WM_COMMAND,
+ *     every loaded plugin's messageProc is called with WM_COMMAND,
+ *     wParam the id and lParam 0, as in Notepad++; a notify code the
+ *     command carried is dropped. */
 #define NPPM_ALLOCATECMDID                (NPPMSG + 81)
 /* v3: reserve `wParam` consecutive Scintilla marker numbers.
  *     Same shape as `NPPM_ALLOCATECMDID`. Code++ pool: 25..=31

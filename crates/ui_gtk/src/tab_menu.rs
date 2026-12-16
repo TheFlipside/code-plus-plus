@@ -218,7 +218,7 @@ pub(crate) fn rgb_f64(rgb: u32) -> (f64, f64, f64) {
 }
 
 /// Carry out `command` for the tab `id`, if it is still in front.
-fn run(id: i32, command: TabCommand) {
+pub(crate) fn run(id: i32, command: TabCommand) {
     use crate::menu::ContainingAction;
     use TabCommand as C;
     if !crate::active_tab_is(id) {

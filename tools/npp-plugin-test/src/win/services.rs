@@ -32,10 +32,10 @@ use codepp_core::LangType;
 use codepp_editor::EditorHandle;
 use codepp_plugin_host::dispatch::{L_USER, MAIN_VIEW};
 use codepp_plugin_host::{
-    docking::answers_hwnd_lookup, is_plugin_cmd_id, read_dock_disp_info, BufferPathName,
-    CursorText, DockDialogParams, HostServices, Hwnd, NppDarkModeColors, ShortcutKey,
-    LINENUMWIDTH_CONSTANT, LINENUMWIDTH_DYNAMIC, MAX_PLUGIN_SCINTILLAS, NPPMAINMENU, NPPPLUGINMENU,
-    UNI_COOKIE, WIN_FORMAT,
+    docking::answers_hwnd_lookup, read_dock_disp_info, BufferPathName, CursorText,
+    DockDialogParams, HostServices, Hwnd, NppDarkModeColors, ShortcutKey, LINENUMWIDTH_CONSTANT,
+    LINENUMWIDTH_DYNAMIC, MAX_PLUGIN_SCINTILLAS, NPPMAINMENU, NPPPLUGINMENU, UNI_COOKIE,
+    WIN_FORMAT,
 };
 use codepp_scintilla_sys::{
     ScintillaDirectFunction, SCI_GETDIRECTFUNCTION, SCI_GETDIRECTPOINTER, SCI_GETZOOM,
@@ -43,11 +43,11 @@ use codepp_scintilla_sys::{
     STYLE_DEFAULT,
 };
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CheckMenuItem, CreateWindowExW, IsWindow, PostMessageW, SendMessageW, MF_BYCOMMAND, MF_CHECKED,
-    MF_UNCHECKED, WINDOW_EX_STYLE, WM_COMMAND, WS_CHILD, WS_CLIPCHILDREN, WS_HSCROLL, WS_VSCROLL,
+    CheckMenuItem, CreateWindowExW, IsWindow, SendMessageW, MF_BYCOMMAND, MF_CHECKED, MF_UNCHECKED,
+    WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_HSCROLL, WS_VSCROLL,
 };
 
 use super::{
@@ -191,7 +191,7 @@ struct Dock {
 }
 
 impl Recorder {
-    fn request(&self, what: String) {
+    pub(crate) fn request(&self, what: String) {
         self.requests.borrow_mut().push(what);
     }
 
@@ -381,20 +381,8 @@ impl HostServices for Bridge<'_> {
 
     fn menu_command(&mut self, cmd_id: i32) {
         self.0.rec.request(format!("menu command {cmd_id}"));
-        // A plugin's own command runs from the message loop, as the
-        // editor posts it. A built-in command is only recorded: the
-        // harness has no editor commands to run.
-        if is_plugin_cmd_id(cmd_id) {
-            // SAFETY: posting only enqueues.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(self.0.env.npp),
-                    WM_COMMAND,
-                    WPARAM(usize::try_from(cmd_id).unwrap_or(0)),
-                    LPARAM(0),
-                );
-            }
-        }
+        // Only recorded: the harness has none of Notepad++'s commands, and
+        // a plugin's own never gets here (`on_host_message`).
     }
 
     fn make_current_buffer_dirty(&mut self) {
