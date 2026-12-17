@@ -244,4 +244,101 @@ mod tests {
         // No watches registered — drop should not panic or hang.
         drop(watcher);
     }
+
+    /// Stopping a watch while its folder changes must not stop the
+    /// watcher for good, nor any other thread that has a folder open.
+    ///
+    /// notify 8.2.0 closed the watched folder's handle before the read
+    /// pending on it was over. A read that had just finished then started
+    /// the next one on a handle value Windows had meanwhile given to
+    /// whoever opened a folder last, and both waited for good
+    /// (DESIGN.md §7.4; notify-rs/notify#1051, fixed in 8.2.2). Here one
+    /// thread keeps the watched folder changing, others open and read a
+    /// folder nothing changes, and the watch is made and stopped over and
+    /// over. Each `watch` waits for the stop before it, so a hang shows
+    /// as rounds that no longer advance: under 8.2.0 nearly every run
+    /// has one.
+    #[cfg(windows)]
+    #[test]
+    fn stopping_watches_in_a_changing_folder_hangs_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        /// Watches made and stopped.
+        const ROUNDS: usize = 3000;
+        /// How long no round may end before that counts as a hang. A
+        /// round takes a few milliseconds; a hang lasts for good.
+        const PATIENCE: Duration = Duration::from_secs(30);
+
+        /// Tells the other threads to stop, however its holder ends.
+        struct Over(Arc<AtomicBool>);
+        impl Drop for Over {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let quiet = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched.txt");
+        std::fs::write(&file, b"v").unwrap();
+
+        let over = Arc::new(AtomicBool::new(false));
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let mut others = Vec::new();
+        {
+            let (over, path) = (Arc::clone(&over), file.clone());
+            others.push(std::thread::spawn(move || {
+                while !over.load(Ordering::Relaxed) {
+                    let _ = std::fs::write(&path, b"changed");
+                }
+            }));
+        }
+        for _ in 0..3 {
+            let (over, folder) = (Arc::clone(&over), quiet.path().to_path_buf());
+            others.push(std::thread::spawn(move || {
+                while !over.load(Ordering::Relaxed) {
+                    let _ = std::fs::read_dir(&folder).map(Iterator::count);
+                }
+            }));
+        }
+        let watching = {
+            let (over, rounds) = (Over(Arc::clone(&over)), Arc::clone(&rounds));
+            std::thread::spawn(move || {
+                let _over = over;
+                // Nobody listens; what the watcher sends is dropped.
+                let (tx, _) = unbounded::<FileChange>();
+                let mut watcher = FileWatcher::new(tx).unwrap();
+                for _ in 0..ROUNDS {
+                    watcher.watch(&file).unwrap();
+                    watcher.unwatch(&file).unwrap();
+                    rounds.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+
+        let mut seen = 0;
+        let mut since = Instant::now();
+        while !(watching.is_finished() && others.iter().all(std::thread::JoinHandle::is_finished)) {
+            let now = rounds.load(Ordering::Relaxed);
+            if now != seen {
+                (seen, since) = (now, Instant::now());
+            }
+            if since.elapsed() >= PATIENCE {
+                drop(Over(over));
+                // Removing the folders would free the stuck threads, or
+                // join them. They stay behind instead.
+                let (dir, quiet) = (dir.keep(), quiet.keep());
+                panic!(
+                    "a thread hung after {seen} of {ROUNDS} watches of {dir:?}, beside {quiet:?}"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // An error, unlike a hang, ends its thread and is told here.
+        watching.join().expect("the watching thread");
+        for other in others {
+            other.join().expect("a thread beside the watch");
+        }
+    }
 }

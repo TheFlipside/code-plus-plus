@@ -83,7 +83,10 @@ glib-sys = "0.18"
 # the panel key's `flock` and entropy calls, and `mkfifo` in tests. Not
 # a general-purpose escape hatch. MIT OR Apache-2.0.
 libc = "0.2"
-notify = "8"
+# File watching. Not below 8.2.2: on Windows an earlier one can hang
+# itself and another thread for good when a watch is stopped while its
+# folder changes (DESIGN.md §7.4; notify-rs/notify#1051). CC0-1.0.
+notify = "8.2.2"
 # Objective-C runtime bindings for `ui_cocoa`. `objc2` is the successor
 # to the unmaintained `objc`/`cocoa` crates and is what DESIGN.md §4.3
 # specifies; it provides the message-send machinery and `Retained<T>`,
