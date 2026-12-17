@@ -73,6 +73,10 @@ pub struct GtkUiState {
     /// single-view: tabs switch documents under it via
     /// `SCI_SETDOCPOINTER`, exactly as Win32 does.
     pub editor: EditorHandle,
+    /// The hidden second view, once a plugin has been loaded: what plugins
+    /// are handed as `NppData._scintillaSecondHandle`
+    /// (`crate::plugin::ensure_second_view`).
+    pub second_view: Option<SecondView>,
     /// The Document Map's miniature Scintilla widget, held for the same
     /// reason as [`Self::sci_widget`]: a `GObject` reference for the whole
     /// session so [`Self::docmap_editor`]'s raw pointers never dangle.
@@ -137,6 +141,25 @@ pub struct GtkUiState {
     pub select_mark: SelectMarkMode,
 }
 
+/// The hidden second editor view. Made once, then held for the process
+/// like the main one, and for the same reason ([`GtkUiState::sci_widget`]).
+pub struct SecondView {
+    /// The reference that keeps it alive, whatever becomes of the
+    /// container it is in.
+    pub second_widget: gtk::Widget,
+    /// Its direct-call handle.
+    pub editor: EditorHandle,
+}
+
+impl SecondView {
+    /// Its `ScintillaObject*`, the handle plugins know it by.
+    pub fn ptr(&self) -> *mut std::ffi::c_void {
+        use gtk::glib::translate::ToGlibPtr;
+        let widget: *mut gtk::ffi::GtkWidget = self.second_widget.to_glib_none().0;
+        widget.cast()
+    }
+}
+
 /// The `UiPlatform` implementor. Cheap to build; see the module docs.
 ///
 /// Deliberately a value rather than a borrow of [`GtkUiState`]: that is
@@ -144,6 +167,10 @@ pub struct GtkUiState {
 pub struct GtkUi {
     pub window: gtk::Window,
     pub editor: EditorHandle,
+    /// The hidden second view's handle ([`GtkUiState::second_view`]):
+    /// styled and set up with the main view, and changed places with it by
+    /// [`codepp_shell::UiPlatform::swap_views`].
+    pub second_view: Option<EditorHandle>,
     pub status: StatusBar,
     /// The menu strip (menu bar + right-shortcut group), for the menu-hide
     /// toggle — hiding it hides both, matching Win32. See
@@ -194,6 +221,7 @@ impl GtkUiState {
         let ui = GtkUi {
             window: self.window.clone(),
             editor: self.editor,
+            second_view: self.second_view.as_ref().map(|view| view.editor),
             status: self.status.clone(),
             menu_row: self.menu_row.clone(),
             toolbar: self.toolbar.clone(),

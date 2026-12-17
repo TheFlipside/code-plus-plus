@@ -89,6 +89,12 @@ impl GtkUi {
         out
     }
 
+    /// The editor views that share the user's settings: the main one and,
+    /// once it is made, the hidden second one.
+    fn editor_views(&self) -> impl Iterator<Item = EditorHandle> {
+        [Some(self.editor), self.second_view].into_iter().flatten()
+    }
+
     /// Scroll the caret into view only if it has gone off-screen, so a
     /// find that lands on an already-visible match does not jolt the
     /// viewport. Port of `ui_win32::center_caret_if_offscreen`.
@@ -147,6 +153,18 @@ fn apply_predefined_styles(editor: &EditorHandle, palette: &codepp_editor::theme
     codepp_editor::theme::apply_caret_and_selection(editor, palette);
 }
 
+/// What a fresh document bound to `editor` needs, being per-document state
+/// Scintilla starts every one without.
+pub(crate) fn prepare_new_document(editor: &EditorHandle) {
+    // Tab width: without this a GTK buffer would render tabs at
+    // Scintilla's built-in 8 columns while the Win32 build uses 4 — the
+    // same file looking different on the two backends.
+    editor.send(SCI_SETTABWIDTH, TAB_WIDTH_SPACES, 0);
+    // Change-history tracking. The margin itself is view-level
+    // (configured once in `apply_predefined_styles`).
+    editor.enable_change_history();
+}
+
 /// Read the whole document out of `editor` as a `String`.
 ///
 /// Free function rather than a method so `capture_text_from_doc` can
@@ -197,16 +215,7 @@ impl UiPlatform for GtkUi {
             self.editor.send(SCI_SETDOCPOINTER, 0, doc);
         }
         if fresh {
-            // Tab width is *per-document* state in Scintilla, so it has
-            // to be set on each new document rather than once at
-            // startup. Without this a GTK buffer would render tabs at
-            // Scintilla's built-in 8 columns while the Win32 build uses
-            // 4 — the same file looking different on the two backends.
-            self.editor.send(SCI_SETTABWIDTH, TAB_WIDTH_SPACES, 0);
-            // Change-history tracking is per-document too: every fresh
-            // SCI_CREATEDOCUMENT starts with it off. The margin itself is
-            // view-level (configured once in apply_predefined_styles).
-            self.editor.enable_change_history();
+            prepare_new_document(&self.editor);
         }
         doc
     }
@@ -305,20 +314,20 @@ impl UiPlatform for GtkUi {
         let bg = codepp_core::colour::to_colorref(bg_rgb);
         let palette = codepp_editor::theme::palette(self.colour_scheme);
 
-        self.editor.style_set_font(STYLE_DEFAULT, &entry.font_name);
-        self.editor
-            .style_set_size(STYLE_DEFAULT, i32::from(entry.font_size));
-        self.editor.style_set_fore(STYLE_DEFAULT, fg);
-        self.editor.style_set_back(STYLE_DEFAULT, bg);
-        self.editor.style_set_bold(STYLE_DEFAULT, entry.bold);
-        self.editor.style_set_italic(STYLE_DEFAULT, entry.italic);
-        self.editor
-            .style_set_underline(STYLE_DEFAULT, entry.underline);
+        for view in self.editor_views() {
+            view.style_set_font(STYLE_DEFAULT, &entry.font_name);
+            view.style_set_size(STYLE_DEFAULT, i32::from(entry.font_size));
+            view.style_set_fore(STYLE_DEFAULT, fg);
+            view.style_set_back(STYLE_DEFAULT, bg);
+            view.style_set_bold(STYLE_DEFAULT, entry.bold);
+            view.style_set_italic(STYLE_DEFAULT, entry.italic);
+            view.style_set_underline(STYLE_DEFAULT, entry.underline);
 
-        // Propagate to every other index, then put back the predefined
-        // 32-39 styles that `SCI_STYLECLEARALL` just reset.
-        self.editor.style_clear_all();
-        apply_predefined_styles(&self.editor, palette);
+            // Propagate to every other index, then put back the predefined
+            // 32-39 styles that `SCI_STYLECLEARALL` just reset.
+            view.style_clear_all();
+            apply_predefined_styles(&view, palette);
+        }
 
         // The Document Map's miniature takes the same pair, so in the dark
         // scheme it is not a white strip beside a dark editor. Its margins
@@ -833,13 +842,19 @@ impl UiPlatform for GtkUi {
     }
 
     fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
-        // The main view only: the Document Map's miniature and a plugin's
-        // own Scintilla views draw no edge.
-        codepp_editor::theme::apply_vertical_edge(
-            &self.editor,
-            edge,
-            codepp_editor::theme::palette(self.colour_scheme).edge,
-        );
+        // Not the Document Map's miniature or a plugin's own views.
+        let colour = codepp_editor::theme::palette(self.colour_scheme).edge;
+        for view in self.editor_views() {
+            codepp_editor::theme::apply_vertical_edge(&view, edge, colour);
+        }
+    }
+
+    fn swap_views(&mut self) -> bool {
+        let Some(second) = self.second_view.as_mut() else {
+            return false;
+        };
+        std::mem::swap(&mut self.editor, second);
+        true
     }
 
     fn set_colour_scheme(&mut self, scheme: codepp_shell::ColourScheme) {
@@ -1023,6 +1038,7 @@ pub(crate) mod doc_binding_tests {
             colour_scheme: codepp_shell::ColourScheme::Light,
             // The tests have no Document Map; the main view stands in.
             docmap_editor: editor,
+            second_view: None,
         }
     }
 
@@ -1071,6 +1087,43 @@ pub(crate) mod doc_binding_tests {
         single_view_invariant(&ui);
         regex_replace_expands_groups(&mut ui);
         a_document_only_the_view_holds_survives_every_swap();
+        the_second_view_is_styled_with_the_main_one_and_swapped_for_it();
+    }
+
+    /// Styles and the vertical edge reach both views; `swap_views` makes
+    /// the other methods act on the second and then on the main one again,
+    /// and answers that there is none before it is made.
+    fn the_second_view_is_styled_with_the_main_one_and_swapped_for_it() {
+        use codepp_core::styles::{StyleEntry, Styles};
+        use codepp_scintilla_sys::{SCI_GETEDGECOLUMN, SCI_STYLEGETSIZE, STYLE_LINENUMBER};
+        let mut ui = fixture();
+        assert!(!ui.swap_views(), "no second view yet");
+        let main_doc = ui.bound_doc();
+        let second = fixture().editor;
+        ui.second_view = Some(second);
+        ui.apply_default_style(&Styles {
+            default: Some(StyleEntry {
+                font_size: 17,
+                ..StyleEntry::default()
+            }),
+            ..Styles::default()
+        });
+        ui.apply_vertical_edge(&codepp_core::preferences::EdgeConfig {
+            columns: vec![72],
+            background_mode: true,
+        });
+        for (what, view) in [("main", ui.editor), ("second", second)] {
+            assert_eq!(
+                view.send(SCI_STYLEGETSIZE, STYLE_LINENUMBER, 0),
+                17,
+                "{what}"
+            );
+            assert_eq!(view.send(SCI_GETEDGECOLUMN, 0, 0), 72, "{what}");
+        }
+        assert!(ui.swap_views());
+        assert_ne!(ui.bound_doc(), main_doc);
+        assert!(ui.swap_views());
+        assert_eq!(ui.bound_doc(), main_doc);
     }
 
     /// A document only the view still holds survives every helper that
@@ -1208,6 +1261,7 @@ pub(crate) mod doc_binding_tests {
             udl_registry: ui.udl_registry,
             colour_scheme: ui.colour_scheme,
             docmap_editor: ui.docmap_editor,
+            second_view: ui.second_view,
         }
     }
 

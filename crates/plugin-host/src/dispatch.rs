@@ -1484,9 +1484,8 @@ pub trait HostServices {
     ///
     /// Returns the new encoding numeric ([`UNI_COOKIE`]) on
     /// success, or `-1` if the requested view has no active
-    /// buffer. Code++ answers -1 for `view == 1`: its second view is
-    /// always hidden, and there is no Scintilla view behind the buffer
-    /// it holds.
+    /// buffer. For `view == 1` that is the hidden second view's own
+    /// `new 1`, which no tab shows.
     fn encode_sci(&mut self, view: i32) -> i32;
 
     /// Inverse of [`Self::encode_sci`]: switch the active buffer
@@ -2143,7 +2142,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // or 1 (secondary). Code++ shows one view, so always 0.
             // Plugins read NppData._scintillaMainHandle or
             // _scintillaSecondHandle (set by setInfo) to get the
-            // HWND; the LRESULT is the view index, **not** the HWND.
+            // handle; the LRESULT is the view index, **not** the HWND.
             // Returning the HWND here would break plugins that gate
             // on `lresult == 0 ? main : second` to pick a view.
             if lparam != 0 {
@@ -2882,9 +2881,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // The pre-check rejects out-of-range wparams *before*
             // the `usize -> i32` truncation: without it, a plugin
             // passing `0x1_0000_0000` would truncate to 0 and be
-            // silently accepted as "primary view". Phase 5
-            // split-view will need to widen this to `<= 1`; the
-            // explicit bound flags that maintenance point.
+            // silently accepted as "primary view".
             if wparam > 1 {
                 return Some(-1);
             }

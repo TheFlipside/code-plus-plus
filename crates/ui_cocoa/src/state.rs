@@ -87,6 +87,10 @@ pub struct CocoaUiState {
     /// single-view: tabs switch documents under it via
     /// `SCI_SETDOCPOINTER`, exactly as the other two backends do.
     pub editor: EditorHandle,
+    /// The hidden second view, once a plugin has been loaded: what plugins
+    /// are handed as `NppData._scintillaSecondHandle`
+    /// (`crate::plugin::ensure_second_view`).
+    pub second_view: Option<SecondView>,
     /// The horizontal floor's memory for [`Self::sci_view`]. Kept with the
     /// view because it is that view's: every view the floor runs on has
     /// its own. See `crate::clamp_scroll_width_to_viewport`.
@@ -140,6 +144,23 @@ pub struct CocoaUiState {
     pub shell: Shell,
 }
 
+/// The hidden second editor view. Made once, then held for the process
+/// like the main one, and for the same reason
+/// ([`CocoaUiState::sci_view`]).
+pub struct SecondView {
+    /// The view, holding the reference `scintilla_cocoa_new` returned.
+    pub second_sci_view: Retained<NSView>,
+    /// Its direct-call handle.
+    pub editor: EditorHandle,
+}
+
+impl SecondView {
+    /// Its `ScintillaView*`, the handle plugins know it by.
+    pub fn ptr(&self) -> *mut std::ffi::c_void {
+        Retained::as_ptr(&self.second_sci_view).cast_mut().cast()
+    }
+}
+
 /// The `UiPlatform` implementor. Cheap to build; see the module docs.
 ///
 /// Deliberately a value rather than a borrow of [`CocoaUiState`]: that
@@ -156,6 +177,10 @@ pub struct CocoaUi {
     /// *inside* a `with_state` borrow already and a nested one is declined.
     pub sci_view: Retained<NSView>,
     pub editor: EditorHandle,
+    /// The hidden second view's handle ([`CocoaUiState::second_view`]):
+    /// styled and set up with the main view, and changed places with it by
+    /// [`codepp_shell::UiPlatform::swap_views`].
+    pub second_view: Option<EditorHandle>,
     pub status: StatusBar,
     pub menu: Retained<NSMenu>,
     pub tabs: TabStrip,
@@ -220,6 +245,7 @@ impl CocoaUiState {
             window: self.window.clone(),
             sci_view: self.sci_view.clone(),
             editor: self.editor,
+            second_view: self.second_view.as_ref().map(|view| view.editor),
             status: self.status.clone(),
             menu: self.menu.clone(),
             tabs: self.tabs.clone(),

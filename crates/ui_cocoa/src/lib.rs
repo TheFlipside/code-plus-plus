@@ -423,6 +423,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), CocoaUiError
         sci_view: sci_view.clone(),
         sci_ptr,
         editor,
+        second_view: None,
         scroll_floor: ScrollFloor::default(),
         status: views.status,
         tabs: views.tab_strip,
@@ -776,7 +777,12 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
     // acts on the notification.
     //
     // SAFETY: `lparam` is the live `SCNotification` of this call.
-    unsafe { plugin::relay_sci_notification(lparam as *const codepp_plugin_host::SCNotification) };
+    unsafe {
+        plugin::relay_sci_notification(
+            lparam as *const codepp_plugin_host::SCNotification,
+            &plugin::VALID_SCI,
+        );
+    }
 
     match code {
         // Both, not just `SCN_UPDATEUI`. `SCN_MODIFIED` is emitted
@@ -2668,8 +2674,7 @@ pub(crate) fn set_view_setting(tag: isize, on: bool) {
             3 => view.indent_guide = on,
             _ => return,
         }
-        apply_view_settings(&st.editor, view);
-        st.shell.set_view_settings(view);
+        change_view_settings(st, view);
     });
     refresh_toolbar_toggles();
 }
@@ -2691,8 +2696,7 @@ pub(crate) fn toggle_view_setting_by_tag(tag: isize) {
             3 => view.indent_guide = !view.indent_guide,
             _ => return,
         }
-        apply_view_settings(&st.editor, view);
-        st.shell.set_view_settings(view);
+        change_view_settings(st, view);
     });
     refresh_toolbar_toggles();
 }
@@ -2704,8 +2708,7 @@ pub(crate) fn set_show_all_chars(on: bool) {
         let mut view = st.shell.saved_view_settings();
         view.show_whitespace = on;
         view.show_eol = on;
-        apply_view_settings(&st.editor, view);
-        st.shell.set_view_settings(view);
+        change_view_settings(st, view);
     });
     refresh_toolbar_toggles();
 }
@@ -2723,6 +2726,16 @@ pub(crate) fn refresh_toolbar_toggles() {
     if let Some(toolbar) = toolbar {
         toolbar.refresh_toggles();
     }
+}
+
+/// Put a changed `ViewSettings` on the editor, and on the hidden second
+/// view with it, and keep it for the next session save.
+fn change_view_settings(st: &mut state::CocoaUiState, view: codepp_core::session::ViewSettings) {
+    apply_view_settings(&st.editor, view);
+    if let Some(second) = &st.second_view {
+        second.editor.mirror_view_settings(&st.editor);
+    }
+    st.shell.set_view_settings(view);
 }
 
 /// Push a `ViewSettings` onto the live editor.
@@ -6609,7 +6622,7 @@ let msg = \"found scintilla_cocoa_new() calls\";
         );
     }
 
-    /// Scintilla views are made in three places, and none is ever
+    /// Scintilla views are made in four places, and none is ever
     /// released.
     ///
     /// `EditorHandle` is `Copy`, carries no lifetime, and holds raw
@@ -6618,7 +6631,8 @@ let msg = \"found scintilla_cocoa_new() calls\";
     /// obligation structurally: the main editor and the Document Map's
     /// miniature are each created once in `run` and never finalised, and
     /// tabs get their own buffers through `SCI_SETDOCPOINTER` rather than
-    /// through views of their own. The third place is
+    /// through views of their own. The hidden second view
+    /// (`plugin::ensure_second_view`) is made once too. The fourth place is
     /// `create_plugin_scintilla`, and its views are kept for the process
     /// for the same reason from the other side: a plugin that captured a
     /// view's direct-call pair holds pointers the host cannot invalidate.
@@ -6631,7 +6645,7 @@ let msg = \"found scintilla_cocoa_new() calls\";
     /// failing an assertion — so the guard is a source scan, the same
     /// tool and the same reasoning as `ui_gtk`'s.
     #[test]
-    fn scintilla_views_are_made_in_three_places_and_never_released() {
+    fn scintilla_views_are_made_in_four_places_and_never_released() {
         let src = all_production_code();
         assert!(
             src.len() > 20_000,
@@ -6640,11 +6654,11 @@ let msg = \"found scintilla_cocoa_new() calls\";
         );
         let calls = src.matches("scintilla_cocoa_new()").count();
         assert_eq!(
-            calls, 3,
-            "this backend makes Scintilla views in exactly three places — the main \
-             editor and the Document Map miniature, once each, and the views made for \
-             plugins — found {calls}. The two permanent ones share tab documents via \
-             SCI_SETDOCPOINTER; a *per-tab* view would leave every copied `EditorHandle` \
+            calls, 4,
+            "this backend makes Scintilla views in exactly four places — the main \
+             editor, the Document Map miniature and the hidden second view, once each, \
+             and the views made for plugins — found {calls}. The first two share tab \
+             documents via SCI_SETDOCPOINTER; a *per-tab* view would leave every copied `EditorHandle` \
              dangling when a tab closes, which is the hazard this count guards. Adding \
              another permanent view is fine, but update this."
         );
@@ -7800,13 +7814,13 @@ let msg = \"found scintilla_cocoa_new() calls\";
         let check = dispatch
             .find("is_known_scintilla(hwnd)")
             .expect("`plugin_dispatch` no longer identity-checks the handle it was given");
-        // The check admits the host's own view and the views made for
+        // The check admits the host's own views and the views made for
         // plugins, and nothing else.
         let known = fn_body(&src, "is_known_scintilla");
         assert!(
             known.contains("is_valid_scintilla(hwnd) || is_plugin_scintilla(hwnd)")
                 && known.matches("||").count() == 1,
-            "`is_known_scintilla` must be exactly the host's view or a plugin's view"
+            "`is_known_scintilla` must be exactly the host's views or a plugin's view"
         );
         let plugin_views = fn_body(&src, "is_plugin_scintilla");
         assert!(

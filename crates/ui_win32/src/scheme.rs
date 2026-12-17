@@ -342,8 +342,9 @@ mod guards {
         let style = body_from(&ui, "fnapply_default_style(");
         for needle in [
             "entry.colours(scheme)",
-            "apply_caret_and_selection(&self.editor,palette)",
-            "apply_view_colours(&self.editor,view_colours(scheme))",
+            "apply_caret_and_selection(&view,palette)",
+            "apply_view_colours(&view,view_colours(scheme))",
+            "forviewinself.editor_views(){",
             "self.docmap_editor.style_set_back(STYLE_DEFAULT,bg_cref)",
         ] {
             assert!(
@@ -508,11 +509,11 @@ mod guards {
             hc.contains("dark_chrome::apply(hwnd,scheme::current());"),
             "{hc}"
         );
-        // The only callers of `register`: `run`'s list, and the dock
-        // groups, which are the host's own windows.
+        // The only callers of `register`: `run`'s list, the hidden second
+        // view, and the dock groups, which are the host's own windows.
         let docks = squashed(include_str!("dock_panels.rs"));
         let docks = docks.split("#[cfg(test)]").next().unwrap_or(&docks);
-        assert_eq!(src.matches("dark_chrome::register(").count(), 1);
+        assert_eq!(src.matches("dark_chrome::register(").count(), 2);
         assert_eq!(
             docks
                 .matches("crate::dark_chrome::register(hwnd,crate::dark_chrome::Kind::Redraw);")

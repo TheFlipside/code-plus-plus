@@ -328,6 +328,7 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
         sci_widget: sci_widget.clone(),
         sci_ptr,
         editor,
+        second_view: None,
         docmap_sci: docmap_widget.clone(),
         docmap_editor,
         status,
@@ -737,7 +738,7 @@ fn build_docmap_miniature() -> Result<(gtk::Widget, EditorHandle), GtkUiError> {
 /// direct-call sends read as one intent. See the call site for the full
 /// rationale; `SCI_SETSCROLLWIDTH(1)` is re-issued per doc swap in
 /// [`rebind_active_view`].
-fn seed_horizontal_scroll(editor: &codepp_editor::EditorHandle) {
+pub(crate) fn seed_horizontal_scroll(editor: &codepp_editor::EditorHandle) {
     editor.send(codepp_scintilla_sys::SCI_SETSCROLLWIDTH, 1, 0);
     editor.send(codepp_scintilla_sys::SCI_SETSCROLLWIDTHTRACKING, 1, 0);
 }
@@ -4924,14 +4925,14 @@ mod line_number_margin_guard {
 /// each created once and never destroyed, and gives tabs their own
 /// buffers through `SCI_SETDOCPOINTER` instead of their own views.
 ///
-/// There are exactly **two** such permanent views, and the safety
-/// argument is the same for both: the main editor (`sci_widget`) and the
-/// Document Map's miniature (`docmap_widget`). The count is two rather
-/// than one because a second *permanent* view does not reintroduce the
+/// There are exactly **three** such permanent views, and the safety
+/// argument is the same for each: the main editor (`sci_widget`), the
+/// Document Map's miniature (`docmap_widget`) and the hidden second view
+/// (`second_widget`). Another *permanent* view does not reintroduce the
 /// hazard — that hazard is a view created *per tab* and destroyed when
-/// the tab closes, which would dangle every `EditorHandle` copy. Neither
-/// of these two is per-tab; both live for the whole process, so every
-/// copy stays valid. The third place Scintilla widgets are made is
+/// the tab closes, which would dangle every `EditorHandle` copy. None
+/// of these is per-tab; all live for the whole process, so every
+/// copy stays valid. The fourth place Scintilla widgets are made is
 /// `crate::plugin::create_plugin_scintilla`, and its widgets are never
 /// finalized either, for the same reason from the other side: a plugin
 /// that captured a widget's direct-call pair holds pointers the host
@@ -4992,7 +4993,7 @@ let msg = \"found scintilla_new() calls\";
     }
 
     #[test]
-    fn scintilla_widgets_are_made_in_three_places_and_never_finalized() {
+    fn scintilla_widgets_are_made_in_four_places_and_never_finalized() {
         let src = production_code();
         assert!(
             src.len() > 5_000,
@@ -5001,11 +5002,11 @@ let msg = \"found scintilla_new() calls\";
         );
         let calls = src.matches("scintilla_new()").count();
         assert_eq!(
-            calls, 3,
-            "this backend makes Scintilla widgets in exactly three places — the main \
-             editor and the Document Map miniature, once each, and the widgets made for \
-             plugins — found {calls}. The two permanent ones share tab documents via \
-             SCI_SETDOCPOINTER; a *per-tab* view would leave every copied `EditorHandle` \
+            calls, 4,
+            "this backend makes Scintilla widgets in exactly four places — the main \
+             editor, the Document Map miniature and the hidden second view, once each, \
+             and the widgets made for plugins — found {calls}. The first two share tab \
+             documents via SCI_SETDOCPOINTER; a *per-tab* view would leave every copied `EditorHandle` \
              dangling when a tab closes, which is the hazard this count guards. Adding \
              another permanent view is fine, but update this."
         );
@@ -5063,8 +5064,9 @@ let msg = \"found scintilla_new() calls\";
     #[test]
     fn the_views_are_never_destroyed_or_reassigned() {
         let src = production_code();
-        // Both permanent views, by every name they are bound under: the
-        // main editor (`sci_widget`, also its state-field name), and the
+        // The permanent views, by every name they are bound under: the
+        // hidden second one (`second_widget`), the main
+        // editor (`sci_widget`, also its state-field name), and the
         // docmap miniature (`docmap_widget` local, `docmap_sci` field).
         // The reassignment scan below flags any `<name> =` not preceded by
         // `let`. Note `docmap_widget` is introduced by a tuple destructure
@@ -5074,7 +5076,7 @@ let msg = \"found scintilla_new() calls\";
         // the substantive guard for it is the `.destroy()`/`remove` scan,
         // which does hold. A future single-`let` rebind of any name still
         // trips the reassignment scan.
-        for view in ["sci_widget", "docmap_widget", "docmap_sci"] {
+        for view in ["sci_widget", "docmap_widget", "docmap_sci", "second_widget"] {
             let assign = format!("{view} =");
             let reassigned = src
                 .match_indices(&assign)

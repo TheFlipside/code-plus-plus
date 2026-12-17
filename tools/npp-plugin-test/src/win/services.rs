@@ -248,6 +248,15 @@ impl Bridge<'_> {
         self.0.env.sci[0]
     }
 
+    /// The encoding of the buffer `view` shows, -1 for neither view, as
+    /// the editor answers it.
+    fn view_encoding(&self, view: i32) -> i32 {
+        usize::try_from(view)
+            .ok()
+            .and_then(|slot| self.0.rec.buffers.get(slot))
+            .map_or(-1, |buffer| buffer.encoding)
+    }
+
     /// The main view as the editor's own handle, so the text at the
     /// caret is read exactly as the editor reads it. Its calls go
     /// through the direct function, past the window procedure, so they
@@ -504,12 +513,12 @@ impl HostServices for Bridge<'_> {
 
     fn encode_sci(&mut self, view: i32) -> i32 {
         self.0.rec.request(format!("encode view {view}"));
-        self.0.rec.buffers[0].encoding
+        self.view_encoding(view)
     }
 
     fn decode_sci(&mut self, view: i32) -> i32 {
         self.0.rec.request(format!("decode view {view}"));
-        self.0.rec.buffers[0].encoding
+        self.view_encoding(view)
     }
 
     fn is_tabbar_hidden(&self) -> bool {

@@ -3453,6 +3453,9 @@ pub(crate) fn toggle_view_setting(f: impl FnOnce(&mut codepp_core::session::View
         let mut view = st.shell.saved_view_settings();
         f(&mut view);
         apply_view_settings(&st.editor, view);
+        if let Some(second) = &st.second_view {
+            second.editor.mirror_view_settings(&st.editor);
+        }
         // Persist so the choice survives to the next session save.
         st.shell.set_view_settings(view);
     });

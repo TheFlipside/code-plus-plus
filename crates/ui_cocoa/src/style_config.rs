@@ -120,6 +120,7 @@ pub(crate) fn show() {
         // classes survive the clear, so this repaints without re-lexing.
         let active_lang = shell.active().map_or(codepp_core::lang::L_TEXT, |t| t.lang);
         codepp_shell::UiPlatform::apply_lang(&mut ui, active_lang);
+        shell.reapply_second_view_lang(&mut ui);
     });
     crate::deliver_queued();
 }

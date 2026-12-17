@@ -75,11 +75,17 @@ extern "C" {
  *                            this with NPPM_* requests.
  *   _scintillaMainHandle   — the primary Scintilla view's HWND. Plugins
  *                            SendMessage this with SCI_* requests.
- *   _scintillaSecondHandle — the secondary view's HWND. Code++ Phase 3
- *                            ships single-view; this handle is NULL
- *                            until the split-view feature lands. Well-
- *                            behaved plugins must check for NULL before
- *                            sending it messages.
+ *   _scintillaSecondHandle — the second view's handle. Code++ shows one
+ *                            view, so the second is always hidden, as
+ *                            Notepad++'s is until a document is moved to
+ *                            it: a live Scintilla, set up as the main
+ *                            one is, holding the empty "new 1" that
+ *                            NPPM_GETBUFFERIDFROMPOS(0, SUB_VIEW) names.
+ *                            What it notifies reaches beNotified too, so
+ *                            check hwndFrom. Text put into it is not
+ *                            saved, and Code++ does not ask about it.
+ *                            NULL until Phase 5, and still if the host
+ *                            could not make the view.
  */
 typedef struct NppData_ {
     HWND _nppHandle;

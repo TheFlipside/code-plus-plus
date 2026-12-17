@@ -134,7 +134,12 @@ use crate::state::with_state;
 /// `NppData._scintillaMainHandle` and the views it asked the host to
 /// make, so a message addressed to the miniature did not come from
 /// anywhere legitimate.
-static VALID_SCI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+pub(crate) static VALID_SCI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The hidden second view, for the same check, once
+/// [`ensure_second_view`] has made it. Written once, before any plugin is
+/// handed it.
+static SECOND_SCI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// A dedicated sentinel whose *address* is this backend's "npp handle".
 ///
@@ -154,10 +159,13 @@ fn npp_sentinel() -> *mut c_void {
     std::ptr::addr_of!(NPP_SENTINEL).cast_mut().cast::<c_void>()
 }
 
-/// Whether `hwnd` is the host's own Scintilla view.
+/// Whether `hwnd` is one of the host's own editor views: the main one, or
+/// the hidden second one.
 fn is_valid_scintilla(hwnd: *mut c_void) -> bool {
-    let valid = VALID_SCI.load(Ordering::Acquire);
-    !valid.is_null() && std::ptr::eq(hwnd, valid)
+    !hwnd.is_null()
+        && [&VALID_SCI, &SECOND_SCI]
+            .iter()
+            .any(|view| std::ptr::eq(hwnd, view.load(Ordering::Acquire)))
 }
 
 /// Every Scintilla view made for a plugin, in the order made: the handles
@@ -436,9 +444,10 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
         let handles = HostHandles {
             npp_hwnd: npp_sentinel(),
             scintilla_main: st.sci_ptr,
-            // Single-view on this backend, like the other two: tabs
-            // switch documents under one view via `SCI_SETDOCPOINTER`.
-            scintilla_secondary: std::ptr::null_mut(),
+            scintilla_secondary: st
+                .second_view
+                .as_ref()
+                .map_or(std::ptr::null_mut(), crate::state::SecondView::ptr),
             // No host-owned `NSMenu` pointer is exposed, so
             // `NPPM_GETMENUHANDLE` degrades to NULL — matching `ui_gtk`.
             // An `NSMenu*` is not an `HMENU`: a plugin that took one
@@ -569,10 +578,11 @@ thread_local! {
     static SCI_FLUSH_QUEUED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Pass a notification of the main editor's on to the loaded plugins: at
-/// once if the host is free, through the queue if not. Called first in
-/// the editor's notification callback, so plugins hear before the host
-/// acts.
+/// Pass a notification of one of the host's editor views, the one `view`
+/// names, on to the loaded plugins: at once if the host is free, through
+/// the queue if not. Called first in the main view's notification
+/// callback, so plugins hear before the host acts; the hidden second
+/// view's does nothing else.
 ///
 /// `nmhdr.hwndFrom` is replaced by the view's handle, which is what
 /// plugins know the editor by: Scintilla's Cocoa backend puts an object
@@ -582,12 +592,15 @@ thread_local! {
 ///
 /// `notification` is the `SCNotification` Scintilla passed its
 /// notification callback, live for the call.
-pub(crate) unsafe fn relay_sci_notification(notification: *const SCNotification) {
+pub(crate) unsafe fn relay_sci_notification(
+    notification: *const SCNotification,
+    view: &AtomicPtr<c_void>,
+) {
     use codepp_plugin_host::sci_relay;
     if !sci_relay::is_active() || crate::quitting() {
         return;
     }
-    let view = VALID_SCI.load(Ordering::Acquire);
+    let view = view.load(Ordering::Acquire);
     let free = crate::state::state_is_free();
     // SAFETY: the caller's contract is the engine's.
     let relayed =
@@ -3190,13 +3203,117 @@ pub mod smoke_support {
     }
 }
 
-/// The `NppData` handed to each plugin's `setInfo`.
+/// The hidden second view's notifications, which go to the plugins and to
+/// nobody else.
+///
+/// # Safety
+///
+/// As `crate::on_sci_notify`: called by Scintilla on the main thread, with
+/// `lparam` its live `SCNotification` for `COCOA_WM_NOTIFY`.
+unsafe extern "C" fn on_second_sci_notify(
+    _windowid: isize,
+    message: u32,
+    _wparam: usize,
+    lparam: usize,
+) {
+    // Plain `extern "C"`, so an escaping panic is undefined behaviour.
+    crate::at_callback_boundary("plugin:second_sci_notify", (), || {
+        if message != COCOA_WM_NOTIFY || lparam == 0 {
+            return;
+        }
+        // SAFETY: the enclosing signature's contract.
+        unsafe { relay_sci_notification(lparam as *const SCNotification, &SECOND_SCI) };
+    });
+}
+
+/// The hidden second view plugins are handed as `_scintillaSecondHandle`,
+/// made now if it has not been: a `ScintillaView` beside the main one,
+/// never shown, set up and styled as the main view is, holding the `new 1`
+/// the buffer messages know as `codepp_shell::SECOND_VIEW_BUFFER_ID`.
+/// `ui_win32::ensure_second_view` says why plugins need it, and what was
+/// measured of Notepad++'s.
+///
+/// Made right before the first plugin is loaded, since only plugins can
+/// reach it, so a session that loads none does without it (DESIGN.md §8).
+/// Null if it cannot be made, logged, and tried again at the next plugin.
+/// Called on the main thread with no state borrow held.
+fn ensure_second_view() -> *mut c_void {
+    let Some((made, cell)) = with_state(|st| {
+        let made = st.second_view.as_ref().map(crate::state::SecondView::ptr);
+        (made, st.editor_cell.clone())
+    }) else {
+        return std::ptr::null_mut();
+    };
+    if let Some(ptr) = made {
+        return ptr;
+    }
+    // The host's own work, no edit of anyone's.
+    let _plumbing = codepp_editor::HostPlumbing::enter();
+    // SAFETY: on the main thread, after `NSApplication` exists.
+    let ptr = unsafe { scintilla_cocoa_new() };
+    // SAFETY: the +1 reference the shim handed out, adopted once; the
+    // state below keeps it.
+    let Some(second_sci_view) = (unsafe { Retained::from_raw(ptr.cast::<NSView>()) }) else {
+        tracing::warn!("the second view could not be made: scintilla_cocoa_new() returned null");
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the live view just adopted; the handle lives in the state
+    // beside the reference.
+    let Some(editor) = (unsafe { EditorHandle::from_cocoa_view(ptr) }) else {
+        tracing::warn!("the second view could not be used: it gave no direct-call pair");
+        return std::ptr::null_mut();
+    };
+    // Kept before anything else has it, so that a state that cannot be had
+    // leaves nothing behind; and its handle known before it can notify.
+    let kept = crate::state::SecondView {
+        second_sci_view: second_sci_view.clone(),
+        editor,
+    };
+    if with_state(|st| st.second_view = Some(kept)).is_none() {
+        return std::ptr::null_mut();
+    }
+    SECOND_SCI.store(ptr, Ordering::Release);
+    second_sci_view.setHidden(true);
+    second_sci_view.setFrame(NSRect::ZERO);
+    // As the main view clips (`apply_editor_appearance`).
+    second_sci_view.setClipsToBounds(true);
+    crate::seed_horizontal_scroll(&editor);
+    crate::platform::prepare_new_document(&editor);
+    // SAFETY: the live view just made; `on_second_sci_notify` matches
+    // `SciNotifyFunc` and cannot unwind out of it.
+    unsafe {
+        scintilla_cocoa_set_notify_callback(ptr, on_second_sci_notify, 0);
+    }
+    // Beside the main view, so that the host's checks of what a plugin
+    // hands it know it as one in the host's window.
+    cell.addSubview(&second_sci_view);
+    let styled = with_state(|st| {
+        editor.mirror_view_settings(&st.editor);
+        let (shell, mut ui) = st.split();
+        // The new view alone: styling the main one again would put its
+        // whole document through the lexer.
+        let main = std::mem::replace(&mut ui.editor, editor);
+        ui.second_view = None;
+        codepp_shell::UiPlatform::apply_default_style(&mut ui, &shell.styles);
+        shell.apply_vertical_edge(&mut ui);
+        ui.editor = main;
+        ui.second_view = Some(editor);
+        shell.reapply_second_view_lang(&mut ui);
+    });
+    tracing::debug!(styled = styled.is_some(), "made the hidden second view");
+    ptr
+}
+
+/// The `NppData` handed to each plugin's `setInfo`: the npp sentinel and
+/// both editor views, the hidden second one made if need be. Called with
+/// no state borrow held.
 fn npp_data() -> NppData {
+    let second = ensure_second_view();
     let sci = with_state(|st| st.sci_ptr).unwrap_or(std::ptr::null_mut());
     NppData {
         npp_handle: npp_sentinel(),
         scintilla_main_handle: sci,
-        scintilla_second_handle: std::ptr::null_mut(),
+        scintilla_second_handle: second,
     }
 }
 
@@ -3304,7 +3421,6 @@ fn load_plugins_where(scope: LoadScope) {
     // without it a worker result could be applied *between* two plugins'
     // loads, moving the very tabs a `setInfo` is asking about.
     let _freeze = crate::DrainFreeze::new();
-    let data = npp_data();
     let dispatch: Option<HostDispatchFn> = Some(plugin_dispatch);
     // Every plugin this pass loads is notified together, after the
     // loop, in Notepad++'s order — see `LoadNotifications`.
@@ -3327,7 +3443,8 @@ fn load_plugins_where(scope: LoadScope) {
         // `PluginHost`'s latch set, which silently disables loading
         // for the rest of the session.
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            codepp_plugin_host::execute_load(&pending, data, dispatch)
+            // With a plugin to load, the second view it is handed.
+            codepp_plugin_host::execute_load(&pending, npp_data(), dispatch)
         }))
         .unwrap_or_else(|_| Err("plugin panicked during load".to_string()));
         let Some(ready) = with_state(|st| st.shell.commit_plugin_load(&pending, loaded)) else {
@@ -3379,7 +3496,7 @@ fn load_plugins_where(scope: LoadScope) {
     let focus_before = MainThreadMarker::new().map(crate::dock::focus_now);
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         notices.deliver(
-            data.npp_handle,
+            npp_sentinel(),
             || with_state(|st| st.shell.active_buffer_id()).flatten(),
             || {
                 // A panic in the restore is contained here, not by
@@ -4492,6 +4609,57 @@ mod sci_relay_guards {
         src.find("#[cfg(test)]").map_or(src, |i| &src[..i])
     }
 
+    /// The hidden second view is made once, only when there is a plugin to
+    /// load, set up and styled as the main view is, and follows every change
+    /// of a View setting. The twin of `ui_win32`'s guard.
+    #[test]
+    fn the_second_view_is_made_for_the_first_plugin_and_follows_the_main_one() {
+        let src = production(include_str!("plugin.rs"));
+        let pass = squashed(src, "load_plugins_where");
+        let pending = pass
+            .find("letSome(pending)=pendingelse{break;};")
+            .expect("the pass no longer stops when nothing is pending");
+        let data = pass
+            .find("execute_load(&pending,npp_data(),dispatch)")
+            .expect("a plugin is loaded with something else");
+        assert!(
+            pending < data,
+            "the second view is made with no plugin to load"
+        );
+        let code: String = code_only(src).split_whitespace().collect();
+        for call in ["npp_data(),", "=ensure_second_view();"] {
+            assert_eq!(code.matches(call).count(), 1, "`{call}` elsewhere");
+        }
+        assert!(squashed(src, "npp_data").contains("scintilla_second_handle:second,"));
+        let made = squashed(src, "ensure_second_view");
+        let mut at = 0;
+        for step in [
+            "ifletSome(ptr)=made{returnptr;}",
+            "HostPlumbing::enter();",
+            "ifwith_state(|st|st.second_view=Some(kept)).is_none(){returnstd::ptr::null_mut();}",
+            "SECOND_SCI.store(ptr,Ordering::Release);",
+            "second_sci_view.setHidden(true);",
+            "seed_horizontal_scroll(&editor);",
+            "prepare_new_document(&editor);",
+            "scintilla_cocoa_set_notify_callback(ptr,on_second_sci_notify,0);",
+            "editor.mirror_view_settings(&st.editor);",
+            "apply_default_style(&mutui,&shell.styles);",
+            "shell.apply_vertical_edge(&mutui);",
+            "shell.reapply_second_view_lang(&mutui);",
+        ] {
+            at += made[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("`{step}` is gone or out of order"));
+        }
+        assert!(
+            squashed(production(include_str!("lib.rs")), "change_view_settings").contains(
+                "apply_view_settings(&st.editor,view);ifletSome(second)=&st.second_view\
+                 {second.editor.mirror_view_settings(&st.editor);}st.shell.set_view_settings(view);"
+            ),
+            "a View setting changes without the second view following"
+        );
+    }
+
     /// The relay is called before the notification callback acts on
     /// anything, and from nowhere else.
     #[test]
@@ -4500,7 +4668,8 @@ mod sci_relay_guards {
         let body = squashed(lib, "on_sci_notify_inner");
         let relay = body
             .find(
-                "unsafe{plugin::relay_sci_notification(lparamas*constcodepp_plugin_host::SCNotification)};",
+                "unsafe{plugin::relay_sci_notification(lparamas*constcodepp_plugin_host::SCNotification,\
+                 &plugin::VALID_SCI,);}",
             )
             .expect("the notification callback no longer passes notifications on");
         let acts = body.find("matchcode{").expect("no match on the code");
@@ -4508,8 +4677,9 @@ mod sci_relay_guards {
         let all = code_only(lib) + &code_only(production(include_str!("plugin.rs")));
         assert_eq!(
             all.matches("relay_sci_notification(").count(),
-            2,
-            "notifications are passed on from somewhere besides that callback"
+            3,
+            "notifications are passed on from somewhere besides that callback and the \
+             hidden second view's"
         );
     }
 
@@ -4522,7 +4692,7 @@ mod sci_relay_guards {
         assert_eq!(
             squashed(src, "relay_sci_notification"),
             "{usecodepp_plugin_host::sci_relay;if!sci_relay::is_active()||crate::quitting(){return;}\
-             letview=VALID_SCI.load(Ordering::Acquire);letfree=crate::state::state_is_free();\
+             letview=view.load(Ordering::Acquire);letfree=crate::state::state_is_free();\
              letrelayed=unsafe{sci_relay::relay(notification,(!view.is_null()).then_some(view),free)};\
              ifrelayed==sci_relay::Relayed::Queued{schedule_sci_flush(sci_relay::is_flushing());}}"
         );

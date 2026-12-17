@@ -10305,6 +10305,12 @@ pub const EDGE_BACKGROUND: usize = 2;
 /// `SCI_SETEDGEMODE` value: a vertical line at every column added with
 /// `SCI_MULTIEDGEADDLINE`.
 pub const EDGE_MULTILINE: usize = 3;
+/// Read a tab's width, in characters.
+pub const SCI_GETTABWIDTH: u32 = 2121;
+/// Read the font size, in points, of the style `wparam` names.
+pub const SCI_STYLEGETSIZE: u32 = 2485;
+/// Whether a view takes several selections.
+pub const SCI_GETMULTIPLESELECTION: u32 = 2564;
 /// Read the column `SCI_SETEDGECOLUMN` set.
 pub const SCI_GETEDGECOLUMN: u32 = 2360;
 /// Set the column `EDGE_LINE` and `EDGE_BACKGROUND` mark. `wparam` is the
@@ -10372,6 +10378,12 @@ mod tests {
             (
                 "EDGE_MULTILINE",
                 i64::try_from(EDGE_MULTILINE).expect("a small value"),
+            ),
+            ("SCI_GETTABWIDTH", i64::from(SCI_GETTABWIDTH)),
+            ("SCI_STYLEGETSIZE", i64::from(SCI_STYLEGETSIZE)),
+            (
+                "SCI_GETMULTIPLESELECTION",
+                i64::from(SCI_GETMULTIPLESELECTION),
             ),
             ("SCI_GETEDGECOLUMN", i64::from(SCI_GETEDGECOLUMN)),
             ("SCI_SETEDGECOLUMN", i64::from(SCI_SETEDGECOLUMN)),

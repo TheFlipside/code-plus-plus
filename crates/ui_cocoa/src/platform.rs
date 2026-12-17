@@ -99,6 +99,12 @@ fn apply_caret_and_selection(editor: &EditorHandle, palette: &codepp_editor::the
 }
 
 impl CocoaUi {
+    /// The editor views that share the user's settings: the main one and,
+    /// once it is made, the hidden second one.
+    fn editor_views(&self) -> impl Iterator<Item = EditorHandle> {
+        [Some(self.editor), self.second_view].into_iter().flatten()
+    }
+
     /// Re-lay the content view after a chrome strip was shown or hidden.
     ///
     /// The autoresizing masks handle a *window resize* — one flexible
@@ -295,6 +301,17 @@ pub(crate) fn apply_predefined_styles(
     apply_caret_and_selection(editor, palette);
 }
 
+/// What a fresh document bound to `editor` needs, being per-document state
+/// Scintilla starts every one without.
+pub(crate) fn prepare_new_document(editor: &EditorHandle) {
+    // Tab width: without this a macOS buffer would render tabs at
+    // Scintilla's built-in 8 columns while the other backends use 4 — the
+    // same file looking different per platform.
+    editor.send(SCI_SETTABWIDTH, TAB_WIDTH_SPACES, 0);
+    // Change-history tracking.
+    editor.enable_change_history();
+}
+
 /// Read the whole buffer out of Scintilla as a `String`.
 fn read_all(editor: &EditorHandle) -> String {
     let len = editor.send(SCI_GETLENGTH, 0, 0);
@@ -334,15 +351,7 @@ impl UiPlatform for CocoaUi {
             self.editor.send(SCI_SETDOCPOINTER, 0, doc);
         }
         if fresh {
-            // Tab width is *per-document* state in Scintilla, so it has
-            // to be set on each new document rather than once at
-            // startup. Without this a macOS buffer would render tabs at
-            // Scintilla's built-in 8 columns while the other backends
-            // use 4 — the same file looking different per platform.
-            self.editor.send(SCI_SETTABWIDTH, TAB_WIDTH_SPACES, 0);
-            // Change-history tracking is per-document too: every fresh
-            // `SCI_CREATEDOCUMENT` starts with it off.
-            self.editor.enable_change_history();
+            prepare_new_document(&self.editor);
         }
         doc
     }
@@ -417,13 +426,19 @@ impl UiPlatform for CocoaUi {
     }
 
     fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
-        // The main view only: the Document Map's miniature and a plugin's
-        // own Scintilla views draw no edge.
-        codepp_editor::theme::apply_vertical_edge(
-            &self.editor,
-            edge,
-            codepp_editor::theme::palette(self.colour_scheme).edge,
-        );
+        // Not the Document Map's miniature or a plugin's own views.
+        let colour = codepp_editor::theme::palette(self.colour_scheme).edge;
+        for view in self.editor_views() {
+            codepp_editor::theme::apply_vertical_edge(&view, edge, colour);
+        }
+    }
+
+    fn swap_views(&mut self) -> bool {
+        let Some(second) = self.second_view.as_mut() else {
+            return false;
+        };
+        std::mem::swap(&mut self.editor, second);
+        true
     }
 
     fn set_colour_scheme(&mut self, scheme: codepp_shell::ColourScheme) {
@@ -480,20 +495,20 @@ impl UiPlatform for CocoaUi {
         let bg = codepp_core::colour::to_colorref(bg_rgb);
         let palette = codepp_editor::theme::palette(self.colour_scheme);
 
-        self.editor.style_set_font(STYLE_DEFAULT, &entry.font_name);
-        self.editor
-            .style_set_size(STYLE_DEFAULT, i32::from(entry.font_size));
-        self.editor.style_set_fore(STYLE_DEFAULT, fg);
-        self.editor.style_set_back(STYLE_DEFAULT, bg);
-        self.editor.style_set_bold(STYLE_DEFAULT, entry.bold);
-        self.editor.style_set_italic(STYLE_DEFAULT, entry.italic);
-        self.editor
-            .style_set_underline(STYLE_DEFAULT, entry.underline);
+        for view in self.editor_views() {
+            view.style_set_font(STYLE_DEFAULT, &entry.font_name);
+            view.style_set_size(STYLE_DEFAULT, i32::from(entry.font_size));
+            view.style_set_fore(STYLE_DEFAULT, fg);
+            view.style_set_back(STYLE_DEFAULT, bg);
+            view.style_set_bold(STYLE_DEFAULT, entry.bold);
+            view.style_set_italic(STYLE_DEFAULT, entry.italic);
+            view.style_set_underline(STYLE_DEFAULT, entry.underline);
 
-        // Propagate to every other index, then put back the predefined
-        // 32-39 styles that `SCI_STYLECLEARALL` just reset.
-        self.editor.style_clear_all();
-        apply_predefined_styles(&self.editor, palette);
+            // Propagate to every other index, then put back the predefined
+            // 32-39 styles that `SCI_STYLECLEARALL` just reset.
+            view.style_clear_all();
+            apply_predefined_styles(&view, palette);
+        }
 
         // The Document Map's miniature takes the same pair, so in the dark
         // scheme it is not a white strip beside a dark editor. Its margins

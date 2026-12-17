@@ -641,12 +641,22 @@ pub trait UiPlatform {
     /// draws a dark scheme half-switched while looking implemented.
     fn set_colour_scheme(&mut self, scheme: ColourScheme);
 
-    /// Mark the vertical edge `edge` asks for on the main editor
-    /// (Preferences → Margins/Border/Edge), in the current scheme's edge
-    /// colour: through `codepp_editor::theme::apply_vertical_edge`, for
-    /// the main view only. Called by [`Shell::set_preferences`],
-    /// [`Shell::set_colour_scheme`] and, at startup, through
-    /// [`Shell::apply_vertical_edge`]. Required: a no-op default would
+    /// Make the methods that act on "the editor" act on the other editor
+    /// view, until this is called again: the hidden second view handed to
+    /// plugins as `_scintillaSecondHandle`, then the main one back. `false`
+    /// when this backend has made no second view yet, and then nothing
+    /// changes. Only [`Shell`] calls it, in pairs, through
+    /// `in_second_view`. Required: a default answering `false` would leave
+    /// a backend's second view in the wrong language and line endings while
+    /// looking implemented.
+    fn swap_views(&mut self) -> bool;
+
+    /// Mark the vertical edge `edge` asks for (Preferences →
+    /// Margins/Border/Edge) on both editor views, in the current scheme's
+    /// edge colour: through `codepp_editor::theme::apply_vertical_edge`.
+    /// The Document Map and a plugin's own views get none. Called by
+    /// [`Shell::set_preferences`], [`Shell::set_colour_scheme`] and, at
+    /// startup, through [`Shell::apply_vertical_edge`]. Required: a no-op default would
     /// leave the setting saved and never drawn.
     fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig);
 
@@ -1556,9 +1566,24 @@ impl Tab {
     }
 }
 
+/// Run `f` with `ui` acting on the hidden second view
+/// ([`UiPlatform::swap_views`]). `None` when the backend has made none,
+/// and then `f` does not run.
+fn in_second_view<U: UiPlatform, R>(ui: &mut U, f: impl FnOnce(&mut U) -> R) -> Option<R> {
+    if !ui.swap_views() {
+        return None;
+    }
+    let result = f(ui);
+    let back = ui.swap_views();
+    debug_assert!(back, "the main view was not put back");
+    Some(result)
+}
+
 /// What a plugin can read of, and set on, the buffer the hidden second view
-/// holds ([`SECOND_VIEW_BUFFER_ID`]). It has no text, no document and no
-/// tab: Code++ shows it nowhere, and only the plugin messages read it. It
+/// holds ([`SECOND_VIEW_BUFFER_ID`]). It has no tab, and Code++ shows it
+/// nowhere; its text is in the view a plugin is handed as
+/// `_scintillaSecondHandle`, whose document is this buffer, and is neither
+/// saved nor kept across a restart. It
 /// starts with a new buffer's defaults, as in Notepad++, where it is a new
 /// document like any other, and `NPPM_SETBUFFERLANGTYPE`,
 /// `NPPM_SETBUFFERENCODING` and `NPPM_SETBUFFERFORMAT` change it and tell
@@ -8843,6 +8868,16 @@ impl Shell {
         ui.update_status(tab.lang, &tab.encoding, tab.eol, tab.byte_len);
     }
 
+    /// Put the hidden second view's buffer back in its language on `ui`'s
+    /// second view, if it has one: what [`Self::reapply_active_lang`] is
+    /// for the main view. A backend calls it once it has made the view, and
+    /// wherever it re-applies the default style itself, since
+    /// `SCI_STYLECLEARALL` takes a lexer's colours with it.
+    pub fn reapply_second_view_lang<U: UiPlatform>(&self, ui: &mut U) {
+        let lang = self.second_view.lang;
+        in_second_view(ui, |ui| ui.apply_lang(lang));
+    }
+
     /// Whether the editor is drawn light or dark.
     #[must_use]
     pub fn colour_scheme(&self) -> ColourScheme {
@@ -8880,6 +8915,7 @@ impl Shell {
         // The edge's colour is the scheme's.
         ui.apply_vertical_edge(&self.preferences.edge);
         self.reapply_active_lang(ui);
+        self.reapply_second_view_lang(ui);
         self.pending_notifications
             .push(Notification::DarkModeChanged);
         true
@@ -9128,7 +9164,7 @@ impl Shell {
         encoding: codepp_core::Encoding,
     ) -> bool {
         if is_second_view_buffer(id) {
-            // The hidden second view's buffer has no text to re-encode.
+            // Only the label, as for a tab: nothing saves this buffer.
             self.second_view.encoding = encoding;
             return true;
         }
@@ -9190,8 +9226,8 @@ impl Shell {
     /// an empty `Tab::text`; its completion overwrites `Tab::eol` with the
     /// detected value, as it did before this method converted anything.
     ///
-    /// The hidden second view's buffer ([`SECOND_VIEW_BUFFER_ID`]) has
-    /// no lines, so only its label changes.
+    /// The hidden second view's buffer ([`SECOND_VIEW_BUFFER_ID`]) is
+    /// converted in that view, once the backend has made it.
     ///
     /// Returns `false` for an unknown id, and for [`Eol::Mixed`]: that
     /// variant describes a file that ends its lines in more than one
@@ -9214,8 +9250,13 @@ impl Shell {
             return false;
         }
         if is_second_view_buffer(id) {
-            // The hidden second view's buffer has no lines to convert.
             self.second_view.eol = eol;
+            // The text a plugin has put into the hidden second view, if a
+            // plugin has been handed one.
+            in_second_view(ui, |ui| {
+                let doc = ui.bound_doc();
+                ui.convert_doc_eols(doc, eol)
+            });
             return true;
         }
         let Some(idx) = self.tabs.iter().position(|t| t.id as isize == id) else {
@@ -12402,6 +12443,22 @@ struct HostBridge<'a, U: UiPlatform> {
     handles: HostHandles,
 }
 
+impl<U: UiPlatform> HostBridge<'_, U> {
+    /// The buffer view `view` shows: the tab in front for the main view, if
+    /// there is one, the hidden second view's own for the other, and none
+    /// for a number that is neither view's. The second's is there whether
+    /// or not the backend has made the view.
+    fn buffer_shown_in(&self, view: i32) -> Option<isize> {
+        match view {
+            codepp_plugin_host::dispatch::MAIN_VIEW => {
+                self.shell.active().map(|tab| tab.id as isize)
+            }
+            codepp_plugin_host::dispatch::SUB_VIEW => Some(SECOND_VIEW_BUFFER_ID as isize),
+            _ => None,
+        }
+    }
+}
+
 impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
     fn current_scintilla_hwnd(&self) -> Hwnd {
         self.handles.scintilla_main
@@ -12584,9 +12641,8 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         // flight — is `Shell::set_tab_lang`'s, which the Language menus
         // reach too. The notification is delivered later, with no borrow
         // held, like the other lifecycle ones. The hidden second view's
-        // buffer takes the same rules, and its language is only recorded:
-        // nothing shows it, and Notepad++ 8.9.8.1 tells no plugin of the
-        // change (measured).
+        // buffer takes the same rules, and Notepad++ 8.9.8.1 tells no plugin
+        // of the change (measured).
         let idx = self.shell.tabs.iter().position(|t| t.id as isize == id);
         let current = match idx {
             Some(idx) => self.shell.tabs[idx].lang,
@@ -12609,11 +12665,11 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         if lang < L_TEXT.as_npp_id() {
             return false;
         }
-        match idx {
-            Some(idx) => {
-                self.shell.set_tab_lang(self.ui, idx, LangType(lang));
-            }
-            None => self.shell.second_view.lang = LangType(lang),
+        if let Some(idx) = idx {
+            self.shell.set_tab_lang(self.ui, idx, LangType(lang));
+        } else if self.shell.second_view.lang != LangType(lang) {
+            self.shell.second_view.lang = LangType(lang);
+            self.shell.reapply_second_view_lang(self.ui);
         }
         true
     }
@@ -12865,44 +12921,29 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
     }
 
     fn encode_sci(&mut self, view: i32) -> i32 {
-        // Only view 0 has a Scintilla view to convert. The second view
-        // is always hidden, and its `new 1` has no Scintilla view behind
-        // it, so a plugin asking for it gets -1, N++'s "view has no
-        // buffer" return value, where Notepad++ converts its hidden
-        // view's buffer.
-        if view != 0 {
+        let Some(id) = self.buffer_shown_in(view) else {
             return -1;
-        }
-        let id = self.current_buffer_id();
-        if id == 0 {
-            return -1;
-        }
+        };
         // The `set_buffer_encoding_by_id` short-circuit on
         // same-value still reports success, so a plugin calling
         // `NPPM_ENCODESCI` on an already-UTF-8 buffer gets
         // UNI_COOKIE back without any state churn. The bool
         // return distinguishes "set succeeded" from "unknown id";
-        // the id we just pulled from `current_buffer_id()` is by
-        // construction live (it points at the active tab), so the
-        // false case is unreachable here. The `debug_assert!` pins
-        // that invariant so a future refactor making
-        // `current_buffer_id` return stale ids surfaces in tests
-        // rather than silently lying to the plugin.
+        // the id `buffer_shown_in` answers is by construction live, so
+        // the false case is unreachable here. The `debug_assert!` pins
+        // that, so a future refactor making it return stale ids surfaces
+        // in tests rather than silently lying to the plugin.
         let ok = self
             .shell
             .set_buffer_encoding_by_id(id, codepp_core::Encoding::Utf8);
-        debug_assert!(ok, "current_buffer_id() returned an id no live tab carries");
+        debug_assert!(ok, "buffer_shown_in() returned an id no buffer has");
         codepp_plugin_host::UNI_COOKIE
     }
 
     fn decode_sci(&mut self, view: i32) -> i32 {
-        if view != 0 {
+        let Some(id) = self.buffer_shown_in(view) else {
             return -1;
-        }
-        let id = self.current_buffer_id();
-        if id == 0 {
-            return -1;
-        }
+        };
         // Same `windows-1252` rationale as `set_buffer_encoding`'s
         // `UNI_8BIT` mapping — de-facto ANSI on western-European
         // installs; `GetACP`-driven detection is Phase 5 polish.
@@ -12911,7 +12952,7 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
             id,
             codepp_core::Encoding::Other("windows-1252".to_string()),
         );
-        debug_assert!(ok, "current_buffer_id() returned an id no live tab carries");
+        debug_assert!(ok, "buffer_shown_in() returned an id no buffer has");
         codepp_plugin_host::UNI_8BIT
     }
 
@@ -14613,6 +14654,10 @@ mod tests {
     #[derive(Default)]
     #[allow(clippy::struct_excessive_bools)]
     struct FakeUi {
+        /// The second view, once the backend has made one, and whether the
+        /// methods act on it (`swap_views`).
+        second: Option<FakeSecondView>,
+        on_second: bool,
         buffer_text: String,
         /// For each Replace All and each replacement of a whole document,
         /// whether its `SCN_MODIFIED`s were withheld from plugins.
@@ -14952,6 +14997,18 @@ mod tests {
         ui.assert_documents_accounted_for(shell);
     }
 
+    /// The hidden second view of a [`FakeUi`] that has one, with a document
+    /// of its own.
+    #[derive(Default)]
+    struct FakeSecondView {
+        text: String,
+        /// Every language applied to it.
+        langs: Vec<LangType>,
+    }
+
+    /// The second view's document, no number [`FakeUi`] hands a tab.
+    const SECOND_DOC: isize = -2;
+
     impl UiPlatform for FakeUi {
         fn activate_tab(&mut self, idx: usize, scintilla_doc: isize) -> isize {
             // If the tab already has a doc, keep it; otherwise create
@@ -14991,6 +15048,9 @@ mod tests {
             self.buffer_text.clone()
         }
         fn bound_doc(&mut self) -> isize {
+            if self.on_second {
+                return SECOND_DOC;
+            }
             self.current_doc
         }
         fn bound_doc_is_pristine(&mut self) -> bool {
@@ -15066,7 +15126,15 @@ mod tests {
             self.mark_saved_as_bookkeeping
                 .push(codepp_editor::host_plumbing());
         }
+        fn swap_views(&mut self) -> bool {
+            self.on_second ^= self.second.is_some();
+            self.second.is_some()
+        }
         fn apply_lang(&mut self, lang: LangType) {
+            if self.on_second {
+                self.second.as_mut().unwrap().langs.push(lang);
+                return;
+            }
             self.styled_docs.insert(self.current_doc);
             self.apply_lang_calls.push(lang);
         }
@@ -15394,6 +15462,12 @@ mod tests {
         fn convert_doc_eols(&mut self, doc: isize, eol: codepp_core::Eol) -> bool {
             if doc == 0 {
                 return false;
+            }
+            if self.on_second {
+                assert_eq!(doc, SECOND_DOC, "a tab's document in the second view");
+                let text = &mut self.second.as_mut().unwrap().text;
+                *text = codepp_core::eol::convert(text, eol);
+                return true;
             }
             self.visit_doc(doc, "convert_doc_eols");
             // Model the conversion on the per-document text so a test
@@ -16812,8 +16886,9 @@ mod tests {
 
     /// The setters change the hidden second view's `new 1`, as Notepad++'s
     /// do (measured against 8.9.8.1), under the rules a tab's language
-    /// follows, and tell nobody: no notification, nothing re-lexed or
-    /// converted, and no tab touched.
+    /// follows, and tell nobody: no notification, the main view neither
+    /// re-lexed nor converted, and no tab touched. No plugin has been
+    /// handed a second view here, so there is none to change either.
     #[test]
     fn the_hidden_second_views_buffer_takes_the_setters_and_tells_nobody() {
         use codepp_plugin_host::dispatch::{
@@ -16875,6 +16950,60 @@ mod tests {
             .map(|t| (t.id, t.lang, t.encoding.clone(), t.eol))
             .collect();
         assert_eq!(tabs_after, tabs_before);
+    }
+
+    /// With a second view behind it, the buffer's language and line endings
+    /// are set in that view, the main view and its tabs untouched; and the
+    /// view keeps its language across a change of colour scheme, whose
+    /// default style takes a lexer's colours with it.
+    #[test]
+    fn the_hidden_second_view_follows_its_buffer() {
+        use codepp_plugin_host::dispatch::{
+            NPPM_GETBUFFERFORMAT, NPPM_SETBUFFERFORMAT, NPPM_SETBUFFERLANGTYPE,
+        };
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi {
+            second: Some(FakeSecondView {
+                text: "a\r\nb\r\n".into(),
+                ..FakeSecondView::default()
+            }),
+            ..FakeUi::default()
+        };
+        shell.new_untitled(&mut ui);
+        let (langs, converted) = (ui.apply_lang_calls.len(), ui.converted_docs.len());
+        let id = SECOND_VIEW_BUFFER_ID as usize;
+        let cpp = codepp_core::lang::L_CPP;
+        let unix = codepp_plugin_host::UNIX_FORMAT as isize;
+        for (msg, value) in [
+            (NPPM_SETBUFFERLANGTYPE, cpp.as_npp_id() as isize),
+            (NPPM_SETBUFFERFORMAT, unix),
+        ] {
+            // SAFETY: integer arguments only; no pointer is passed.
+            let r = unsafe {
+                shell.dispatch_plugin_message(&mut ui, HostHandles::null(), msg, id, value)
+            };
+            assert_eq!(r, Some(1));
+        }
+        assert!(!ui.on_second, "the main view was not put back");
+        let second = ui.second.as_ref().unwrap();
+        assert_eq!(second.langs, [cpp]);
+        assert_eq!(second.text, "a\nb\n");
+        // SAFETY: as above.
+        let format = unsafe {
+            shell.dispatch_plugin_message(&mut ui, HostHandles::null(), NPPM_GETBUFFERFORMAT, id, 0)
+        };
+        assert_eq!(format, Some(unix));
+        assert_eq!(ui.apply_lang_calls.len(), langs);
+        assert_eq!(ui.converted_docs.len(), converted);
+
+        let other = match shell.colour_scheme() {
+            ColourScheme::Light => ColourScheme::Dark,
+            ColourScheme::Dark => ColourScheme::Light,
+        };
+        assert!(shell.set_colour_scheme(&mut ui, other));
+        assert_eq!(ui.second.as_ref().unwrap().langs, [cpp, cpp]);
+        assert!(!ui.on_second, "the main view was not put back");
     }
 
     /// Tab ids stop short of the hidden second view's buffer's: a tab
@@ -18252,33 +18381,32 @@ mod tests {
         assert_eq!(r2, Some(UNI_8BIT));
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn plugin_dispatch_encode_sci_secondary_view_returns_minus_one() {
-        // Code++'s second view is always hidden, with no Scintilla
-        // view behind its `new 1`, so view == 1 always reports -1
-        // ("view has no active buffer") even when the primary view
-        // has an active tab.
+    fn plugin_dispatch_encode_and_decode_the_hidden_second_view() {
+        // Each acts on the buffer the named view shows, and the second
+        // view's is its own `new 1`: the tab in front keeps its encoding.
+        use codepp_plugin_host::dispatch::{
+            NPPM_DECODESCI, NPPM_ENCODESCI, NPPM_GETBUFFERENCODING, SUB_VIEW,
+        };
         let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
         let mut shell = Shell::new(wake).unwrap();
         let mut ui = FakeUi::default();
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("enc.txt");
-        std::fs::write(&path, "y").unwrap();
-        shell.open_file(path);
-        drain_until(
-            &mut shell,
-            &mut ui,
-            |u, _| !u.set_text_calls.is_empty(),
-            Duration::from_secs(2),
-        );
-
-        const NPPM_ENCODESCI: u32 = (0x0400 + 1000) + 26;
-        let r = unsafe {
-            shell.dispatch_plugin_message(&mut ui, HostHandles::null(), NPPM_ENCODESCI, 1, 0)
+        shell.new_untitled(&mut ui);
+        shell.tabs[0].encoding = Encoding::Utf16LeBom;
+        let mut send = |shell: &mut Shell, msg: u32, w: usize| {
+            // SAFETY: integer arguments only; no pointer is passed.
+            unsafe { shell.dispatch_plugin_message(&mut ui, HostHandles::null(), msg, w, 0) }
         };
-        assert_eq!(r, Some(-1));
+        for (msg, encoding) in [
+            (NPPM_DECODESCI, codepp_plugin_host::UNI_8BIT as isize),
+            (NPPM_ENCODESCI, codepp_plugin_host::UNI_COOKIE as isize),
+        ] {
+            assert_eq!(send(&mut shell, msg, SUB_VIEW as usize), Some(encoding));
+            let id = SECOND_VIEW_BUFFER_ID as usize;
+            assert_eq!(send(&mut shell, NPPM_GETBUFFERENCODING, id), Some(encoding));
+            assert_eq!(shell.tabs[0].encoding, Encoding::Utf16LeBom);
+        }
+        assert_eq!(send(&mut shell, NPPM_ENCODESCI, 2), Some(-1));
     }
 
     #[cfg(target_os = "windows")]

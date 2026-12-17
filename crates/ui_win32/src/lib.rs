@@ -754,7 +754,7 @@ const HOST_CLASS_PREFIX: &str = "CodePlusPlus";
 /// registration would otherwise do to whatever it was handed.
 ///
 /// Three tests, in cost order. The handles the host holds outright
-/// (main window, both Scintilla views, the three chrome controls) are
+/// (main window, its Scintilla views, the three chrome controls) are
 /// pointer comparisons. Everything else the host creates — the dock
 /// group containers, the drop hint, the splitters, the two built-in
 /// panels, the FIF dock — carries a class name only this crate
@@ -763,12 +763,13 @@ const HOST_CLASS_PREFIX: &str = "CodePlusPlus";
 ///
 /// A plugin's own Scintilla, created through
 /// `NPPM_CREATESCINTILLAHANDLE`, is deliberately *allowed*: it shares
-/// its class with ours, so only the two explicit handle comparisons
+/// its class with ours, so only the explicit handle comparisons
 /// separate them, and a plugin docking an editor of its own is a
 /// legitimate thing to do.
 fn is_host_own_window(ui: &Win32Ui, main_hwnd: HWND, h: HWND) -> bool {
     if h == main_hwnd
         || h.0 == ui.editor.hwnd()
+        || ui.second_view.is_some_and(|view| h.0 == view.hwnd())
         || h.0 == ui.docmap_editor.hwnd()
         || h == ui.tab_hwnd
         || h == ui.toolbar_hwnd
@@ -794,7 +795,7 @@ fn is_host_own_window(ui: &Win32Ui, main_hwnd: HWND, h: HWND) -> bool {
 ///
 /// `Scintilla` is deliberately **not** host-owned by class: a plugin
 /// may create one of its own through `NPPM_CREATESCINTILLAHANDLE`,
-/// and the host's two views are separated from it by handle instead.
+/// and the host's own views are separated from it by handle instead.
 fn class_is_host_owned(name: &str) -> bool {
     name.starts_with(HOST_CLASS_PREFIX)
 }
@@ -829,10 +830,8 @@ fn class_is_host_owned(name: &str) -> bool {
 /// A control whose parent is the main window sends its notifications
 /// there, where every Scintilla arm of `main_wnd_proc`'s `WM_NOTIFY`
 /// is filtered to the host's own view by `hwndFrom`, so they change
-/// nothing of the host's. They are not passed on to plugins either,
-/// where Notepad++ passes them to every plugin's `beNotified`
-/// (measured; DESIGN.md §7.4): such a control is driven through
-/// `SCI_*`, or re-parented by its plugin to a window that hears it.
+/// nothing of the host's. They are passed on to every plugin's
+/// `beNotified`, as in Notepad++ (`sci_relay::relay`).
 ///
 /// The returned handle escapes into plugin address space: the plugin
 /// holds it past this call and is to `DestroyWindow` it before its
@@ -923,6 +922,262 @@ fn make_plugin_scintilla(
         );
         new_hwnd.0
     }
+}
+
+/// Give `scintilla`, an editor view, the sunken border `NPPM_SETEDITORBORDEREDGE`
+/// asks for, or take it away. Returns whether it had it.
+fn set_client_edge(scintilla: HWND, enable: bool) -> bool {
+    // Read the current `WS_EX_CLIENTEDGE` flag, mutate, then
+    // tell the window the non-client area changed via
+    // `SetWindowPos(SWP_FRAMECHANGED)` so the chrome repaints.
+    // SAFETY: `scintilla` is a live editor view of the host's, on the
+    // UI thread.
+    //
+    // `GetWindowLongPtrW` returns `isize` (pointer-width) —
+    // not `u32`. On 64-bit Windows the extended-style word is
+    // returned through the full 64 bits, so a `as u32` cast
+    // here would silently drop bits 32+ before the round-trip
+    // through `SetWindowLongPtrW`, clearing whatever flags
+    // future Microsoft expansions might add. Stay in `isize`
+    // throughout the read-modify-write; widen the
+    // `WS_EX_CLIENTEDGE` mask (declared `u32` in windows-rs)
+    // to `isize` for the bit ops.
+    let prev_ex = unsafe { GetWindowLongPtrW(scintilla, GWL_EXSTYLE) };
+    let edge_mask = WS_EX_CLIENTEDGE.0 as isize;
+    let prev_has_edge = (prev_ex & edge_mask) != 0;
+    if prev_has_edge != enable {
+        let new_ex = if enable {
+            prev_ex | edge_mask
+        } else {
+            prev_ex & !edge_mask
+        };
+        unsafe {
+            SetWindowLongPtrW(scintilla, GWL_EXSTYLE, new_ex);
+            let _ = SetWindowPos(
+                scintilla,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    prev_has_edge
+}
+
+/// The direct-call pair of a Scintilla control, as the handle the host
+/// works with it by. An error if Scintilla gives no pair, which the main
+/// view and the Document Map cannot do without.
+///
+/// # Safety
+///
+/// `hwnd` is a live Scintilla control of this process, called on the UI
+/// thread. The handle is not to be used once it is destroyed.
+unsafe fn capture_editor(hwnd: HWND) -> windows::core::Result<EditorHandle> {
+    // SAFETY: the caller's contract; the messages take no arguments.
+    let (function, pointer) = unsafe {
+        (
+            SendMessageW(hwnd, SCI_GETDIRECTFUNCTION, None, None).0,
+            SendMessageW(hwnd, SCI_GETDIRECTPOINTER, None, None).0,
+        )
+    };
+    if function == 0 || pointer == 0 {
+        return Err(windows::core::Error::new(
+            E_FAIL,
+            "Scintilla returned null SCI_GETDIRECTFUNCTION/SCI_GETDIRECTPOINTER",
+        ));
+    }
+    // SAFETY: what `SCI_GETDIRECTFUNCTION` answers is a pointer to a
+    // function of that type, and the second is the pointer it takes first.
+    let function: ScintillaDirectFunction = unsafe { std::mem::transmute(function) };
+    // SAFETY: the pair of the live control, used on this thread only.
+    Ok(unsafe { EditorHandle::new(hwnd.0, function, pointer as *mut c_void) })
+}
+
+/// Set up an editor view as the user's editor is: margins, caret line,
+/// change history, carets, tab width and line ending. For the main view at
+/// startup and the hidden second one as it is made; the styles, the colours
+/// of the scheme and the language come after, from [`UiPlatform`].
+fn configure_editor_view(editor: &EditorHandle) {
+    // Horizontal scroll: by default Scintilla seeds scrollWidth
+    // at 2000 px and never shrinks it, so the user can scroll
+    // far past the end of any visible line into empty space.
+    // Width tracking (SCI_SETSCROLLWIDTHTRACKING(1)) tells
+    // Scintilla to recompute scrollWidth as the longest visible
+    // line, with `SCI_SETSCROLLWIDTH(1)` seeding the starting
+    // value at 1 px so the first paint doesn't carry the 2000
+    // default forward. Together: horizontal scrollbar only
+    // appears when content actually overflows, and scrolling
+    // stops at the real end of the longest line.
+    editor.send(SCI_SETSCROLLWIDTH, 1, 0);
+    editor.send(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
+
+    // Line-number margin: configure once here so it appears on
+    // the first paint, then `apply_default_styles` (called on
+    // every language switch) re-applies `STYLE_LINENUMBER`
+    // colours that `SCI_STYLECLEARALL` clobbers. The margin is
+    // as wide as the largest line number on screen, measured on
+    // each call and fitted again after every paint.
+    apply_line_number_margin(editor, &LIGHT);
+
+    // Caret-line highlight: paints the line containing the
+    // caret in the scheme's colour (`ViewColours::caret_line`,
+    // the light scheme's until `apply_default_style`). Lives on
+    // view state, not on a style index, so one call here is
+    // enough — survives `SCI_STYLECLEARALL` and the per-language
+    // re-styling that `apply_default_styles` triggers.
+    apply_caret_line_highlight(editor);
+
+    // Change-history strip: configure the dedicated narrow
+    // margin (type/width/mask + the four `SC_MARKNUM_HISTORY_*`
+    // markers' symbol + colour). Margin settings live on the
+    // view, so this single call covers every tab. The
+    // per-document enable below covers the implicit doc the
+    // Scintilla control creates at construction; subsequent
+    // documents minted via `SCI_CREATEDOCUMENT` get the same
+    // treatment at their respective creation sites.
+    editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
+    editor.enable_multiple_carets();
+    editor.enable_change_history();
+
+    // Brace-match visual: initialise STYLE_BRACELIGHT (34) and
+    // STYLE_BRACEBAD (35) with the N++ red/dark-red palette. The
+    // SCN_UPDATEUI handler then paints the caret's bracket + its
+    // mate (or the caret's bracket alone when unmatched) as the
+    // cursor moves.
+    apply_brace_styles(editor, &LIGHT);
+
+    // Indent-guide visual: initialise STYLE_INDENTGUIDE (37) with
+    // N++'s light-grey (`#BEBEBE`) so the vertical dotted guide
+    // lines are readable when the user toggles them on via the
+    // toolbar. STYLE_INDENTGUIDE lives in the 32-39 predefined
+    // range that `SCI_STYLECLEARALL` resets, so this must also
+    // fire from the tail of `apply_default_styles` — same
+    // re-application pattern as line-number and brace styles.
+    apply_indent_guide_style(editor, &LIGHT);
+
+    // Tab-width + implicit indent-level width for the indent-
+    // guide algorithm on the initial implicit document. Per-
+    // document Scintilla state (see `apply_tab_width` doc), so
+    // subsequent `SCI_CREATEDOCUMENT` sites in `activate_tab`
+    // and elsewhere each repeat this call. Defaults to 4 to
+    // match modern-language convention; without it Scintilla
+    // uses 8, which mis-draws guides on 4-space-indented code.
+    apply_tab_width(editor);
+
+    // EOL mode for the initial implicit document. Per-document
+    // Scintilla state (see `apply_eol_mode` doc). Subsequent
+    // tab activations pass their authoritative eol through
+    // `update_status`, which re-applies via `apply_eol_mode`.
+    // The new-document ending, which on Windows is the CRLF
+    // Scintilla starts with too; pinned so the implicit doc
+    // follows the shell's default rather than Scintilla's,
+    // should either change.
+    apply_eol_mode(editor, codepp_shell::NEW_DOCUMENT_EOL);
+
+    // Fold margin GEOMETRY: allocate margin index 2, install the
+    // box-style markers, set colours, enable automatic click-
+    // toggle and auto-expand-on-edit. Must run AFTER
+    // `configure_change_history_margin` — that function's defensive
+    // `set_margin_mask(1..=3, 0)` loop would otherwise wipe our
+    // mask right back to zero. The fold *classifier* property
+    // (`fold=1`) is issued per-language in `apply_lang` because
+    // it lives on the lexer instance, which doesn't exist yet
+    // here and gets replaced with a fresh instance on every
+    // `SCI_SETILEXER`.
+    apply_fold_margin(editor);
+}
+
+/// The hidden second view plugins are handed as `_scintillaSecondHandle`,
+/// made now if it has not been.
+///
+/// Notepad++ has a second editor view from the start, hidden until a tab is
+/// moved to it, and plugins count on the handle: `ComparePlus` ends the
+/// process when it is null. Code++ shows one view, so its second is only
+/// ever this: a live Scintilla child of the main window, hidden and zero
+/// sized, set up and styled as the main view, holding the `new 1` the
+/// buffer messages know as `codepp_shell::SECOND_VIEW_BUFFER_ID`. Each of
+/// those was measured in Notepad++ 8.9.9.1 (DESIGN.md §7.4). What it
+/// notifies reaches plugins as the main view's notifications do, with its
+/// own handle.
+///
+/// Made right before the first plugin is loaded, since only plugins can
+/// reach it, so a session that loads none does without it (DESIGN.md §8).
+/// Null if it cannot be made, logged, and tried again at the next plugin.
+///
+/// # Safety
+///
+/// Called on the UI thread with no `WindowState` borrow live.
+unsafe fn ensure_second_view(hwnd: HWND) -> codepp_plugin_host::Hwnd {
+    // SAFETY: the caller's contract; the borrow ends with the statement.
+    let Some(made) = (unsafe { state_from_hwnd(hwnd) }).map(|state| state.second_view) else {
+        return core::ptr::null_mut();
+    };
+    if let Some(view) = made {
+        return view.hwnd();
+    }
+    // The host's own work, no edit of anyone's.
+    let _plumbing = codepp_editor::HostPlumbing::enter();
+    let control = HWND(make_plugin_scintilla(core::ptr::null_mut(), hwnd));
+    if control.is_invalid() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: the live control just made, on the UI thread. It goes with
+    // the main window, after which nothing here runs.
+    let view = match unsafe { capture_editor(control) } {
+        Ok(view) => view,
+        Err(e) => {
+            tracing::warn!(error = ?e, "the second view could not be used");
+            // SAFETY: this function's own window, handed to nobody.
+            let _ = unsafe { DestroyWindow(control) };
+            return core::ptr::null_mut();
+        }
+    };
+    configure_editor_view(&view);
+    dark_chrome::register(control, dark_chrome::Kind::Themed);
+    // SAFETY: the caller's contract.
+    let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+        return core::ptr::null_mut();
+    };
+    // What follows can notify the window procedure while the state is held,
+    // whose arms would take it a second time: the guard makes them decline,
+    // as in `scheme::check`.
+    let _call_guard = (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter);
+    state.second_view = Some(view);
+    state.second_view_follows();
+    let (shell, mut ui) = state.split();
+    // The new view alone: styling the main one again would put its whole
+    // document through the lexer.
+    let mut new_view = Win32Ui {
+        editor: view,
+        second_view: None,
+        ..ui
+    };
+    new_view.apply_default_style(&shell.styles);
+    shell.apply_vertical_edge(&mut new_view);
+    shell.reapply_second_view_lang(&mut ui);
+    tracing::debug!("made the hidden second view");
+    view.hwnd()
+}
+
+/// What each plugin's `setInfo` is handed: the main window and both editor
+/// views, the hidden second one made if need be ([`ensure_second_view`]).
+/// `None` once the window's state is gone.
+///
+/// # Safety
+///
+/// Called on the UI thread with no `WindowState` borrow live.
+unsafe fn plugin_npp_data(hwnd: HWND) -> Option<NppData> {
+    // SAFETY: the caller's contract.
+    let second = unsafe { ensure_second_view(hwnd) };
+    // SAFETY: as above; the borrow ends with the statement.
+    unsafe { state_from_hwnd(hwnd) }.map(|state| NppData {
+        npp_handle: hwnd.0,
+        scintilla_main_handle: state.scintilla_hwnd.0,
+        scintilla_second_handle: second,
+    })
 }
 
 /// Window styles stripped from a plugin's docking dialog when the
@@ -2043,6 +2298,9 @@ struct WindowState {
     /// cleared on the second press, reset to `None` on tab switch.
     select_mark: SelectMarkMode,
     editor: EditorHandle,
+    /// The hidden second view, once a plugin has been loaded: what plugins
+    /// are handed as `_scintillaSecondHandle` ([`ensure_second_view`]).
+    second_view: Option<EditorHandle>,
     shell: Shell,
 }
 
@@ -2071,9 +2329,18 @@ impl WindowState {
             dock_dirty: &raw mut self.dock_dirty,
             udl_registry: &raw const self.shell.udl_registry,
             editor: self.editor,
+            second_view: self.second_view,
             docmap_editor: self.docmap_editor,
         };
         (&mut self.shell, ui)
+    }
+
+    /// Give the hidden second view the main one's View-menu settings, which
+    /// both of Notepad++'s views share. Nothing to do before it is made.
+    fn second_view_follows(&self) {
+        if let Some(view) = self.second_view {
+            view.mirror_view_settings(&self.editor);
+        }
     }
 
     /// Build the per-call `HostHandles` the plugin dispatcher consumes.
@@ -2086,7 +2353,9 @@ impl WindowState {
         HostHandles {
             npp_hwnd: npp_hwnd.0,
             scintilla_main: self.scintilla_hwnd.0,
-            scintilla_secondary: core::ptr::null_mut(),
+            scintilla_secondary: self
+                .second_view
+                .map_or(core::ptr::null_mut(), |view| view.hwnd()),
             plugin_menu: self.plugin_menu.0,
             main_menu: self.main_menu.0,
         }
@@ -2193,6 +2462,9 @@ struct Win32Ui {
     /// what they need and let go.
     udl_registry: *const codepp_udl::UdlRegistry,
     editor: EditorHandle,
+    /// [`WindowState::second_view`]: styled and set up with the main view,
+    /// and changed places with it by [`UiPlatform::swap_views`].
+    second_view: Option<EditorHandle>,
     /// Direct-call handle for the Document Map's miniature
     /// Scintilla view. Carried alongside [`Self::editor`] so
     /// every Shell-driven `activate_tab` — File→Open, File→New,
@@ -2479,13 +2751,19 @@ impl UiPlatform for Win32Ui {
     }
 
     fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
-        // The main view only: the Document Map's miniature and a plugin's
-        // own Scintilla views draw no edge.
-        codepp_editor::theme::apply_vertical_edge(
-            &self.editor,
-            edge,
-            codepp_editor::theme::palette(scheme::current()).edge,
-        );
+        // Not the Document Map's miniature or a plugin's own views.
+        let colour = codepp_editor::theme::palette(scheme::current()).edge;
+        for view in self.editor_views() {
+            codepp_editor::theme::apply_vertical_edge(&view, edge, colour);
+        }
+    }
+
+    fn swap_views(&mut self) -> bool {
+        let Some(second) = self.second_view.as_mut() else {
+            return false;
+        };
+        std::mem::swap(&mut self.editor, second);
+        true
     }
 
     fn set_colour_scheme(&mut self, scheme: codepp_core::colour::ColourScheme) {
@@ -2518,6 +2796,11 @@ impl UiPlatform for Win32Ui {
     }
 
     fn apply_lang(&mut self, lang: LangType) {
+        // Styling a document notifies the window procedure synchronously,
+        // for either view, while the caller holds the state this was split
+        // from: the guard has its arms decline, as in `convert_doc_eols`.
+        let _call_guard =
+            (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter);
         // Phase 4.6 m1c-3b-1: UDL container-lexer routing. When the
         // target LangType is a UDL id (dynamically assigned at startup
         // in `Shell.udl_registry`), take the container-lexer path: a
@@ -2561,30 +2844,30 @@ impl UiPlatform for Win32Ui {
         // copies STYLE_DEFAULT to every other style index, so
         // the font / size / colours seed every per-lexer style
         // before the per-lexer overrides re-paint over them.
-        self.editor.style_set_font(STYLE_DEFAULT, &entry.font_name);
-        self.editor
-            .style_set_size(STYLE_DEFAULT, i32::from(entry.font_size));
-        self.editor.style_set_fore(STYLE_DEFAULT, fg_cref);
-        self.editor.style_set_back(STYLE_DEFAULT, bg_cref);
-        self.editor.style_set_bold(STYLE_DEFAULT, entry.bold);
-        self.editor.style_set_italic(STYLE_DEFAULT, entry.italic);
-        self.editor
-            .style_set_underline(STYLE_DEFAULT, entry.underline);
+        for view in self.editor_views() {
+            view.style_set_font(STYLE_DEFAULT, &entry.font_name);
+            view.style_set_size(STYLE_DEFAULT, i32::from(entry.font_size));
+            view.style_set_fore(STYLE_DEFAULT, fg_cref);
+            view.style_set_back(STYLE_DEFAULT, bg_cref);
+            view.style_set_bold(STYLE_DEFAULT, entry.bold);
+            view.style_set_italic(STYLE_DEFAULT, entry.italic);
+            view.style_set_underline(STYLE_DEFAULT, entry.underline);
 
-        // Propagate STYLE_DEFAULT to every other style index, then
-        // re-apply the line-number margin, brace-highlight styles,
-        // and indent-guide style (all sit in the 32-39 predefined-
-        // style range that `SCI_STYLECLEARALL` resets to
-        // `STYLE_DEFAULT`, losing their per-slot colour pairs).
-        self.editor.style_clear_all();
-        apply_line_number_margin(&self.editor, palette);
-        apply_brace_styles(&self.editor, palette);
-        apply_indent_guide_style(&self.editor, palette);
-        // The caret, the selection, the caret line and the fold margin:
-        // view state, which `SCI_STYLECLEARALL` leaves, set here so the
-        // startup styling and every change of scheme both reach them.
-        codepp_editor::theme::apply_caret_and_selection(&self.editor, palette);
-        apply_view_colours(&self.editor, view_colours(scheme));
+            // Propagate STYLE_DEFAULT to every other style index, then
+            // re-apply the line-number margin, brace-highlight styles,
+            // and indent-guide style (all sit in the 32-39 predefined-
+            // style range that `SCI_STYLECLEARALL` resets to
+            // `STYLE_DEFAULT`, losing their per-slot colour pairs).
+            view.style_clear_all();
+            apply_line_number_margin(&view, palette);
+            apply_brace_styles(&view, palette);
+            apply_indent_guide_style(&view, palette);
+            // The caret, the selection, the caret line and the fold margin:
+            // view state, which `SCI_STYLECLEARALL` leaves, set here so the
+            // startup styling and every change of scheme both reach them.
+            codepp_editor::theme::apply_caret_and_selection(&view, palette);
+            apply_view_colours(&view, view_colours(scheme));
+        }
 
         // The Document Map's miniature takes the same pair, so in the dark
         // scheme it is not a white strip beside a dark editor. Its margins
@@ -2624,7 +2907,8 @@ impl UiPlatform for Win32Ui {
         // all render with the new default colour until the user
         // scrolls or edits. The lexer's keyword classes survive
         // SCI_STYLECLEARALL, so a single colourise repaints
-        // correctly.
+        // correctly. The second view's is
+        // `Shell::reapply_second_view_lang`'s.
         self.editor.send(SCI_COLOURISE, 0, -1);
     }
 
@@ -3074,7 +3358,7 @@ impl UiPlatform for Win32Ui {
         //
         // Scintilla doesn't expose a `SCI_GETFONTQUALITY` peer in
         // the public message set, so we shadow the state in a
-        // process-wide atomic. Single-view Code++ has one editor
+        // process-wide atomic. Both views get the same quality
         // — the shadow is correct as long as the chrome doesn't
         // race the plugin call (UI-thread-only invariant, same
         // as the chrome toggles).
@@ -3084,54 +3368,19 @@ impl UiPlatform for Win32Ui {
         } else {
             SC_EFF_QUALITY_NON_ANTIALIASED
         };
-        self.editor.send(SCI_SETFONTQUALITY, quality as usize, 0);
+        for view in self.editor_views() {
+            view.send(SCI_SETFONTQUALITY, quality as usize, 0);
+        }
         SMOOTH_FONT_STATE.store(smooth, std::sync::atomic::Ordering::Relaxed);
         prev
     }
 
     fn set_editor_border_edge(&mut self, enable: bool) -> bool {
-        // Read the current `WS_EX_CLIENTEDGE` flag, mutate, then
-        // tell the window the non-client area changed via
-        // `SetWindowPos(SWP_FRAMECHANGED)` so the chrome repaints.
-        // SAFETY: `self.editor.hwnd()` is the live editor HWND
-        // owned by `WindowState` for the window's lifetime —
-        // `EditorHandle::hwnd()` exposes it as `*mut c_void` to
-        // keep `editor` free of `windows`-crate types, so we wrap
-        // it back into a `HWND` newtype here.
-        //
-        // `GetWindowLongPtrW` returns `isize` (pointer-width) —
-        // not `u32`. On 64-bit Windows the extended-style word is
-        // returned through the full 64 bits, so a `as u32` cast
-        // here would silently drop bits 32+ before the round-trip
-        // through `SetWindowLongPtrW`, clearing whatever flags
-        // future Microsoft expansions might add. Stay in `isize`
-        // throughout the read-modify-write; widen the
-        // `WS_EX_CLIENTEDGE` mask (declared `u32` in windows-rs)
-        // to `isize` for the bit ops.
-        let scintilla = HWND(self.editor.hwnd());
-        let prev_ex = unsafe { GetWindowLongPtrW(scintilla, GWL_EXSTYLE) };
-        let edge_mask = WS_EX_CLIENTEDGE.0 as isize;
-        let prev_has_edge = (prev_ex & edge_mask) != 0;
-        if prev_has_edge != enable {
-            let new_ex = if enable {
-                prev_ex | edge_mask
-            } else {
-                prev_ex & !edge_mask
-            };
-            unsafe {
-                SetWindowLongPtrW(scintilla, GWL_EXSTYLE, new_ex);
-                let _ = SetWindowPos(
-                    scintilla,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-                );
-            }
+        let had_it = set_client_edge(HWND(self.editor.hwnd()), enable);
+        if let Some(second) = self.second_view {
+            set_client_edge(HWND(second.hwnd()), enable);
         }
-        prev_has_edge
+        had_it
     }
 
     fn set_line_number_width_mode(&mut self, mode: i32) -> bool {
@@ -4134,6 +4383,12 @@ impl UiPlatform for Win32Ui {
 }
 
 impl Win32Ui {
+    /// The editor views that share the user's settings: the main one and,
+    /// once it is made, the hidden second one.
+    fn editor_views(&self) -> impl Iterator<Item = EditorHandle> {
+        [Some(self.editor), self.second_view].into_iter().flatten()
+    }
+
     /// UDL branch of `<Self as UiPlatform>::apply_lang` — set
     /// container-lexer mode, apply the UDL's own style palette,
     /// and immediately paint the whole buffer via the m1c-2
@@ -5675,24 +5930,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
             // refreshed unconditionally in Phase 3 below
             // (`update_window_title`), which already handles the
             // `active_tab.is_none()` case by rendering just "Code++".
-            let mut win32_ui = Win32Ui {
-                status_hwnd: state.status_hwnd,
-                tab_hwnd: state.tab_hwnd,
-                toolbar_hwnd: state.toolbar_hwnd,
-                main_menu: state.main_menu,
-                // SAFETY: see the `accel_handle` field doc on
-                // `Win32Ui` — pointer valid for the life of
-                // `WindowState`, dereferenced on the UI thread
-                // only.
-                accel_handle: &raw mut state.accel_handle,
-                plugin_modeless_dialogs: &raw mut state.plugin_modeless_dialogs,
-                dock_dialogs: &raw mut state.dock_dialogs,
-                dock_layout: &raw mut state.dock_layout,
-                dock_dirty: &raw mut state.dock_dirty,
-                udl_registry: &raw const state.shell.udl_registry,
-                editor: state.editor,
-                docmap_editor: state.docmap_editor,
-            };
+            let (_, mut win32_ui) = state.split();
             <Win32Ui as UiPlatform>::update_status(
                 &mut win32_ui,
                 codepp_core::lang::L_TEXT,
@@ -8117,14 +8355,6 @@ unsafe fn handle_plugin_shortcut_shim(hwnd: HWND, shim_id: u16) {
         // last refresh already dropped. Nothing to do.
         return;
     };
-    // Build NppData under a brief borrow (mirrors WM_INITMENUPOPUP).
-    let Some(npp_data) = (unsafe { state_from_hwnd(hwnd) }).map(|state| NppData {
-        npp_handle: hwnd.0,
-        scintilla_main_handle: state.scintilla_hwnd.0,
-        scintilla_second_handle: core::ptr::null_mut(),
-    }) else {
-        return;
-    };
     // Lazy-load every pending plugin, with no state borrow held
     // across the plugin's own entry points — see
     // `load_pending_plugins`. The pass also installs the plugins'
@@ -8133,7 +8363,7 @@ unsafe fn handle_plugin_shortcut_shim(hwnd: HWND, shim_id: u16) {
     // (and leaves the shim map): a second press dispatches directly,
     // and NPPM_REMOVESHORTCUTBYCMDID finds the binding under its real
     // id.
-    unsafe { load_pending_plugins(hwnd, npp_data) };
+    unsafe { load_pending_plugins(hwnd) };
     // Resolve the real command and post it, so the ordinary plugin
     // WM_COMMAND arm dispatches it with no borrow held.
     let real_cmd = (unsafe { state_from_hwnd(hwnd) })
@@ -10670,6 +10900,7 @@ unsafe fn handle_style_config_menu(main_hwnd: HWND) {
         // re-lex work.
         let active_lang = shell.active().map_or(codepp_core::lang::L_TEXT, |t| t.lang);
         ui.apply_lang(active_lang);
+        shell.reapply_second_view_lang(&mut ui);
     }
 }
 
@@ -18702,25 +18933,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             Some(instance.into()),
             None,
         )?;
-        // Direct-call pointers for the map view. Same shape as
-        // the main-editor path above — a null return from either
-        // `SCI_GETDIRECTFUNCTION` or `SCI_GETDIRECTPOINTER` is
-        // fatal: the map view can't operate without them and the
-        // codebase's editor abstraction requires the pair.
-        let docmap_direct_fn_lr =
-            SendMessageW(docmap_scintilla_hwnd, SCI_GETDIRECTFUNCTION, None, None);
-        let docmap_direct_ptr_lr =
-            SendMessageW(docmap_scintilla_hwnd, SCI_GETDIRECTPOINTER, None, None);
-        if docmap_direct_fn_lr.0 == 0 || docmap_direct_ptr_lr.0 == 0 {
-            return Err(windows::core::Error::new(
-                E_FAIL,
-                "docmap Scintilla returned null SCI_GETDIRECTFUNCTION/SCI_GETDIRECTPOINTER",
-            ));
-        }
-        let docmap_direct_fn: ScintillaDirectFunction = std::mem::transmute(docmap_direct_fn_lr.0);
-        let docmap_direct_ptr = docmap_direct_ptr_lr.0 as *mut c_void;
-        let docmap_editor =
-            EditorHandle::new(docmap_scintilla_hwnd.0, docmap_direct_fn, docmap_direct_ptr);
+        let docmap_editor = capture_editor(docmap_scintilla_hwnd)?;
         // One-time map-view configuration. All of these are
         // Scintilla view-level settings (per-`ViewStyle`) that
         // survive doc-pointer swaps, so we set them once at
@@ -18870,106 +19083,8 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             );
         }
 
-        // Capture the direct-call pair.
-        let direct_fn_lr = SendMessageW(scintilla_hwnd, SCI_GETDIRECTFUNCTION, None, None);
-        let direct_ptr_lr = SendMessageW(scintilla_hwnd, SCI_GETDIRECTPOINTER, None, None);
-        if direct_fn_lr.0 == 0 || direct_ptr_lr.0 == 0 {
-            return Err(windows::core::Error::new(
-                E_FAIL,
-                "Scintilla returned null SCI_GETDIRECTFUNCTION/SCI_GETDIRECTPOINTER",
-            ));
-        }
-        let direct_fn: ScintillaDirectFunction = std::mem::transmute(direct_fn_lr.0);
-        let direct_ptr = direct_ptr_lr.0 as *mut c_void;
-        let editor = EditorHandle::new(scintilla_hwnd.0, direct_fn, direct_ptr);
-
-        // Horizontal scroll: by default Scintilla seeds scrollWidth
-        // at 2000 px and never shrinks it, so the user can scroll
-        // far past the end of any visible line into empty space.
-        // Width tracking (SCI_SETSCROLLWIDTHTRACKING(1)) tells
-        // Scintilla to recompute scrollWidth as the longest visible
-        // line, with `SCI_SETSCROLLWIDTH(1)` seeding the starting
-        // value at 1 px so the first paint doesn't carry the 2000
-        // default forward. Together: horizontal scrollbar only
-        // appears when content actually overflows, and scrolling
-        // stops at the real end of the longest line.
-        editor.send(SCI_SETSCROLLWIDTH, 1, 0);
-        editor.send(SCI_SETSCROLLWIDTHTRACKING, 1, 0);
-
-        // Line-number margin: configure once here so it appears on
-        // the first paint, then `apply_default_styles` (called on
-        // every language switch) re-applies `STYLE_LINENUMBER`
-        // colours that `SCI_STYLECLEARALL` clobbers. The margin is
-        // as wide as the largest line number on screen, measured on
-        // each call and fitted again after every paint.
-        apply_line_number_margin(&editor, &LIGHT);
-
-        // Caret-line highlight: paints the line containing the
-        // caret in the scheme's colour (`ViewColours::caret_line`,
-        // the light scheme's until `apply_default_style`). Lives on view state, not on
-        // a style index, so one call here is enough — survives
-        // `SCI_STYLECLEARALL` and the per-language re-styling
-        // that `apply_default_styles` triggers.
-        apply_caret_line_highlight(&editor);
-
-        // Change-history strip: configure the dedicated narrow
-        // margin (type/width/mask + the four `SC_MARKNUM_HISTORY_*`
-        // markers' symbol + colour). Margin settings live on the
-        // view, so this single call covers every tab. The
-        // per-document enable below covers the implicit doc the
-        // Scintilla control creates at construction; subsequent
-        // documents minted via `SCI_CREATEDOCUMENT` get the same
-        // treatment at their respective creation sites.
-        editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
-        editor.enable_multiple_carets();
-        editor.enable_change_history();
-
-        // Brace-match visual: initialise STYLE_BRACELIGHT (34) and
-        // STYLE_BRACEBAD (35) with the N++ red/dark-red palette. The
-        // SCN_UPDATEUI handler then paints the caret's bracket + its
-        // mate (or the caret's bracket alone when unmatched) as the
-        // cursor moves.
-        apply_brace_styles(&editor, &LIGHT);
-
-        // Indent-guide visual: initialise STYLE_INDENTGUIDE (37) with
-        // N++'s light-grey (`#BEBEBE`) so the vertical dotted guide
-        // lines are readable when the user toggles them on via the
-        // toolbar. STYLE_INDENTGUIDE lives in the 32-39 predefined
-        // range that `SCI_STYLECLEARALL` resets, so this must also
-        // fire from the tail of `apply_default_styles` — same
-        // re-application pattern as line-number and brace styles.
-        apply_indent_guide_style(&editor, &LIGHT);
-
-        // Tab-width + implicit indent-level width for the indent-
-        // guide algorithm on the initial implicit document. Per-
-        // document Scintilla state (see `apply_tab_width` doc), so
-        // subsequent `SCI_CREATEDOCUMENT` sites in `activate_tab`
-        // and elsewhere each repeat this call. Defaults to 4 to
-        // match modern-language convention; without it Scintilla
-        // uses 8, which mis-draws guides on 4-space-indented code.
-        apply_tab_width(&editor);
-
-        // EOL mode for the initial implicit document. Per-document
-        // Scintilla state (see `apply_eol_mode` doc). Subsequent
-        // tab activations pass their authoritative eol through
-        // `update_status`, which re-applies via `apply_eol_mode`.
-        // The new-document ending, which on Windows is the CRLF
-        // Scintilla starts with too; pinned so the implicit doc
-        // follows the shell's default rather than Scintilla's,
-        // should either change.
-        apply_eol_mode(&editor, codepp_shell::NEW_DOCUMENT_EOL);
-
-        // Fold margin GEOMETRY: allocate margin index 2, install the
-        // box-style markers, set colours, enable automatic click-
-        // toggle and auto-expand-on-edit. Must run AFTER
-        // `configure_change_history_margin` — that function's defensive
-        // `set_margin_mask(1..=3, 0)` loop would otherwise wipe our
-        // mask right back to zero. The fold *classifier* property
-        // (`fold=1`) is issued per-language in `apply_lang` because
-        // it lives on the lexer instance, which doesn't exist yet
-        // here and gets replaced with a fresh instance on every
-        // `SCI_SETILEXER`.
-        apply_fold_margin(&editor);
+        let editor = capture_editor(scintilla_hwnd)?;
+        configure_editor_view(&editor);
 
         // Wake closure: PostMessage ourselves WM_APP_WAKE.
         // PostMessage is thread-safe — it just enqueues a message for
@@ -19194,6 +19309,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             tab_pin_armed: None,
             select_mark: SelectMarkMode::None,
             editor,
+            second_view: None,
             shell,
             accel_handle: initial_accel_handle,
             plugin_shortcut_shims: initial_plugin_shims,
@@ -19534,15 +19650,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // quits. `StartupRestore` tells the request to save at once.
         {
             let _restoring = StartupRestore::begin();
-            load_plugins_where(
-                main_hwnd,
-                NppData {
-                    npp_handle: main_hwnd.0,
-                    scintilla_main_handle: scintilla_hwnd.0,
-                    scintilla_second_handle: core::ptr::null_mut(),
-                },
-                PluginLoadScope::RestoredPanels,
-            );
+            load_plugins_where(main_hwnd, PluginLoadScope::RestoredPanels);
         }
         // Seed the map view with the active tab's document so
         // the miniature view isn't blank on first paint. Runs
@@ -20959,8 +21067,8 @@ const DOCK_DIALOG_REGISTRATION_CAP: usize = 64;
 /// A nested pass — a plugin's `setInfo` sending `WM_COMMAND` back at
 /// the host — is bounded inside `PluginHost`, whose latch answers
 /// "nothing pending" while a load is outstanding.
-unsafe fn load_pending_plugins(hwnd: HWND, npp_data: NppData) {
-    unsafe { load_plugins_where(hwnd, npp_data, PluginLoadScope::All) };
+unsafe fn load_pending_plugins(hwnd: HWND) {
+    unsafe { load_plugins_where(hwnd, PluginLoadScope::All) };
 }
 
 /// Which plugins a [`load_plugins_where`] pass is allowed to load.
@@ -20992,7 +21100,7 @@ enum PluginLoadScope {
 /// ([`request_quit`]), tells every plugin loaded by then — the one that
 /// was inside `setInfo` included — and the layout it saves still has
 /// those panels open. `ui_gtk`'s pass stops at the same steps.
-unsafe fn load_plugins_where(hwnd: HWND, npp_data: NppData, scope: PluginLoadScope) {
+unsafe fn load_plugins_where(hwnd: HWND, scope: PluginLoadScope) {
     // `PluginCallGuard` used to do two jobs here. Declining a
     // plugin's re-entrant `NPPM_*` was the bug; suppressing the
     // `WM_APP_WAKE` drain was a side effect worth keeping, because
@@ -21023,9 +21131,12 @@ unsafe fn load_plugins_where(hwnd: HWND, npp_data: NppData, scope: PluginLoadSco
             PluginLoadScope::RestoredPanels => s.shell.next_restored_panel_plugin_to_load(),
         });
         let Some(pending) = pending else { break };
+        // With a plugin to load, the second view it is handed.
         // No borrow held: `setInfo` and `getFuncsArray` run here, and
         // anything they send the host is answered for real.
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let npp_data =
+                unsafe { plugin_npp_data(hwnd) }.ok_or("the window is gone".to_string())?;
             sci_relay::claim_borrow_free();
             codepp_plugin_host::execute_load(&pending, npp_data, None)
         }))
@@ -21124,7 +21235,7 @@ unsafe fn load_plugins_where(hwnd: HWND, npp_data: NppData, scope: PluginLoadSco
         // see this function's docs.
         sci_relay::claim_borrow_free();
         notices.deliver_until(
-            npp_data.npp_handle,
+            hwnd.0,
             || unsafe { state_from_hwnd(hwnd) }.and_then(|s| s.shell.active_buffer_id()),
             || {
                 // A panic in the restore is contained here, not by
@@ -28151,6 +28262,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut view = state.shell.saved_view_settings();
                             view.word_wrap = !on;
                             state.shell.set_view_settings(view);
+                            state.second_view_follows();
                             // SCI_SETWRAPMODE doesn't fire SCN_UPDATEUI,
                             // so push the new check state onto the
                             // toolbar explicitly.
@@ -28167,6 +28279,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut view = state.shell.saved_view_settings();
                             view.show_whitespace = !on;
                             state.shell.set_view_settings(view);
+                            state.second_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
@@ -28179,6 +28292,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut view = state.shell.saved_view_settings();
                             view.show_eol = !on;
                             state.shell.set_view_settings(view);
+                            state.second_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
@@ -28213,6 +28327,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             view.show_whitespace = new_on;
                             view.show_eol = new_on;
                             state.shell.set_view_settings(view);
+                            state.second_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
@@ -28242,6 +28357,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut view = state.shell.saved_view_settings();
                             view.indent_guide = target == SC_IV_LOOKBOTH;
                             state.shell.set_view_settings(view);
+                            state.second_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
@@ -28326,21 +28442,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     .active()
                                     .map(|t| (t.lang, t.encoding.clone(), t.eol, t.byte_len));
                                 if let Some((lang, encoding, eol, byte_len)) = snapshot {
-                                    let mut win32_ui = Win32Ui {
-                                        status_hwnd: state.status_hwnd,
-                                        tab_hwnd: state.tab_hwnd,
-                                        toolbar_hwnd: state.toolbar_hwnd,
-                                        main_menu: state.main_menu,
-                                        accel_handle: &raw mut state.accel_handle,
-                                        plugin_modeless_dialogs: &raw mut state
-                                            .plugin_modeless_dialogs,
-                                        dock_dialogs: &raw mut state.dock_dialogs,
-                                        dock_layout: &raw mut state.dock_layout,
-                                        dock_dirty: &raw mut state.dock_dirty,
-                                        udl_registry: &raw const state.shell.udl_registry,
-                                        editor: state.editor,
-                                        docmap_editor: state.docmap_editor,
-                                    };
+                                    let (_, mut win32_ui) = state.split();
                                     <Win32Ui as UiPlatform>::update_status(
                                         &mut win32_ui,
                                         lang,
@@ -28716,18 +28818,6 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     false
                 };
                 if needs_init {
-                    // Build NppData under a brief borrow.
-                    let npp_data = if let Some(state) = state_from_hwnd(hwnd) {
-                        NppData {
-                            npp_handle: hwnd.0,
-                            scintilla_main_handle: state.scintilla_hwnd.0,
-                            scintilla_second_handle: core::ptr::null_mut(),
-                        }
-                    } else {
-                        // Should be unreachable given the needs_init
-                        // path above, but stay defensive.
-                        return LRESULT(0);
-                    };
                     // Mark the menu as initialized **before** running
                     // any plugin code so a nested WM_INITMENUPOPUP
                     // (from any path that re-enters wnd_proc during
@@ -28754,7 +28844,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // into this very popup before it is shown, and
                     // redraws the bar, so the items appear on this
                     // open.
-                    load_pending_plugins(hwnd, npp_data);
+                    load_pending_plugins(hwnd);
                     // Closed while a plugin's `setInfo` ran a loop of
                     // its own: the quit waits for the menu loop this
                     // popup belongs to, so end it rather than open the
@@ -30123,7 +30213,7 @@ pub(crate) static PLUGIN_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Shadow of Scintilla's font-quality state. Scintilla's public
 /// message set lacks a `SCI_GETFONTQUALITY` peer, so the previous
 /// value `NPPM_SETSMOOTHFONT` reports has to be tracked here.
-/// Single-view Code++ has one editor and the chrome runs on the UI
+/// Both editor views get the same one and the chrome runs on the UI
 /// thread, so a process-wide atomic is sufficient — same model as
 /// `PLUGIN_CALL_ACTIVE`. Default `true` matches Scintilla's
 /// `SC_EFF_QUALITY_DEFAULT` start state, which on modern Windows
@@ -35048,7 +35138,7 @@ mod quit_guards {
             .find("{let_restoring=StartupRestore::begin();load_plugins_where(")
             .expect("the startup restore's load pass is no longer marked");
         let end = run[marked..]
-            .find("PluginLoadScope::RestoredPanels,);}")
+            .find("PluginLoadScope::RestoredPanels);}")
             .expect("the marked block no longer ends with the startup load pass");
         assert_eq!(
             run[marked..marked + end].matches(';').count(),
@@ -35244,7 +35334,7 @@ mod quit_guards {
             "the Plugins menu starts a load pass after a quit was asked for"
         );
         assert!(
-            arm.contains("load_pending_plugins(hwnd,npp_data);ifquit_requested(){let_=EndMenu();}"),
+            arm.contains("load_pending_plugins(hwnd);ifquit_requested(){let_=EndMenu();}"),
             "a quit asked for during the menu's load pass leaves the menu open"
         );
     }
@@ -35505,7 +35595,7 @@ mod plugin_load_borrow_guards {
             .find("shell.set_panel_signer(")
             .expect("nothing installs the signer the guard checks with");
         let restore = src
-            .find("PluginLoadScope::RestoredPanels,")
+            .find("load_plugins_where(main_hwnd, PluginLoadScope::RestoredPanels)")
             .expect("the startup restore pass");
         assert!(
             install < restore,
@@ -35618,7 +35708,8 @@ mod plugin_load_borrow_guards {
     fn every_lazy_load_goes_through_the_one_loop() {
         let src = code_only(production_src());
         assert_eq!(
-            src.matches("load_pending_plugins(hwnd, npp_data)").count(),
+            src.matches("load_pending_plugins(hwnd) }").count()
+                + src.matches("load_pending_plugins(hwnd);").count(),
             2,
             "expected exactly the two lazy-load triggers (Plugins-menu open and \
              a plugin hotkey); a third call site or a missing one means the \
@@ -38548,9 +38639,14 @@ mod plugin_scintilla_tests {
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_HSCROLL, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
     };
 
-    use super::make_plugin_scintilla;
     use super::plugin_reentry_guards::{code_without_strings, fn_body, production_src};
     use super::view_position_tests::scintilla;
+    use super::{
+        capture_editor, configure_editor_view, make_plugin_scintilla, EditorHandle, UiPlatform,
+        Win32Ui, HMENU, SCI_GETDOCPOINTER, SCI_GETINDENTATIONGUIDES, SCI_GETVIEWEOL, SCI_GETVIEWWS,
+        SCI_GETWRAPMODE, SCI_SETINDENTATIONGUIDES, SCI_SETVIEWEOL, SCI_SETVIEWWS, SCI_SETWRAPMODE,
+        SCI_SETZOOM, SC_IV_LOOKBOTH,
+    };
 
     /// A top-level window that is never shown, destroyed when it drops
     /// with every control made in it.
@@ -38597,6 +38693,204 @@ mod plugin_scintilla_tests {
     fn send(view: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize {
         // SAFETY: a live Scintilla control this test made, on its thread.
         unsafe { SendMessageW(HWND(view), msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }.0
+    }
+
+    /// Two editor views in `top`, set up as the main one is at startup.
+    fn two_views(top: &Top) -> (EditorHandle, EditorHandle) {
+        let view = || {
+            let control = HWND(make_plugin_scintilla(core::ptr::null_mut(), top.0));
+            // SAFETY: the live control just made, used on this thread and
+            // gone with `top`.
+            let view = unsafe { capture_editor(control) }.expect("a direct-call pair");
+            configure_editor_view(&view);
+            view
+        };
+        (view(), view())
+    }
+
+    /// The UI over `editor` and `second_view`, with none of the window's
+    /// chrome: for the methods that act on the editor alone.
+    fn ui_over(editor: EditorHandle, second_view: Option<EditorHandle>) -> Win32Ui {
+        Win32Ui {
+            status_hwnd: HWND::default(),
+            tab_hwnd: HWND::default(),
+            toolbar_hwnd: HWND::default(),
+            main_menu: HMENU::default(),
+            accel_handle: core::ptr::null_mut(),
+            plugin_modeless_dialogs: core::ptr::null_mut(),
+            dock_dialogs: core::ptr::null_mut(),
+            dock_layout: core::ptr::null_mut(),
+            dock_dirty: core::ptr::null_mut(),
+            udl_registry: core::ptr::null(),
+            editor,
+            second_view,
+            docmap_editor: editor,
+        }
+    }
+
+    /// The hidden second view is set up as the main one is, takes over its
+    /// View-menu settings and keeps a zoom of its own, as Notepad++'s does
+    /// (measured).
+    #[test]
+    fn the_second_view_is_set_up_as_the_main_one() {
+        register_scintilla();
+        let top = top();
+        let (main, second) = two_views(&top);
+        main.send(SCI_SETWRAPMODE, 1, 0);
+        main.send(SCI_SETVIEWWS, 1, 0);
+        main.send(SCI_SETVIEWEOL, 1, 0);
+        main.send(SCI_SETINDENTATIONGUIDES, SC_IV_LOOKBOTH, 0);
+        main.send(SCI_SETZOOM, 3, 0);
+        second.mirror_view_settings(&main);
+        for (what, msg, index) in [
+            ("word wrap", SCI_GETWRAPMODE, 0),
+            ("white space", SCI_GETVIEWWS, 0),
+            ("line endings shown", SCI_GETVIEWEOL, 0),
+            ("indent guides", SCI_GETINDENTATIONGUIDES, 0),
+            ("tab width", codepp_scintilla_sys::SCI_GETTABWIDTH, 0),
+            (
+                "several carets",
+                codepp_scintilla_sys::SCI_GETMULTIPLESELECTION,
+                0,
+            ),
+            ("fold margin", codepp_scintilla_sys::SCI_GETMARGINWIDTHN, 2),
+        ] {
+            let (of_main, of_second) = (main.send(msg, index, 0), second.send(msg, index, 0));
+            assert_eq!(of_second, of_main, "{what}");
+            assert_ne!(of_main, 0, "{what}: nothing set, so nothing shown");
+        }
+        assert_eq!(second.send(codepp_scintilla_sys::SCI_GETZOOM, 0, 0), 0);
+    }
+
+    /// Styles and the vertical edge reach both views; `swap_views` makes
+    /// the other methods act on the second and then on the main one again,
+    /// and answers that there is none before it is made.
+    #[test]
+    fn the_second_view_is_styled_with_the_main_one_and_swapped_for_it() {
+        register_scintilla();
+        let top = top();
+        let (main, second) = two_views(&top);
+        let mut ui = ui_over(main, Some(second));
+        let styles = codepp_core::styles::Styles {
+            default: Some(codepp_core::styles::StyleEntry {
+                font_size: 17,
+                ..codepp_core::styles::StyleEntry::default()
+            }),
+            ..codepp_core::styles::Styles::default()
+        };
+        ui.apply_default_style(&styles);
+        ui.apply_vertical_edge(&codepp_core::preferences::EdgeConfig {
+            columns: vec![72],
+            background_mode: true,
+        });
+        for (what, view) in [("main", main), ("second", second)] {
+            assert_eq!(
+                view.send(
+                    codepp_scintilla_sys::SCI_STYLEGETSIZE,
+                    codepp_scintilla_sys::STYLE_LINENUMBER,
+                    0
+                ),
+                17,
+                "{what}"
+            );
+            assert_eq!(
+                view.send(codepp_scintilla_sys::SCI_GETEDGECOLUMN, 0, 0),
+                72,
+                "{what}"
+            );
+        }
+
+        let (main_doc, second_doc) = (
+            main.send(SCI_GETDOCPOINTER, 0, 0),
+            second.send(SCI_GETDOCPOINTER, 0, 0),
+        );
+        assert_ne!(main_doc, second_doc);
+        assert!(ui.swap_views());
+        assert_eq!(ui.bound_doc(), second_doc);
+        assert!(ui.swap_views());
+        assert_eq!(ui.bound_doc(), main_doc);
+
+        // Both are the host's own, which a plugin cannot dock; the second's
+        // handle is one it holds.
+        for view in [main, second] {
+            assert!(crate::is_host_own_window(&ui, top.0, HWND(view.hwnd())));
+        }
+
+        let mut alone = ui_over(main, None);
+        assert!(!crate::is_host_own_window(
+            &alone,
+            top.0,
+            HWND(second.hwnd())
+        ));
+        assert!(!alone.swap_views());
+        assert_eq!(alone.bound_doc(), main_doc);
+    }
+
+    /// A plugin is handed the second view, made once there is a plugin to
+    /// load and not before, so a session that loads none does without it;
+    /// and the view follows every change of a setting the two share.
+    #[test]
+    fn the_second_view_is_made_for_the_first_plugin_and_follows_the_main_one() {
+        let squashed = |text: &str| -> String {
+            code_without_strings(text)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        let src = squashed(production_src());
+        let pass = squashed(&fn_body(production_src(), "load_plugins_where"));
+        let pending = pass
+            .find("letSome(pending)=pendingelse{break};")
+            .expect("the pass no longer stops when nothing is pending");
+        let data = pass
+            .find("plugin_npp_data(hwnd)")
+            .expect("the pass no longer asks for what a plugin is handed");
+        assert!(
+            pending < data,
+            "the second view is made with no plugin to load"
+        );
+        for (call, times) in [
+            ("plugin_npp_data(hwnd)", 1),
+            ("ensure_second_view(hwnd)", 1),
+        ] {
+            assert_eq!(src.matches(call).count(), times, "`{call}` elsewhere");
+        }
+        // Made once, set up and styled as the main view is, with the window
+        // procedure declining for as long as the state is held.
+        let made = squashed(&fn_body(production_src(), "ensure_second_view"));
+        let mut at = 0;
+        for step in [
+            "ifletSome(view)=made{returnview.hwnd();}",
+            "HostPlumbing::enter();",
+            "configure_editor_view(&view);",
+            "PluginCallGuard::enter);",
+            "state.second_view=Some(view);",
+            "state.second_view_follows();",
+            "new_view.apply_default_style(&shell.styles);",
+            "shell.apply_vertical_edge(&mutnew_view);",
+            "shell.reapply_second_view_lang(&mutui);",
+        ] {
+            at += made[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("`{step}` is gone or out of order"));
+        }
+        assert!(
+            squashed(&fn_body(production_src(), "second_view_follows")).contains(
+                "ifletSome(view)=self.second_view{view.mirror_view_settings(&self.editor);}"
+            ),
+            "the second view no longer follows"
+        );
+        assert!(
+            squashed(&fn_body(production_src(), "plugin_npp_data"))
+                .contains("scintilla_second_handle:second,"),
+            "a plugin is no longer handed the second view"
+        );
+        assert_eq!(
+            src.matches("state.shell.set_view_settings(view);").count(),
+            src.matches("state.shell.set_view_settings(view);state.second_view_follows();")
+                .count(),
+            "a View setting changes without the second view following"
+        );
     }
 
     /// What a control made for a plugin must be, wherever it was put: a
@@ -38736,8 +39030,9 @@ mod plugin_scintilla_tests {
             code_without_strings(src)
                 .matches("make_plugin_scintilla(")
                 .count(),
-            2,
-            "a plugin's Scintilla is made somewhere besides the trait method"
+            3,
+            "a plugin's Scintilla is made somewhere besides the trait method and the \
+             second view every plugin is handed"
         );
         let make = squashed(&code_without_strings(&fn_body(
             src,

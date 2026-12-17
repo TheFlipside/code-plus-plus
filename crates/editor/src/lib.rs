@@ -1570,6 +1570,26 @@ impl EditorHandle {
         self.send(SCI_SETSAVEPOINT, 0, 0);
     }
 
+    /// Take over what the View menu sets on `main` and Notepad++ sets on
+    /// both of its views: word wrap, white space, line endings and indent
+    /// guides. For the hidden second view, as it is made and whenever one
+    /// of them changes. The zoom is each view's own (measured: zooming the
+    /// main view leaves Notepad++'s second one alone).
+    pub fn mirror_view_settings(&self, main: &Self) {
+        use codepp_scintilla_sys::{
+            SCI_GETINDENTATIONGUIDES, SCI_GETVIEWEOL, SCI_GETVIEWWS, SCI_GETWRAPMODE,
+            SCI_SETINDENTATIONGUIDES, SCI_SETVIEWEOL, SCI_SETVIEWWS, SCI_SETWRAPMODE,
+        };
+        for (get, set) in [
+            (SCI_GETWRAPMODE, SCI_SETWRAPMODE),
+            (SCI_GETVIEWWS, SCI_SETVIEWWS),
+            (SCI_GETVIEWEOL, SCI_SETVIEWEOL),
+            (SCI_GETINDENTATIONGUIDES, SCI_SETINDENTATIONGUIDES),
+        ] {
+            self.send(set, main.send(get, 0, 0).cast_unsigned(), 0);
+        }
+    }
+
     /// Let the user and plugins work at several carets at once, as in
     /// Notepad++: Ctrl+click adds one, and typing, a paste and a
     /// completion go to each. Scintilla keeps all of it off until asked,

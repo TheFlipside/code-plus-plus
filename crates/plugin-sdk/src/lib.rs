@@ -567,8 +567,8 @@ pub fn active_scintilla() -> Hwnd {
     // Clamp to the documented range. A buggy or hostile host
     // dispatcher could write a garbage value through `which`;
     // treating non-{0,1} as "no view available" is safer than
-    // silently routing to the secondary slot, which is null in
-    // single-view mode and would mask the misdispatch.
+    // silently routing to the hidden second view, which would mask the
+    // misdispatch.
     match which {
         0 => SCINTILLA_MAIN.load(Ordering::Acquire),
         1 => SCINTILLA_SECONDARY.load(Ordering::Acquire),

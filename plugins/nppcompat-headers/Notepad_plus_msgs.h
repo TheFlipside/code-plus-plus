@@ -377,10 +377,8 @@ typedef struct sessionInfo_ {
  *     active tab's encoding, the same path as
  *     NPPM_SETBUFFERENCODING(id, UNI_COOKIE). Returns the new
  *     encoding numeric (UNI_COOKIE) on success, -1 if the view has
- *     no active buffer. Code++'s second view is always hidden, and
- *     there is no Scintilla view behind its "new 1", so `wParam == 1`
- *     always returns -1; Notepad++ converts its hidden view's buffer
- *     (read from its source). */
+ *     no active buffer. `wParam == 1` is the hidden second view's
+ *     "new 1", as in Notepad++; until Phase 5 it answered -1. */
 #define NPPM_ENCODESCI                    (NPPMSG + 26)
 /* v2: inverse of NPPM_ENCODESCI — convert the active buffer of the
  *     view at wParam to single-byte ANSI. Same metadata-flip path
