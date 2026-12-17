@@ -467,13 +467,14 @@ pub(crate) fn on_move_to_recycle_bin() {
     // view shows this buffer's document: otherwise the close asks.
     with_state(|st| {
         let doc = st
-            .editor
+            .editor()
             .send(codepp_scintilla_sys::SCI_GETDOCPOINTER, 0, 0);
         if st.shell.front_document_is(doc) {
-            st.editor.send(codepp_scintilla_sys::SCI_SETSAVEPOINT, 0, 0);
+            st.editor()
+                .send(codepp_scintilla_sys::SCI_SETSAVEPOINT, 0, 0);
         }
     });
-    // SCI_SETSAVEPOINT re-enters `refresh_active_dirty` synchronously via
+    // SCI_SETSAVEPOINT re-enters `refresh_shown_dirty` synchronously via
     // `sci-notify` while the borrow above is held, so the cached `Tab.dirty`
     // isn't refreshed there. Refresh it now, with the borrow dropped, so
     // `confirm_discard_active` — which ORs the cache with `SCI_GETMODIFY` —
@@ -1555,7 +1556,7 @@ pub(crate) fn on_begin_end_select(column: bool) {
         return;
     }
     with_state(|st| {
-        let editor = st.editor;
+        let editor = st.editor();
         let active_tab_id = st.shell.active().map_or(-1, |t| t.id);
         let doc_length = editor.send(codepp_scintilla_sys::SCI_GETLENGTH, 0, 0);
         let step = resolve_begin_end_step(st.select_mark, column, active_tab_id, doc_length);
@@ -1974,6 +1975,30 @@ fn build_search_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
     menu.show_all();
 }
 
+/// View → Focus on Another View, to the other view and back. The key goes to
+/// the item, so it is dead while the item is greyed.
+fn add_focus_other(menu: &gtk::Menu, accel: &gtk::AccelGroup) {
+    menu.append(&gtk::SeparatorMenuItem::new());
+    let focus_other = gtk::MenuItem::with_mnemonic("Focus on Another Vie_w");
+    focus_other.add_accelerator(
+        "activate",
+        accel,
+        *key::F8,
+        gtk::gdk::ModifierType::empty(),
+        gtk::AccelFlags::VISIBLE,
+    );
+    focus_other.connect_activate(|_| {
+        crate::at_callback_boundary(
+            "menu:focus_other:activate",
+            (),
+            crate::panes::focus_other_view,
+        );
+    });
+    focus_other.set_sensitive(false);
+    menu.append(&focus_other);
+    VIEW_INDICATORS.with(|reg| reg.borrow_mut().menu_focus_other = Some(focus_other));
+}
+
 fn build_view_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
     let ctrl = gtk::gdk::ModifierType::CONTROL_MASK;
     let zoom = [
@@ -2069,6 +2094,8 @@ fn build_view_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
     menu.append(&docmap);
     crate::docmap::register_menu_check(docmap);
 
+    add_focus_other(&menu, accel);
+
     // Recovery action: reset the window to its default size, centred and
     // un-maximized. A plain action item (not a toggle) for when the
     // window ends up in an awkward state — e.g. dragged mostly
@@ -2120,6 +2147,8 @@ struct ViewIndicators {
     menu_word_wrap: Option<gtk::CheckMenuItem>,
     menu_show_whitespace: Option<gtk::CheckMenuItem>,
     menu_show_eol: Option<gtk::CheckMenuItem>,
+    /// Focus on Another View, live while there is another view to go to.
+    menu_focus_other: Option<gtk::MenuItem>,
     tb_word_wrap: Option<gtk::ToggleToolButton>,
     tb_show_all_chars: Option<gtk::ToggleToolButton>,
     /// Toolbar-only — Show Indent Guide has no View-menu check (Win32
@@ -2133,6 +2162,7 @@ impl ViewIndicators {
             menu_word_wrap: None,
             menu_show_whitespace: None,
             menu_show_eol: None,
+            menu_focus_other: None,
             tb_word_wrap: None,
             tb_show_all_chars: None,
             tb_indent_guide: None,
@@ -2158,6 +2188,17 @@ pub(crate) fn register_toolbar_view_toggles(
     });
 }
 
+/// Grey View → Focus on Another View unless both views are shown. Its key,
+/// F8, goes dead with it.
+pub(crate) fn refresh_focus_other() {
+    let live = with_state(|st| st.shell.other_pane_to_focus().is_some()).unwrap_or(false);
+    VIEW_INDICATORS.with(|reg| {
+        if let Some(item) = &reg.borrow().menu_focus_other {
+            item.set_sensitive(live);
+        }
+    });
+}
+
 /// Set every View-toggle indicator from the live editor state, so the
 /// menu checks and toolbar toggles always agree regardless of which
 /// surface changed a setting.
@@ -2173,7 +2214,7 @@ pub(crate) fn refresh_view_indicators() {
         SC_IV_NONE, SC_WRAP_NONE,
     };
     let Some((wrap, ws, eol, indent)) = with_state(|st| {
-        let e = &st.editor;
+        let e = &st.editor();
         (
             e.send(SCI_GETWRAPMODE, 0, 0) != SC_WRAP_NONE as isize,
             e.send(SCI_GETVIEWWS, 0, 0) != SCWS_INVISIBLE as isize,
@@ -2822,7 +2863,7 @@ pub(crate) fn on_open() {
 pub(crate) fn open_paths(paths: Vec<PathBuf>) {
     for path in paths {
         match with_state(|st| {
-            let pristine = editor_is_pristine(&st.editor);
+            let pristine = editor_is_pristine(&st.editor());
             st.shell.open_file_replacing_scratch(path, pristine)
         }) {
             // Already open: `Shell` moved `active_tab` with no load to
@@ -3061,7 +3102,7 @@ pub(crate) fn on_load_session() {
         return;
     };
     let report = with_state(|st| {
-        let pristine = editor_is_pristine(&st.editor);
+        let pristine = editor_is_pristine(&st.editor());
         st.shell.load_npp_session(&path, pristine)
     });
     match report {
@@ -3312,7 +3353,7 @@ pub(crate) fn on_close_all() {
 /// edit and zoom commands all take this shape.
 fn editor_cmd(msg: u32) {
     with_state(|st| {
-        st.editor.send(msg, 0, 0);
+        st.editor().send(msg, 0, 0);
     });
 }
 
@@ -3359,7 +3400,7 @@ pub(crate) fn on_zoom_out() {
 
 pub(crate) fn on_zoom_reset() {
     with_state(|st| {
-        st.editor.send(codepp_scintilla_sys::SCI_SETZOOM, 0, 0);
+        st.editor().send(codepp_scintilla_sys::SCI_SETZOOM, 0, 0);
     });
 }
 
@@ -3398,7 +3439,7 @@ fn apply_view_settings(
     // Clear the tracking-mode horizontal scroll high-water mark
     // (`view.lineWidthMaxSeen`) so it recomputes for the current — possibly
     // newly-unwrapped — content. That mark never shrinks on its own and is
-    // shared across the single view, so a long line seen earlier (or the
+    // shared across every tab of the view, so a long line seen earlier (or the
     // full-view-width wrapped layout itself) would otherwise leave a
     // phantom horizontal scroll into empty space every time wrap is toggled
     // back off. `SCI_SETSCROLLWIDTH(1)` zeroes it; the re-layout re-measures
@@ -3430,12 +3471,12 @@ fn apply_view_settings(
 /// Safe to run before `restore_session`'s async `OpenFile` loads land: wrap
 /// mode, whitespace, EOL and indent guides are Scintilla *view* properties,
 /// not per-document, so the `SCI_SETDOCPOINTER` rebinds those loads perform
-/// later do not reset them — one application to the single view covers every
-/// tab.
+/// later do not reset them — one application covers every tab. The second view
+/// takes them over as it is made.
 pub(crate) fn apply_saved_view_settings() {
     with_state(|st| {
         let view = st.shell.saved_view_settings();
-        apply_view_settings(&st.editor, view);
+        apply_view_settings(&st.editor(), view);
     });
     refresh_view_indicators();
 }
@@ -3452,9 +3493,11 @@ pub(crate) fn toggle_view_setting(f: impl FnOnce(&mut codepp_core::session::View
     with_state(|st| {
         let mut view = st.shell.saved_view_settings();
         f(&mut view);
-        apply_view_settings(&st.editor, view);
-        if let Some(second) = &st.second_view {
-            second.editor.mirror_view_settings(&st.editor);
+        let editor = st.editor();
+        apply_view_settings(&editor, view);
+        // Both views share them, as in Notepad++.
+        if let Some(other) = st.view(st.shell.front_pane().other()) {
+            other.mirror_view_settings(&editor);
         }
         // Persist so the choice survives to the next session save.
         st.shell.set_view_settings(view);

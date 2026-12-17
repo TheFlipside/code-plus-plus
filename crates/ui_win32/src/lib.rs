@@ -99,6 +99,7 @@ mod dlgtemplate;
 mod dock_panels;
 mod instance;
 mod menu_bar_plus;
+mod panes;
 mod plugin_command;
 mod preferences;
 mod print;
@@ -160,23 +161,23 @@ use codepp_scintilla_sys::{
     SCI_SETSELECTIONEND, SCI_SETSELECTIONMODE, SCI_SETSELECTIONSTART, SCI_SETTABWIDTH,
     SCI_SETTARGETEND, SCI_SETTARGETSTART, SCI_SETTEXT, SCI_SETVIEWEOL, SCI_SETVIEWWS,
     SCI_SETVSCROLLBAR, SCI_SETWRAPMODE, SCI_SETZOOM, SCI_STYLEGETBACK, SCI_STYLEGETFORE,
-    SCI_TEXTHEIGHT, SCI_UNDO, SCI_VISIBLEFROMDOCLINE, SCI_ZOOMIN, SCI_ZOOMOUT, SCN_MODIFIED,
-    SCN_PAINTED, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED, SCN_STYLENEEDED, SCN_UPDATEUI,
-    SC_AUTOMATICFOLD_CHANGE, SC_AUTOMATICFOLD_CLICK, SC_AUTOMATICFOLD_SHOW, SC_CP_UTF8,
-    SC_DOCUMENTOPTION_DEFAULT, SC_EFF_QUALITY_LCD_OPTIMIZED, SC_EFF_QUALITY_NON_ANTIALIASED,
-    SC_FOLDFLAG_LINEAFTER_CONTRACTED, SC_IV_LOOKBOTH, SC_IV_NONE, SC_MARGIN_SYMBOL,
-    SC_MARKNUM_FOLDER, SC_MARKNUM_FOLDEREND, SC_MARKNUM_FOLDERMIDTAIL, SC_MARKNUM_FOLDEROPEN,
-    SC_MARKNUM_FOLDEROPENMID, SC_MARKNUM_FOLDERSUB, SC_MARKNUM_FOLDERTAIL, SC_MARK_BOXMINUS,
-    SC_MARK_BOXMINUSCONNECTED, SC_MARK_BOXPLUS, SC_MARK_BOXPLUSCONNECTED, SC_MARK_LCORNER,
-    SC_MARK_TCORNER, SC_MARK_VLINE, SC_MASK_FOLDERS, SC_MOD_DELETETEXT, SC_MOD_INSERTTEXT,
-    SC_SEL_RECTANGLE, SC_SEL_STREAM, SC_UPDATE_CONTENT, SC_UPDATE_SELECTION, SC_UPDATE_V_SCROLL,
-    STYLE_DEFAULT,
+    SCI_TEXTHEIGHT, SCI_UNDO, SCI_VISIBLEFROMDOCLINE, SCI_ZOOMIN, SCI_ZOOMOUT, SCN_FOCUSIN,
+    SCN_MODIFIED, SCN_PAINTED, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED, SCN_STYLENEEDED,
+    SCN_UPDATEUI, SC_AUTOMATICFOLD_CHANGE, SC_AUTOMATICFOLD_CLICK, SC_AUTOMATICFOLD_SHOW,
+    SC_CP_UTF8, SC_DOCUMENTOPTION_DEFAULT, SC_EFF_QUALITY_LCD_OPTIMIZED,
+    SC_EFF_QUALITY_NON_ANTIALIASED, SC_FOLDFLAG_LINEAFTER_CONTRACTED, SC_IV_LOOKBOTH, SC_IV_NONE,
+    SC_MARGIN_SYMBOL, SC_MARKNUM_FOLDER, SC_MARKNUM_FOLDEREND, SC_MARKNUM_FOLDERMIDTAIL,
+    SC_MARKNUM_FOLDEROPEN, SC_MARKNUM_FOLDEROPENMID, SC_MARKNUM_FOLDERSUB, SC_MARKNUM_FOLDERTAIL,
+    SC_MARK_BOXMINUS, SC_MARK_BOXMINUSCONNECTED, SC_MARK_BOXPLUS, SC_MARK_BOXPLUSCONNECTED,
+    SC_MARK_LCORNER, SC_MARK_TCORNER, SC_MARK_VLINE, SC_MASK_FOLDERS, SC_MOD_DELETETEXT,
+    SC_MOD_INSERTTEXT, SC_SEL_RECTANGLE, SC_SEL_STREAM, SC_UPDATE_CONTENT, SC_UPDATE_SELECTION,
+    SC_UPDATE_V_SCROLL, STYLE_DEFAULT,
 };
 use codepp_shell::{
     close_multi_enabled, pick_next_close_target, sanitize_filename_for_display,
     sanitize_path_for_display, sanitize_str_for_display, tab_display_name, CloseMultiKind,
-    HostHandles, OpenFileOutcome, PendingDialog, SearchFlags, SessionRestoreEntry, Shell, Tab,
-    UiPlatform, EOL_CONVERSION_ROWS, MAX_SESSION_TABS,
+    HostHandles, OpenFileOutcome, Pane, PendingDialog, SearchFlags, SessionRestoreEntry, Shell,
+    Tab, UiPlatform, EOL_CONVERSION_ROWS, MAX_SESSION_TABS,
 };
 use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -215,20 +216,19 @@ use windows::Win32::UI::Controls::{
     LVS_SINGLESEL, MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMTREEVIEWW,
     NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, ODT_MENU, ODT_TAB, TCHITTESTINFO, TCIF_TEXT, TCITEMW,
     TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_GETITEMRECT, TCM_HITTEST, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCM_SETITEMW, TCM_SETPADDING, TCN_SELCHANGE, TCS_OWNERDRAWFIXED, TVE_COLLAPSE,
-    TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_NEXT, TVGN_PARENT, TVGN_ROOT, TVHITTESTINFO,
-    TVHITTESTINFO_FLAGS, TVHT_ONITEM, TVHT_ONITEMRIGHT, TVIF_CHILDREN, TVIF_IMAGE, TVIF_PARAM,
-    TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM,
-    TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW,
-    TVM_SELECTITEM, TVM_SETIMAGELIST, TVM_SETITEMW, TVN_ITEMEXPANDINGW, TVSIL_NORMAL,
-    TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_COMBOBOX, WC_LISTVIEWW,
-    WC_TABCONTROL, WC_TREEVIEWW, WM_MOUSELEAVE,
+    TCM_SETCURSEL, TCM_SETITEMW, TCN_SELCHANGE, TVE_COLLAPSE, TVE_EXPAND, TVGN_CARET, TVGN_CHILD,
+    TVGN_NEXT, TVGN_PARENT, TVGN_ROOT, TVHITTESTINFO, TVHITTESTINFO_FLAGS, TVHT_ONITEM,
+    TVHT_ONITEMRIGHT, TVIF_CHILDREN, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT,
+    TVINSERTSTRUCTW, TVITEMW, TVI_LAST, TVI_ROOT, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND,
+    TVM_GETITEMW, TVM_GETNEXTITEM, TVM_HITTEST, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETIMAGELIST,
+    TVM_SETITEMW, TVN_ITEMEXPANDINGW, TVSIL_NORMAL, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
+    TVS_SHOWSELALWAYS, WC_COMBOBOX, WC_LISTVIEWW, WC_TABCONTROL, WC_TREEVIEWW, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus,
     TrackMouseEvent, MAPVK_VK_TO_CHAR, TME_LEAVE, TRACKMOUSEEVENT, VK_0, VK_B, VK_CONTROL, VK_F,
-    VK_F1, VK_F2, VK_F3, VK_G, VK_H, VK_MENU, VK_N, VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_P, VK_Q,
-    VK_R, VK_S, VK_T, VK_W,
+    VK_F1, VK_F2, VK_F3, VK_F8, VK_G, VK_H, VK_MENU, VK_N, VK_O, VK_OEM_MINUS, VK_OEM_PLUS, VK_P,
+    VK_Q, VK_R, VK_S, VK_T, VK_W,
 };
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW,
@@ -498,6 +498,7 @@ const ID_VIEW_DOCMAP: u16 = 1310;
 const ID_VIEW_DOCLIST: u16 = 1311;
 const ID_VIEW_FUNCLIST: u16 = 1312;
 const ID_VIEW_FOLDER_AS_WORKSPACE: u16 = 1313;
+const ID_VIEW_FOCUS_OTHER: u16 = 1314;
 
 // Encoding (1400-1499) — m1 ships the menu shape with disabled
 // conversion stubs; the radio marker reflects the active buffer's
@@ -768,10 +769,9 @@ const HOST_CLASS_PREFIX: &str = "CodePlusPlus";
 /// legitimate thing to do.
 fn is_host_own_window(ui: &Win32Ui, main_hwnd: HWND, h: HWND) -> bool {
     if h == main_hwnd
-        || h.0 == ui.editor.hwnd()
-        || ui.second_view.is_some_and(|view| h.0 == view.hwnd())
+        || ui.editor_views().any(|view| h.0 == view.hwnd())
         || h.0 == ui.docmap_editor.hwnd()
-        || h == ui.tab_hwnd
+        || ui.strips.contains(&h)
         || h == ui.toolbar_hwnd
         || h == ui.status_hwnd
     {
@@ -998,7 +998,7 @@ unsafe fn capture_editor(hwnd: HWND) -> windows::core::Result<EditorHandle> {
 
 /// Set up an editor view as the user's editor is: margins, caret line,
 /// change history, carets, tab width and line ending. For the main view at
-/// startup and the hidden second one as it is made; the styles, the colours
+/// startup and the second one as it is made; the styles, the colours
 /// of the scheme and the language come after, from [`UiPlatform`].
 fn configure_editor_view(editor: &EditorHandle) {
     // Horizontal scroll: by default Scintilla seeds scrollWidth
@@ -1090,22 +1090,22 @@ fn configure_editor_view(editor: &EditorHandle) {
     apply_fold_margin(editor);
 }
 
-/// The hidden second view plugins are handed as `_scintillaSecondHandle`,
+/// The second view, which plugins are handed as `_scintillaSecondHandle`,
 /// made now if it has not been.
 ///
 /// Notepad++ has a second editor view from the start, hidden until a tab is
 /// moved to it, and plugins count on the handle: `ComparePlus` ends the
-/// process when it is null. Code++ shows one view, so its second is only
-/// ever this: a live Scintilla child of the main window, hidden and zero
-/// sized, set up and styled as the main view, holding the `new 1` the
-/// buffer messages know as `codepp_shell::SECOND_VIEW_BUFFER_ID`. Each of
-/// those was measured in Notepad++ 8.9.9.1 (DESIGN.md §7.4). What it
-/// notifies reaches plugins as the main view's notifications do, with its
-/// own handle.
+/// process when it is null. So is Code++'s: a live Scintilla child of the
+/// main window, hidden and zero sized, set up and styled as the main view,
+/// holding the `new 1` the buffer messages know as
+/// `codepp_shell::SECOND_VIEW_BUFFER_ID`. Each of those was measured in
+/// Notepad++ 8.9.9.1 (DESIGN.md §7.4). What it notifies reaches plugins as
+/// the main view's notifications do, with its own handle. Its tab strip and
+/// the splitter between the views are made with it.
 ///
-/// Made right before the first plugin is loaded, since only plugins can
-/// reach it, so a session that loads none does without it (DESIGN.md §8).
-/// Null if it cannot be made, logged, and tried again at the next plugin.
+/// Made right before the first plugin is loaded, or a tab is first moved to
+/// it, so a session that does neither goes without it (DESIGN.md §8). Null
+/// if it cannot be made, logged, and tried again the next time.
 ///
 /// # Safety
 ///
@@ -1135,6 +1135,16 @@ unsafe fn ensure_second_view(hwnd: HWND) -> codepp_plugin_host::Hwnd {
             return core::ptr::null_mut();
         }
     };
+    // SAFETY: the caller's contract.
+    let chrome = match unsafe { panes::create_second_chrome(hwnd) } {
+        Ok(chrome) => chrome,
+        Err(e) => {
+            tracing::warn!(error = ?e, "the second view has no tab strip");
+            // SAFETY: as above.
+            let _ = unsafe { DestroyWindow(control) };
+            return core::ptr::null_mut();
+        }
+    };
     configure_editor_view(&view);
     dark_chrome::register(control, dark_chrome::Kind::Themed);
     // SAFETY: the caller's contract.
@@ -1146,24 +1156,26 @@ unsafe fn ensure_second_view(hwnd: HWND) -> codepp_plugin_host::Hwnd {
     // as in `scheme::check`.
     let _call_guard = (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter);
     state.second_view = Some(view);
-    state.second_view_follows();
+    (state.strip_mut(Pane::Second).hwnd, state.view_splitter_hwnd) = chrome;
+    state.other_view_follows();
     let (shell, mut ui) = state.split();
     // The new view alone: styling the main one again would put its whole
     // document through the lexer.
     let mut new_view = Win32Ui {
-        editor: view,
+        main_editor: view,
         second_view: None,
+        editor: view,
         ..ui
     };
     new_view.apply_default_style(&shell.styles);
     shell.apply_vertical_edge(&mut new_view);
-    shell.reapply_second_view_lang(&mut ui);
-    tracing::debug!("made the hidden second view");
+    shell.reapply_other_view_lang(&mut ui);
+    tracing::debug!("made the second view");
     view.hwnd()
 }
 
 /// What each plugin's `setInfo` is handed: the main window and both editor
-/// views, the hidden second one made if need be ([`ensure_second_view`]).
+/// views, the second one made if need be ([`ensure_second_view`]).
 /// `None` once the window's state is gone.
 ///
 /// # Safety
@@ -1820,6 +1832,8 @@ struct WindowState {
     /// `Rc` because the message pump in `run` and the `wnd_proc`'s
     /// `SCN_PAINTED` arm both need it and neither owns the other.
     perf: std::rc::Rc<codepp_core::perf::Perf>,
+    /// The main view's window. The view in front is
+    /// [`WindowState::editor_hwnd`].
     scintilla_hwnd: HWND,
     status_hwnd: HWND,
     /// Toolbar control HWND. Sits between the menu bar and the tab
@@ -1836,17 +1850,24 @@ struct WindowState {
     /// layout pass doesn't repeat the DPI probe — `toolbar_height_px`
     /// derives from this.
     toolbar_bitmap_px: i32,
-    /// Win32 tab control HWND. Sits between the menu bar and the
-    /// Scintilla view; one tab item per `Shell.tabs[i]`. Multi-tab
-    /// (Phase 3 milestone 6b) uses `SCI_SETDOCPOINTER` to repoint
-    /// the single Scintilla view at the active tab's document on
-    /// each click.
-    tab_hwnd: HWND,
-    /// Number of tab items currently inserted into [`Self::tab_hwnd`].
-    /// Compared against `state.shell.tabs.len()` after each drain
-    /// so newly-pushed Shell tabs get a tab-control item without
-    /// rebuilding the whole strip from scratch.
-    synced_tab_count: usize,
+    /// The two views' tab strips, the main one's first
+    /// ([`WindowState::strip`]). Each sits over its view, with an item for
+    /// each tab in that view; a switch points the view at the tab's
+    /// document (`SCI_SETDOCPOINTER`).
+    strips: [panes::TabStrip; 2],
+    /// `NPPM_HIDETABBAR`: neither strip is shown.
+    tabbar_hidden: bool,
+    /// The splitter between the two views; null until the second one is
+    /// made.
+    view_splitter_hwnd: HWND,
+    /// The main view's share of the editor cell ([`panes::columns`]).
+    view_split: i32,
+    /// The splitter is being dragged.
+    view_splitter_dragged: bool,
+    /// Which views the window was last laid out with, and the view that was
+    /// in front then ([`panes::sync_views`]).
+    laid_out_panes: [bool; 2],
+    focused_pane: Pane,
     /// HMENU for the main menu bar — the parent of File/Edit/.../Plugins.
     /// Plugins query this via `NPPM_GETMENUHANDLE(NPPMAINMENU)` to
     /// install accelerator-bound items at the top level.
@@ -2233,23 +2254,6 @@ struct WindowState {
     /// Picked once at construction via [`pick_tab_bitmap_size`]
     /// based on the system DPI, mirroring the toolbar's 24/48 split.
     tab_bitmap_px: i32,
-    /// Index of the tab the cursor is currently over, or `None` when
-    /// the cursor is outside the tab strip. Tracked via
-    /// `WM_MOUSEMOVE` / `WM_MOUSELEAVE` in the tab subclass proc and
-    /// read by [`paint_tab_item`] to decide whether to render the
-    /// close-X (visible on hover for inactive tabs).
-    tab_hover_idx: Option<usize>,
-    /// True iff the cursor sits over the close-X clickable rect of
-    /// the tab in [`Self::tab_hover_idx`]. Drives the colour swap
-    /// (grey → light red) regardless of which tab is active. Always
-    /// `false` when [`Self::tab_hover_idx`] is `None`.
-    tab_hover_close_x: bool,
-    /// True iff `TrackMouseEvent(TME_LEAVE)` is armed for the tab
-    /// strip. Win32 expects the call to be re-armed once per hover
-    /// session; without the flag we'd re-arm on every mousemove (a
-    /// bound on `TrackMouseEvent` calls per second is documented as
-    /// "implementation-defined" — being explicit is safer).
-    tab_mouse_tracking: bool,
     /// `Some(tab_id)` while the user is mid-click on a close-X
     /// glyph (mouse pressed but not yet released). Stores the
     /// **`Tab.id`** rather than the vector index: mouse capture
@@ -2273,15 +2277,6 @@ struct WindowState {
     /// cancels the close instead of firing it on a release
     /// outside the X.
     tab_close_armed: Option<i32>,
-    /// True iff the cursor sits over the pin-toggle clickable rect
-    /// of the tab in [`Self::tab_hover_idx`]. Symmetric to
-    /// [`Self::tab_hover_close_x`] — drives the pin's hover paint
-    /// tint (a small colour shift signalling clickability) and
-    /// gates the click-through disable so `WM_LBUTTONDOWN` on the
-    /// pin doesn't also fall through to tab activation / drag
-    /// detection. Always `false` when [`Self::tab_hover_idx`] is
-    /// `None`.
-    tab_hover_pin: bool,
     /// `Some(tab_id)` while the user is mid-click on a pin glyph
     /// (pressed but not yet released). Stores the **`Tab.id`**
     /// for the same reason as [`Self::tab_close_armed`] — see
@@ -2297,9 +2292,12 @@ struct WindowState {
     /// Set by [`ID_EDIT_BEGIN_END_SELECT`] / `_COLUMN`, applied and
     /// cleared on the second press, reset to `None` on tab switch.
     select_mark: SelectMarkMode,
-    editor: EditorHandle,
-    /// The hidden second view, once a plugin has been loaded: what plugins
-    /// are handed as `_scintillaSecondHandle` ([`ensure_second_view`]).
+    /// The main view. Every command acts on the view in front, which is
+    /// [`WindowState::editor`].
+    main_editor: EditorHandle,
+    /// The second view, once a plugin has been loaded or a tab moved to it:
+    /// what plugins are handed as `_scintillaSecondHandle`
+    /// ([`ensure_second_view`]).
     second_view: Option<EditorHandle>,
     shell: Shell,
 }
@@ -2312,7 +2310,8 @@ impl WindowState {
     fn split(&mut self) -> (&mut Shell, Win32Ui) {
         let ui = Win32Ui {
             status_hwnd: self.status_hwnd,
-            tab_hwnd: self.tab_hwnd,
+            strips: Pane::BOTH.map(|pane| self.strip(pane).hwnd),
+            tabbar_hidden: &raw mut self.tabbar_hidden,
             toolbar_hwnd: self.toolbar_hwnd,
             main_menu: self.main_menu,
             // SAFETY: `&raw mut` on a field of `*self` produces
@@ -2328,18 +2327,21 @@ impl WindowState {
             dock_layout: &raw mut self.dock_layout,
             dock_dirty: &raw mut self.dock_dirty,
             udl_registry: &raw const self.shell.udl_registry,
-            editor: self.editor,
+            main_editor: self.main_editor,
             second_view: self.second_view,
+            editor: self.editor(),
+            pane: self.shell.front_pane(),
             docmap_editor: self.docmap_editor,
         };
         (&mut self.shell, ui)
     }
 
-    /// Give the hidden second view the main one's View-menu settings, which
-    /// both of Notepad++'s views share. Nothing to do before it is made.
-    fn second_view_follows(&self) {
-        if let Some(view) = self.second_view {
-            view.mirror_view_settings(&self.editor);
+    /// Give the other view the View-menu settings of the one in front, where
+    /// the menu has just changed them: both of Notepad++'s views share them.
+    /// Nothing to do before the second view is made.
+    fn other_view_follows(&self) {
+        if let Some(view) = self.view(self.shell.front_pane().other()) {
+            view.mirror_view_settings(&self.editor());
         }
     }
 
@@ -2368,12 +2370,17 @@ impl WindowState {
 /// need it are deferred (`PendingDialog`) and shown by `wnd_proc`
 /// using its own HWND parameter; methods that need to post back
 /// to the main window (e.g. `set_tabbar_hidden`'s deferred
-/// relayout) derive it via `GetParent(self.tab_hwnd)`.
+/// relayout) derive it via `GetParent(self.strips[0])`.
 #[derive(Clone, Copy)]
 struct Win32Ui {
     status_hwnd: HWND,
-    tab_hwnd: HWND,
-    /// Toolbar control HWND. Carried alongside `tab_hwnd` /
+    /// The two tab strips, the main view's first; the second is null until
+    /// it is made.
+    strips: [HWND; 2],
+    /// Pointer to `WindowState.tabbar_hidden`, under the same rule as
+    /// [`Self::accel_handle`].
+    tabbar_hidden: *mut bool,
+    /// Toolbar control HWND. Carried alongside `strips` /
     /// `status_hwnd` so the chrome-toggle messages
     /// (`NPPM_HIDETOOLBAR` and friends) can `ShowWindow` it
     /// without re-resolving from `WindowState`.
@@ -2441,7 +2448,7 @@ struct Win32Ui {
     /// reaching back through `state_from_hwnd(GetParent(...))`
     /// — the reach-back would produce a **second** overlapping
     /// `&mut WindowState` in the callers that already hold one
-    /// (`handle_close_active_tab_inner`, `handle_tab_selchange`,
+    /// (`handle_close_active_tab_inner`, `show_active_tab`,
     /// `handle_style_config_menu`), aliasing UB under Rust's
     /// `noalias` optimizer even before behavioural bugs
     /// manifest. Same "raw pointer, UI-thread-only,
@@ -2461,10 +2468,13 @@ struct Win32Ui {
     /// that read it. `apply_udl_lang` and `update_status` clone
     /// what they need and let go.
     udl_registry: *const codepp_udl::UdlRegistry,
-    editor: EditorHandle,
-    /// [`WindowState::second_view`]: styled and set up with the main view,
-    /// and changed places with it by [`UiPlatform::swap_views`].
+    main_editor: EditorHandle,
+    /// [`WindowState::second_view`].
     second_view: Option<EditorHandle>,
+    /// The view the methods act on, `pane`'s: the one in front, until the
+    /// shell asks for the other ([`UiPlatform::use_pane`]).
+    editor: EditorHandle,
+    pane: Pane,
     /// Direct-call handle for the Document Map's miniature
     /// Scintilla view. Carried alongside [`Self::editor`] so
     /// every Shell-driven `activate_tab` — File→Open, File→New,
@@ -2480,7 +2490,7 @@ struct Win32Ui {
 }
 
 impl UiPlatform for Win32Ui {
-    fn activate_tab(&mut self, _idx: usize, scintilla_doc: isize) -> isize {
+    fn activate_tab(&mut self, _idx: usize, scintilla_doc: isize, in_front: bool) -> isize {
         // Resolve the document pointer. A zero `scintilla_doc` is
         // the contract for "no document yet, please create one"
         // — happens the first time a Tab is bound to the view.
@@ -2500,7 +2510,7 @@ impl UiPlatform for Win32Ui {
                 true,
             )
         };
-        // Bind the resolved document to the single Scintilla view.
+        // Bind the resolved document to the view.
         // wparam is unused; lparam is the doc pointer. Skipped when the
         // view already shows it: `SCI_SETDOCPOINTER` with the bound
         // document is not a no-op — `Editor::SetDocPointer` clears the
@@ -2535,8 +2545,12 @@ impl UiPlatform for Win32Ui {
         // width. (Most callers follow up with `apply_lang`, which
         // measures again via `apply_line_number_margin`.)
         self.editor.update_line_number_width(LINE_NUMBER_MARGIN);
+        // The Document Map is the view in front's.
+        if !in_front {
+            return doc;
+        }
         // Rebind the Document Map's miniature view to the same
-        // document in lockstep with the main view. This is the
+        // document in lockstep with that view. This is the
         // shared chokepoint for every Shell-driven activation
         // (File→Open, File→New, session restore, plugin
         // `NPPM_SWITCHTOFILE`, `ensure_one_tab`); Win32-side
@@ -2584,6 +2598,12 @@ impl UiPlatform for Win32Ui {
         // issues after every `set_buffer_text` (pinned by the shell
         // test `apply_lang_runs_after_set_buffer_text`) — via
         // `apply_default_styles` → `apply_line_number_margin`.
+        if self.docmap_editor.send(SCI_GETDOCPOINTER, 0, 0)
+            != self.editor.send(SCI_GETDOCPOINTER, 0, 0)
+        {
+            // The other view's document, which the map does not show.
+            return;
+        }
         // Refresh the Document Map's viewport highlight so it
         // covers the newly-loaded content. `Win32Ui::activate_tab`
         // ran BEFORE this call — at that point the doc was empty
@@ -2669,7 +2689,7 @@ impl UiPlatform for Win32Ui {
         // Sync Scintilla's per-document EOL mode with the tab's
         // authoritative EOL. Fires on every normal user-visible
         // tab-activation and metadata-refresh path —
-        // `handle_tab_selchange`'s lazy-populate, the tab-close
+        // `show_active_tab`'s lazy-populate, the tab-close
         // lazy-materialise, the initial post-load status refresh,
         // and the plugin-driven apply_lang / apply_default_style
         // follow-ups — because the Shell layer routes every such
@@ -2758,12 +2778,30 @@ impl UiPlatform for Win32Ui {
         }
     }
 
-    fn swap_views(&mut self) -> bool {
-        let Some(second) = self.second_view.as_mut() else {
+    fn pane(&self) -> Pane {
+        self.pane
+    }
+
+    fn use_pane(&mut self, pane: Pane) -> bool {
+        let view = match pane {
+            Pane::Main => Some(self.main_editor),
+            Pane::Second => self.second_view,
+        };
+        let Some(view) = view else {
             return false;
         };
-        std::mem::swap(&mut self.editor, second);
+        self.editor = view;
+        self.pane = pane;
         true
+    }
+
+    fn bind_empty_doc(&mut self) {
+        // A null pointer has Scintilla make the view an empty document of
+        // its own.
+        self.editor.send(SCI_SETDOCPOINTER, 0, 0);
+        self.editor.enable_change_history();
+        apply_tab_width(&self.editor);
+        self.editor.update_line_number_width(LINE_NUMBER_MARGIN);
     }
 
     fn set_colour_scheme(&mut self, scheme: codepp_core::colour::ColourScheme) {
@@ -2775,7 +2813,7 @@ impl UiPlatform for Win32Ui {
         scheme::set_current(scheme);
         // SAFETY: `GetParent` on a live child HWND; a failure leaves the
         // title bar as it was.
-        let main_hwnd = unsafe { GetParent(self.tab_hwnd).unwrap_or_default() };
+        let main_hwnd = unsafe { GetParent(self.strips[0]).unwrap_or_default() };
         if !main_hwnd.is_invalid() {
             scheme::apply_title_bar(main_hwnd, scheme);
             // The menus: popups through the app mode, the bar by hand.
@@ -2882,7 +2920,7 @@ impl UiPlatform for Win32Ui {
         // the layered-window compositing cost. The conversion
         // from "opacity percent" to the alpha byte is
         // `percent * 255 / 100` (so 100% → 255 fully opaque).
-        let main_hwnd = unsafe { GetParent(self.tab_hwnd).unwrap_or_default() };
+        let main_hwnd = unsafe { GetParent(self.strips[0]).unwrap_or_default() };
         if main_hwnd.is_invalid() {
             // The tab strip is always a child of the main window
             // by construction (see `run`); reaching this branch
@@ -2892,7 +2930,7 @@ impl UiPlatform for Win32Ui {
             // why their checked-on transparency setting has no
             // visible effect.
             tracing::warn!(
-                "apply_default_style: GetParent on tab_hwnd returned invalid HWND; transparency not applied"
+                "apply_default_style: GetParent on the tab strip returned invalid HWND; transparency not applied"
             );
         } else {
             unsafe {
@@ -2908,7 +2946,7 @@ impl UiPlatform for Win32Ui {
         // scrolls or edits. The lexer's keyword classes survive
         // SCI_STYLECLEARALL, so a single colourise repaints
         // correctly. The second view's is
-        // `Shell::reapply_second_view_lang`'s.
+        // `Shell::reapply_other_view_lang`'s.
         self.editor.send(SCI_COLOURISE, 0, -1);
     }
 
@@ -3219,23 +3257,15 @@ impl UiPlatform for Win32Ui {
     // shows after the borrow is dropped (see `WM_APP_WAKE`).
 
     fn is_tabbar_hidden(&self) -> bool {
-        // SAFETY: `self.tab_hwnd` was captured from the live tab
-        // control during `WindowState::split`; `IsWindowVisible` is
-        // a read-only Win32 query that never re-enters wnd_proc.
-        // Returns FALSE for an invalid HWND, which we surface as
-        // "not hidden" (matching the unstarted-window default).
-        // INVARIANT: UI-thread-only. `IsWindowVisible` reads the
-        // window's `WS_VISIBLE` style flag; pairing that read with
-        // `ShowWindow` writes from another thread is formally a
-        // race on the window-style word. Every call site here
-        // runs on the UI thread (all `dispatch_nppm` invocations
-        // are on the wnd_proc thread).
-        !unsafe { IsWindowVisible(self.tab_hwnd).as_bool() }
+        // SAFETY: a field of the window's state, which outlives every
+        // `Win32Ui`; UI thread only (see `accel_handle`).
+        unsafe { *self.tabbar_hidden }
     }
 
     fn set_tabbar_hidden(&mut self, hidden: bool) -> bool {
         let prev = self.is_tabbar_hidden();
-        // ShowWindow + a deferred relayout via PostMessage(WM_SIZE).
+        // A deferred relayout via PostMessage(WM_SIZE), which shows or
+        // hides each shown view's strip (`panes::ViewWindows::show`).
         // Synchronous SendMessage would re-enter the wnd_proc on
         // this thread, and any plugin call dispatching this is
         // already inside `PluginCallGuard` — `state_from_hwnd`
@@ -3243,10 +3273,11 @@ impl UiPlatform for Win32Ui {
         // PostMessage queues the size message for after the guard
         // drops; the message-pump dequeue then runs WM_SIZE
         // normally with full state access.
-        let cmd = if hidden { SW_HIDE } else { SW_SHOW };
+        // SAFETY: as in `is_tabbar_hidden`; the strip is a live child of
+        // the main window.
         unsafe {
-            let _ = ShowWindow(self.tab_hwnd, cmd);
-            relayout_main_window_via_post(self.tab_hwnd);
+            *self.tabbar_hidden = hidden;
+            relayout_main_window_via_post(self.strips[0]);
         }
         prev
     }
@@ -3276,10 +3307,10 @@ impl UiPlatform for Win32Ui {
         // GetMenu returns NULL when the main window has no menu —
         // i.e. the menu is currently hidden. Cheap UI-thread read.
         // SAFETY: every call site is on the UI thread; the parent
-        // HWND is derived from `tab_hwnd`, owned by us for the
+        // HWND is derived from `strips`, owned by us for the
         // window's lifetime.
         unsafe {
-            let Ok(parent) = GetParent(self.tab_hwnd) else {
+            let Ok(parent) = GetParent(self.strips[0]) else {
                 return false;
             };
             GetMenu(parent).is_invalid()
@@ -3289,7 +3320,7 @@ impl UiPlatform for Win32Ui {
     fn set_menu_hidden(&mut self, hidden: bool) -> bool {
         let prev = self.is_menu_hidden();
         // SAFETY: UI-thread-only; parent HWND derived from
-        // `tab_hwnd` (owned by us). `SetMenu(parent, None)` removes
+        // `strips` (owned by us). `SetMenu(parent, None)` removes
         // the menu without destroying it; `DrawMenuBar` repaints
         // the non-client area so the freed / re-added band is
         // visible immediately. `None` (rather than
@@ -3300,7 +3331,7 @@ impl UiPlatform for Win32Ui {
         // if a future windows-rs minor version stops zeroing
         // handles on `unwrap_or`.
         unsafe {
-            let Ok(parent) = GetParent(self.tab_hwnd) else {
+            let Ok(parent) = GetParent(self.strips[0]) else {
                 return prev;
             };
             let _ = SetMenu(parent, if hidden { None } else { Some(self.main_menu) });
@@ -3309,7 +3340,7 @@ impl UiPlatform for Win32Ui {
             // changes the client-area height by one menu's worth
             // of pixels, which `WM_SIZE` propagates to the
             // editor / toolbar / status-bar stack.
-            relayout_main_window_via_post(self.tab_hwnd);
+            relayout_main_window_via_post(self.strips[0]);
         }
         prev
     }
@@ -3548,9 +3579,9 @@ impl UiPlatform for Win32Ui {
         // `make_plugin_scintilla` refuses as it refuses any parent that
         // is no live window.
         //
-        // SAFETY: `tab_hwnd` is the host's own tab control, a child of
+        // SAFETY: `strips[0]` is the host's own tab control, a child of
         // the main window, on this thread.
-        let main_hwnd = unsafe { GetParent(self.tab_hwnd) }.unwrap_or_default();
+        let main_hwnd = unsafe { GetParent(self.strips[0]) }.unwrap_or_default();
         make_plugin_scintilla(parent, main_hwnd)
     }
 
@@ -3603,11 +3634,11 @@ impl UiPlatform for Win32Ui {
             // when the main window dies" invariant and leaking the
             // frame plus the re-parented h_client. Same early-return
             // pattern as the rest of the file's
-            // `GetParent(self.tab_hwnd)` call sites.
-            let main_hwnd_owner = match GetParent(self.tab_hwnd) {
+            // `GetParent(self.strips[0])` call sites.
+            let main_hwnd_owner = match GetParent(self.strips[0]) {
                 Ok(p) if !p.is_invalid() => p,
                 _ => {
-                    tracing::warn!("NPPM_DMMREGASDCKDLG: GetParent(tab_hwnd) returned no owner");
+                    tracing::warn!("NPPM_DMMREGASDCKDLG: the tab strip has no owner");
                     return None;
                 }
             };
@@ -4384,9 +4415,11 @@ impl UiPlatform for Win32Ui {
 
 impl Win32Ui {
     /// The editor views that share the user's settings: the main one and,
-    /// once it is made, the hidden second one.
+    /// once it is made, the second one.
     fn editor_views(&self) -> impl Iterator<Item = EditorHandle> {
-        [Some(self.editor), self.second_view].into_iter().flatten()
+        [Some(self.main_editor), self.second_view]
+            .into_iter()
+            .flatten()
     }
 
     /// UDL branch of `<Self as UiPlatform>::apply_lang` — set
@@ -4400,7 +4433,7 @@ impl Win32Ui {
     ///
     /// Registry lookup runs through `state_from_hwnd(main_hwnd)`
     /// because `Win32Ui` doesn't hold a Shell reference — the
-    /// main HWND is derived via `GetParent(self.tab_hwnd)`, the
+    /// main HWND is derived via `GetParent(self.strips[0])`, the
     /// same pattern `apply_default_style` uses for its
     /// `WindowState` access. If the registry doesn't contain the
     /// requested id (shouldn't happen — Shell only hands out ids
@@ -4413,7 +4446,7 @@ impl Win32Ui {
         // would produce a second `&WindowState` overlapping with
         // the outer callers' `&mut WindowState` borrow (aliasing
         // UB in `handle_close_active_tab_inner`,
-        // `handle_tab_selchange`, `handle_style_config_menu`).
+        // `show_active_tab`, `handle_style_config_menu`).
         // The registry is read-only while a `Win32Ui` is alive.
         //
         // SAFETY: `self.udl_registry` was captured from
@@ -5408,11 +5441,13 @@ unsafe fn close_multiple_documents(hwnd: HWND, kind: CloseMultiKind) {
     // plugin-forged `WM_COMMAND` bypasses that greying and would
     // reach this helper — the early return is the security /
     // correctness gate.
-    let (keeper_id, initial_count) = if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
+    let (keeper_id, pane, initial_count) = if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
         let Some(active) = state.shell.active() else {
             return;
         };
-        (active.id, state.shell.tabs.len())
+        // The view it starts in, which closing a tab of the other one
+        // would change.
+        (active.id, active.pane, state.shell.tabs.len())
     } else {
         return;
     };
@@ -5429,7 +5464,7 @@ unsafe fn close_multiple_documents(hwnd: HWND, kind: CloseMultiKind) {
     for _ in 0..initial_count {
         // Pick the next target index under a fresh borrow.
         let next_idx = unsafe { state_from_hwnd(hwnd) }
-            .and_then(|state| pick_next_close_target(&state.shell.tabs, kind, keeper_id));
+            .and_then(|state| pick_next_close_target(&state.shell.tabs, kind, keeper_id, pane));
         let Some(idx) = next_idx else {
             break; // No more targets — done.
         };
@@ -5625,8 +5660,8 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
             // now, so this is defence in depth against an ordering
             // where the set gained the id after the last notification.
             let cached_dirty = tab.dirty || state.shell.is_unsaved_restore(tab.id);
-            let dirty = state.editor.send(SCI_GETMODIFY, 0, 0) != 0 || cached_dirty;
-            let length = state.editor.send(SCI_GETLENGTH, 0, 0);
+            let dirty = state.editor().send(SCI_GETMODIFY, 0, 0) != 0 || cached_dirty;
+            let length = state.editor().send(SCI_GETLENGTH, 0, 0);
             (tab.id, name, has_path, has_pending_load, dirty, length)
         })
     } else {
@@ -5640,7 +5675,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
     // in flight has no user edits — the user hasn't even seen
     // the file yet. Any "dirty" state on such a tab's
     // Scintilla document reflects a lazy-populate from an
-    // empty `tab.text` (see `handle_tab_selchange`'s
+    // empty `tab.text` (see `show_active_tab`'s
     // lazy-populate branch), not a user modification. Surfacing
     // the "Save changes to X?" modal here would ask the user
     // to sign off on writing an empty buffer over their real
@@ -5766,7 +5801,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
                     // and closed with its text lost. `ui_gtk`'s and
                     // `ui_cocoa`'s close prompts read both.
                     let still_dirty = if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
-                        state.editor.send(SCI_GETMODIFY, 0, 0) != 0
+                        state.editor().send(SCI_GETMODIFY, 0, 0) != 0
                             || state.shell.is_unsaved_restore(prompted_id)
                     } else {
                         return CloseOutcome::Aborted;
@@ -5857,14 +5892,14 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
         // first activation — no `SCI_CREATEDOCUMENT` was issued).
         if closed.scintilla_doc != 0 {
             state
-                .editor
+                .editor()
                 .send(SCI_RELEASEDOCUMENT, 0, closed.scintilla_doc);
         }
 
         // Rebind the view to whatever's now active. Two cases:
         //
         //  1. A tab is now active: bind it through the shell —
-        //     `Shell::bind_active_view` — as `handle_tab_selchange`
+        //     `Shell::bind_active_view` — as `show_active_tab`
         //     does, and as `ui_gtk` and `ui_cocoa` always have here.
         //     **Must** happen now, not on a future click: leaving the
         //     view bound to the just-released document would create a
@@ -5909,10 +5944,10 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
             // Scintilla's own fallback produces — same observable
             // behaviour as before this fix and not worse.
             let placeholder = state
-                .editor
+                .editor()
                 .send(SCI_CREATEDOCUMENT, 0, SC_DOCUMENTOPTION_DEFAULT);
             if placeholder != 0 {
-                state.editor.send(SCI_SETDOCPOINTER, 0, placeholder);
+                state.editor().send(SCI_SETDOCPOINTER, 0, placeholder);
                 // The built-in `SC_MARGIN_NUMBER` paints the empty
                 // placeholder's "1" itself — no seeding needed.
                 // Deliberately no `enable_change_history` here:
@@ -5923,7 +5958,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
                 // when `Shell.active_tab` is `None`). A history
                 // tracker on this doc would never observe an
                 // edit before the doc is freed.
-                state.editor.send(SCI_RELEASEDOCUMENT, 0, placeholder);
+                state.editor().send(SCI_RELEASEDOCUMENT, 0, placeholder);
             }
             // Refresh chrome to the empty state — status bar should
             // reflect the no-buffer state. The title bar gets
@@ -5939,7 +5974,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
                 0,
             );
         }
-        if let Some(active_idx) = state.shell.active_tab {
+        if state.shell.active_tab.is_some() {
             // Through the shell's binder rather than by hand, as this
             // path did until Phase 5: it bound the new tab's document as
             // it was, or built one from `Tab::text` when there was none,
@@ -5959,29 +5994,21 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
                 shell.bind_active_view(&mut win32_ui);
             }
 
-            // Sync the visual selection on the tab strip with
-            // the new active index.
-            unsafe {
-                SendMessageW(
-                    state.tab_hwnd,
-                    TCM_SETCURSEL,
-                    Some(WPARAM(active_idx)),
-                    Some(LPARAM(0)),
-                );
-            }
-
             // Same SCI_SETDOCPOINTER-doesn't-fire-SCN_UPDATEUI story
-            // as `handle_tab_selchange`: refresh toolbar state
+            // as `show_active_tab`: refresh toolbar state
             // explicitly so Undo/Redo and view-toggle checks reflect
             // the now-active buffer. The bind above already re-applied
             // the lexer and refreshed the status bar.
             // SAFETY: `state.toolbar_hwnd` is owned by us;
-            // `state.editor` is bound to the active doc.
+            // `state.editor()` is bound to the active doc.
             unsafe {
-                toolbar::refresh_state(state.toolbar_hwnd, &state.editor);
+                toolbar::refresh_state(state.toolbar_hwnd, &state.editor());
             }
         }
     }
+    // The last tab of a view takes the view with it.
+    // SAFETY: caller's contract; no state borrow is held here.
+    unsafe { panes::sync_views(hwnd) };
 
     // Phase 3: chrome refresh + notification delivery. No state
     // borrow held while plugin code runs.
@@ -5997,7 +6024,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
     // "no tabs left" path through `ensure_one_tab`'s
     // `shell.new_untitled(&mut ui)`, and a surviving active tab
     // through `Shell::bind_active_view` above. Kept as defence in
-    // depth, as `handle_tab_selchange` keeps its own call. Runs
+    // depth, as `show_active_tab` keeps its own call. Runs
     // after the notifications block so a re-entrant plugin can't
     // race the sync.
     unsafe {
@@ -6006,26 +6033,13 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
     CloseOutcome::Closed
 }
 
-/// Handle a tab-strip selection change (`TCN_SELCHANGE`). Reads the
-/// freshly-selected index off the control, updates
-/// `Shell.active_tab`, binds the Scintilla view to that tab's
-/// document, and refreshes the status bar so encoding/EOL/size
-/// reflect the new tab.
-///
-/// If the target tab has no document yet (`scintilla_doc == 0`),
-/// it's a tab whose load completed while it wasn't active —
-/// `apply_load_result` populated `tab.text` but skipped the
-/// Scintilla document entirely. We materialize the document
-/// lazily here: create one, push the tab's stored text, store the
-/// pointer back on the tab. Subsequent switches short-circuit.
-///
 /// Handle `SCN_STYLENEEDED` for a UDL buffer. Called from the
-/// `WM_NOTIFY` arm when the active tab's language is inside the
-/// UDL dynamic-id range. `target` is the notification's
+/// `WM_NOTIFY` arm when `pane`'s view, which shows the tab in front of
+/// it, needs styling. `target` is the notification's
 /// `position` field — the byte offset up to which Scintilla
 /// wants styling applied.
 ///
-/// If the active tab isn't a UDL (or the registry lookup
+/// If that tab isn't a UDL (or the registry lookup
 /// fails), the function returns without painting — Scintilla
 /// simply leaves the range at whatever style it currently
 /// carries. This is the graceful-degradation shape: a UDL
@@ -6058,14 +6072,11 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
 /// `SCN_MODIFIED` handler's attempt to re-borrow would violate
 /// Rust's aliasing rules. Clone the definition out of the
 /// borrow, drop the borrow, then paint.
-unsafe fn handle_udl_style_needed(hwnd: HWND, target: usize) {
+unsafe fn handle_udl_style_needed(hwnd: HWND, pane: Pane, target: usize) {
     let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
         return;
     };
-    let Some(active_idx) = state.shell.active_tab else {
-        return;
-    };
-    let Some(tab) = state.shell.tabs.get(active_idx) else {
+    let Some(tab) = state.shell.front_of(pane).map(|i| &state.shell.tabs[i]) else {
         return;
     };
     let lang_id = tab.lang.as_npp_id();
@@ -6090,7 +6101,9 @@ unsafe fn handle_udl_style_needed(hwnd: HWND, target: usize) {
     // landed. See `UdlCompiledRules`'s docstring for the
     // DESIGN.md §8 keystroke-budget rationale.
     let compiled = std::sync::Arc::clone(&entry.compiled);
-    let editor = state.editor;
+    let Some(editor) = state.view(pane) else {
+        return;
+    };
     // `state`'s borrow ends at the line above (its last use), so the
     // paint below runs with no live `&WindowState` — mandatory, because
     // each `SCI_SETSTYLING` fires a reentrant `SCN_MODIFIED` that
@@ -6099,34 +6112,62 @@ unsafe fn handle_udl_style_needed(hwnd: HWND, target: usize) {
     udl_paint::paint_style_needed(&editor, &compiled, target);
 }
 
+/// The user picked a tab in the strip `strip` (`TCN_SELCHANGE`): bring it
+/// to the front.
+///
 /// # Safety
 ///
 /// Caller must invoke from the UI thread that owns `hwnd`.
-unsafe fn handle_tab_selchange(hwnd: HWND) {
+unsafe fn handle_tab_selchange(hwnd: HWND, strip: HWND) {
+    // SAFETY: `strip` is a live tab control.
+    let place = unsafe { SendMessageW(strip, TCM_GETCURSEL, None, None).0 };
+    let Ok(place) = usize::try_from(place) else {
+        return;
+    };
+    // `None` for a strip out of step with the tabs, which `sync_tab_strip`
+    // rules out.
+    // SAFETY: caller's contract; the borrow ends with the statement.
+    if let Some(idx) = unsafe { state_from_hwnd(hwnd) }.and_then(|s| s.tab_at(strip, place)) {
+        // SAFETY: caller's contract.
+        unsafe { go_to_tab(hwnd, idx) };
+    }
+}
+
+/// Bring the tab at `idx` to the front, in whichever view it is, and show
+/// it.
+///
+/// # Safety
+///
+/// Caller must invoke from the UI thread that owns `hwnd`.
+unsafe fn go_to_tab(hwnd: HWND, idx: usize) {
     let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
         return;
     };
-    // SAFETY: tab_hwnd is a live HWND created in `run`.
-    let new_idx = unsafe { SendMessageW(state.tab_hwnd, TCM_GETCURSEL, None, None).0 as isize };
-    if new_idx < 0 {
-        return;
-    }
-    let new_idx = new_idx as usize;
-    if new_idx >= state.shell.tabs.len() {
-        // The control's selection is out of sync with the data
-        // model — defensive only; should never happen because
-        // sync_tab_strip keeps them in lockstep.
+    if idx >= state.shell.tabs.len() {
         return;
     }
     // Through the shell's one rule for a switch, which announces
-    // `NPPN_BUFFERACTIVATED` only when the active buffer changes. This
-    // handler is also the rebind after a switch a shell operation has
-    // already made and announced — an open of a file that is already
-    // open, a plugin's `NPPM_SWITCHTOFILE` / `NPPM_ACTIVATEDOC` — and it
-    // used to queue the notification itself, unconditionally, so plugins
-    // heard about those switches twice, and about a switch to the tab
-    // already in front once.
-    state.shell.switch_to_tab(new_idx);
+    // `NPPN_BUFFERACTIVATED` only when the active buffer changes.
+    state.shell.switch_to_tab(idx);
+    // SAFETY: caller's contract; `state` is not used again.
+    unsafe { show_active_tab(hwnd) };
+}
+
+/// Show the tab in front: bind its view to its document, and have the
+/// strips, the window title, the toolbar and the Document Map follow. Then
+/// deliver what is queued for the plugins.
+///
+/// Both what is left of a switch ([`go_to_tab`]) and the rebind after one a
+/// shell operation has already made and announced: an open of a file that
+/// is already open, a plugin's `NPPM_SWITCHTOFILE` or `NPPM_ACTIVATEDOC`.
+///
+/// # Safety
+///
+/// Caller must invoke from the UI thread that owns `hwnd`.
+unsafe fn show_active_tab(hwnd: HWND) {
+    let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+        return;
+    };
     // Begin/End Select is anchored to the byte position of a specific
     // buffer; switching tabs makes the anchor meaningless. Reset the
     // arm so the menu refresh on the new tab paints both entries
@@ -6168,10 +6209,10 @@ unsafe fn handle_tab_selchange(hwnd: HWND) {
     // Undo/Redo enabled state and view-toggle checks would keep
     // showing the previous tab's state until the user next types
     // or moves the caret. SAFETY: `state.toolbar_hwnd` is the
-    // toolbar we own; `state.editor` is bound to the just-
+    // toolbar we own; `state.editor()` is bound to the just-
     // attached doc.
     unsafe {
-        toolbar::refresh_state(state.toolbar_hwnd, &state.editor);
+        toolbar::refresh_state(state.toolbar_hwnd, &state.editor());
     }
 
     // Reflect the new active tab in the window title.
@@ -6180,22 +6221,21 @@ unsafe fn handle_tab_selchange(hwnd: HWND) {
         update_window_title(hwnd, &state.shell);
     }
 
-    // Repaint the entire tab strip so both the previously-active
-    // and newly-active cells redraw with their correct active /
-    // inactive styling. The system tab control invalidates only
-    // the cells it knows about (the new selection's cell on
-    // `TCM_SETCURSEL`), but our owner-draw paint reads
+    // Select it in its strip, and repaint both strips whole, so both
+    // the previously-active and newly-active cells redraw with their
+    // correct active / inactive styling. The system tab control
+    // invalidates only the cells it knows about (the new selection's
+    // cell on `TCM_SETCURSEL`), but our owner-draw paint reads
     // `state.shell.active_tab` per cell — that membership flips
     // for two cells on every selection change, so without this
     // both the outgoing and incoming styles can lag until an
     // unrelated event (mouse hover, window expose) forces a
     // repaint.
-    let tab_hwnd = state.tab_hwnd;
-    // SAFETY: tab_hwnd is the live tab control we own; passing
-    // None for the rect invalidates the whole client area.
-    unsafe {
-        let _ = InvalidateRect(Some(tab_hwnd), None, false);
-    }
+    // SAFETY: caller's UI-thread contract carries.
+    unsafe { sync_tab_strip(state) };
+    state.invalidate_strips();
+    // SAFETY: as above; the state's borrow has ended.
+    unsafe { panes::sync_views(hwnd) };
     // SAFETY: caller's UI-thread contract carries.
     unsafe {
         fire_queued_notifications(hwnd);
@@ -6246,32 +6286,6 @@ unsafe fn update_window_title(hwnd: HWND, shell: &Shell) {
     }
 }
 
-/// Bring the Win32 tab strip into sync with `state.shell.tabs`.
-/// Inserts a tab item for each new `Shell.tabs[i]` past the count
-/// the strip already knows about, using the file's basename (or
-/// "Untitled" if the tab has no path yet) as the label. Then
-/// snaps the tab control's selection to `state.shell.active_tab`
-/// so a click elsewhere or a programmatic switch (`NPPM_SWITCHTOFILE`)
-/// is reflected visually.
-///
-/// # Safety
-///
-/// Caller must invoke from the UI thread that owns `state`'s HWNDs.
-/// Bring the visible tab strip and window title into sync with
-/// `state.shell` after a synchronous Shell mutation that doesn't
-/// route through the loader (and so doesn't naturally trigger a
-/// `WM_APP_WAKE`). Used by the File menu handlers (New, Open,
-/// Reload, Close, Close All, Save As) — each one mutates
-/// `shell.tabs` or `shell.active_tab` in place and then calls
-/// this so the user sees the change immediately rather than
-/// after the next message-pump cycle.
-///
-/// # Safety
-///
-/// Caller must hold the UI thread's `&mut WindowState` borrow and
-/// not be in the middle of a plugin callback (`sync_tab_strip`
-/// sends synchronous TCM_* messages but doesn't re-enter `wnd_proc`
-/// for them).
 /// Run the Save As flow: prompt for a destination path (pre-filled
 /// with the active tab's current basename), then save through
 /// [`save_announced`]. Used by both the explicit File→Save As
@@ -6398,6 +6412,15 @@ unsafe fn ensure_one_tab(hwnd: HWND) {
     }
 }
 
+/// Bring the tab strips, the window title and the views into step with
+/// `state.shell` after a shell operation that does not go through the
+/// loader, and so does not end in a `WM_APP_WAKE`: the File menu's commands,
+/// which change the tabs or the one in front in place, call this so that the
+/// user sees it at once.
+///
+/// # Safety
+///
+/// On the UI thread, with no borrow of the window's state held.
 unsafe fn refresh_tab_chrome(hwnd: HWND) {
     if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
         // SAFETY: caller holds the UI-thread invariant. Both
@@ -6410,10 +6433,12 @@ unsafe fn refresh_tab_chrome(hwnd: HWND) {
             update_window_title(hwnd, &state.shell);
         }
     }
+    // SAFETY: as above; the borrow has ended.
+    unsafe { panes::sync_views(hwnd) };
 }
 
 /// Nuclear-option re-sync of the visible tab strip: delete every
-/// item the Win32 control holds, reset our `synced_tab_count`, then
+/// item each Win32 control holds, reset their `synced_tab_count`, then
 /// re-insert all tabs from `state.shell.tabs` via the standard
 /// [`sync_tab_strip`] path.
 ///
@@ -6441,96 +6466,90 @@ unsafe fn refresh_tab_chrome(hwnd: HWND) {
 /// `SendMessageW` calls dispatch synchronously into the common-
 /// control's `WndProc` and don't re-enter our `wnd_proc`.
 unsafe fn force_tab_strip_resync(state: &mut WindowState) {
-    // SAFETY: tab_hwnd is a valid HWND created in `run`; both
-    // messages take no pointer arguments.
-    unsafe {
-        SendMessageW(
-            state.tab_hwnd,
-            TCM_DELETEALLITEMS,
-            Some(WPARAM(0)),
-            Some(LPARAM(0)),
-        );
+    for strip in &mut state.strips {
+        // SAFETY: the window's own tab controls; a message to the null
+        // handle of one not made yet goes nowhere. No pointer arguments.
+        unsafe {
+            SendMessageW(
+                strip.hwnd,
+                TCM_DELETEALLITEMS,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+        strip.synced_tab_count = 0;
     }
-    state.synced_tab_count = 0;
     unsafe {
         sync_tab_strip(state);
     }
 }
 
+/// Bring both tab strips into step with the shell's tabs: an item for each
+/// tab of the strip's view, with its name, and the tab that view shows
+/// selected.
+///
+/// # Safety
+///
+/// Caller must invoke from the UI thread that owns `state`'s windows.
 unsafe fn sync_tab_strip(state: &mut WindowState) {
-    while state.synced_tab_count < state.shell.tabs.len() {
-        let idx = state.synced_tab_count;
-        let label = tab_label_for(&state.shell.tabs[idx]);
-        // TCITEMW.pszText is `*mut u16`; the wide buffer must
-        // outlive the SendMessage call. The `label_storage` vec
-        // is the buffer, kept alive for the call duration.
-        let mut label_storage = label;
-        let mut item = TCITEMW {
-            mask: windows::Win32::UI::Controls::TCITEMHEADERA_MASK(0x0001), // TCIF_TEXT
-            pszText: windows::core::PWSTR(label_storage.as_mut_ptr()),
-            ..Default::default()
-        };
-        // SAFETY: tab_hwnd is a valid HWND (created in `run`); item
-        // points to live wide-char storage that lives across the
-        // SendMessage call.
-        unsafe {
-            SendMessageW(
-                state.tab_hwnd,
-                TCM_INSERTITEMW,
-                Some(WPARAM(idx)),
-                Some(LPARAM(&raw mut item as isize)),
-            );
-        }
-        state.synced_tab_count += 1;
+    for pane in Pane::BOTH {
+        // SAFETY: caller's contract.
+        unsafe { sync_pane_strip(state, pane) };
     }
+}
 
-    // Refresh the labels of tabs already on the strip. Without
-    // this, a tab that was inserted while its `path` was still
-    // None (synced as "Untitled" right after `open_file`) keeps
-    // the placeholder label after `apply_load_result` populates
-    // its real path: the insert-only loop above never revisits
-    // existing items. TCM_SETITEMW with the same payload shape
-    // updates a single TCITEM field in place.
-    for idx in 0..state.synced_tab_count {
-        // `.get(idx)` rather than `[idx]` so a future refactor
-        // that ever lets `synced_tab_count` drift past
-        // `shell.tabs.len()` degrades to a missing-update no-op
-        // for that one tab rather than panicking across the
-        // `extern "system"` wnd_proc frame.
-        let Some(tab) = state.shell.tabs.get(idx) else {
-            break;
-        };
-        let label = tab_label_for(tab);
-        let mut label_storage = label;
+unsafe fn sync_pane_strip(state: &mut WindowState, pane: Pane) {
+    let strip = state.strip(pane).hwnd;
+    if strip.is_invalid() {
+        return;
+    }
+    let tabs = state.shell.pane_tabs(pane);
+    // A tab that went to the other view: the strip is built anew, for
+    // `force_tab_strip_resync`'s reason.
+    if state.strip(pane).synced_tab_count > tabs.len() {
+        // SAFETY: the window's own tab control; no pointer arguments.
+        unsafe {
+            SendMessageW(strip, TCM_DELETEALLITEMS, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        state.strip_mut(pane).synced_tab_count = 0;
+    }
+    // Every item's label is set, not only a new one's: a tab inserted
+    // while its file was loading gets its name when it lands, and a tab
+    // moved along the strip leaves its place to another.
+    let synced = state.strip(pane).synced_tab_count;
+    for (place, tab) in state.shell.tabs[tabs.clone()].iter().enumerate() {
+        // `pszText` is a `*mut u16` into `label`, which outlives the send.
+        let mut label = tab_label_for(tab);
         let mut item = TCITEMW {
             mask: windows::Win32::UI::Controls::TCITEMHEADERA_MASK(0x0001), // TCIF_TEXT
-            pszText: windows::core::PWSTR(label_storage.as_mut_ptr()),
+            pszText: windows::core::PWSTR(label.as_mut_ptr()),
             ..Default::default()
         };
-        // SAFETY: `state.tab_hwnd` is a live HWND created in
-        // `run`; `&mut item` and `label_storage` both stay live
-        // for the duration of the synchronous SendMessageW call.
-        // TCM_SETITEMW does not re-enter our wnd_proc.
+        let msg = if place < synced {
+            TCM_SETITEMW
+        } else {
+            TCM_INSERTITEMW
+        };
+        // SAFETY: the window's own tab control; `item` and the label it
+        // points to live across the send, which does not re-enter this
+        // window's procedure.
         unsafe {
             SendMessageW(
-                state.tab_hwnd,
-                TCM_SETITEMW,
-                Some(WPARAM(idx)),
+                strip,
+                msg,
+                Some(WPARAM(place)),
                 Some(LPARAM(&raw mut item as isize)),
             );
         }
     }
-
-    // Reflect the active tab index on the visual control. Done
-    // unconditionally so external switches (NPPM_SWITCHTOFILE,
-    // future shortcut routing) keep the tab strip in lockstep.
-    if let Some(active_idx) = state.shell.active_tab {
-        // SAFETY: tab_hwnd is valid; the result is unused.
+    state.strip_mut(pane).synced_tab_count = tabs.len();
+    if let Some(front) = state.shell.front_of(pane) {
+        // SAFETY: as above; the result is unused.
         unsafe {
             SendMessageW(
-                state.tab_hwnd,
+                strip,
                 TCM_SETCURSEL,
-                Some(WPARAM(active_idx)),
+                Some(WPARAM(front - tabs.start)),
                 Some(LPARAM(0)),
             );
         }
@@ -7021,6 +7040,15 @@ fn build_main_menu() -> windows::core::Result<BuiltMenuBar> {
             ID_VIEW_DOCMAP as usize,
             w!("&Document Map"),
         )?;
+        AppendMenuW(view_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        // Greyed while only one view is shown (`refresh_view_menu`). A tab
+        // gets to the other view from its context menu.
+        AppendMenuW(
+            view_menu,
+            MF_STRING,
+            ID_VIEW_FOCUS_OTHER as usize,
+            w!("Focus on Another Vie&w\tF8"),
+        )?;
         AppendMenuW(bar, MF_POPUP, view_menu.0 as usize, w!("&View"))?;
 
         // ----- Encoding ----- (radio refreshed in WM_INITMENUPOPUP;
@@ -7356,7 +7384,7 @@ unsafe fn refresh_eol_conversion_menu(menu: HMENU, shell: &Shell) {
 /// path).
 unsafe fn handle_begin_end_select(hwnd: HWND, column: bool) {
     if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
-        let editor = state.editor;
+        let editor = state.editor();
         let active_tab_id = state.shell.active().map_or(-1, |t| t.id);
         let doc_length = editor.send(SCI_GETLENGTH, 0, 0);
         let step = resolve_begin_end_step(state.select_mark, column, active_tab_id, doc_length);
@@ -7419,6 +7447,7 @@ unsafe fn refresh_view_menu(
     editor: &EditorHandle,
     workspace_visible: bool,
     docmap_visible: bool,
+    other_view_shown: bool,
 ) {
     let wrap_on = editor.send(SCI_GETWRAPMODE, 0, 0) != 0;
     let ws_on = editor.send(SCI_GETVIEWWS, 0, 0) != 0;
@@ -7442,6 +7471,19 @@ unsafe fn refresh_view_menu(
     // (a panel behind another tab still counts as "open").
     mark(ID_VIEW_FOLDER_AS_WORKSPACE, workspace_visible);
     mark(ID_VIEW_DOCMAP, docmap_visible);
+    let grey = if other_view_shown {
+        MF_ENABLED
+    } else {
+        MF_GRAYED
+    };
+    // SAFETY: the caller's menu.
+    unsafe {
+        let _ = EnableMenuItem(
+            view_menu,
+            u32::from(ID_VIEW_FOCUS_OTHER),
+            MF_BYCOMMAND | grey,
+        );
+    }
 }
 
 /// Radio-mark the menu item matching `lang` in the Language menu.
@@ -8057,7 +8099,7 @@ unsafe fn refresh_udl_registry(main_hwnd: HWND) {
             let _call_guard =
                 (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter);
             let (shell, mut ui) = state.split();
-            shell.reapply_active_lang(&mut ui);
+            shell.reapply_shown_langs(&mut ui);
         }
     }
     // A tab whose UDL is gone, or was renamed, has its change
@@ -9646,7 +9688,7 @@ fn handle_load_session(hwnd: HWND) {
     unsafe {
         refresh_tab_chrome(hwnd);
         if report.needs_rebind {
-            handle_tab_selchange(hwnd);
+            show_active_tab(hwnd);
         }
         fire_queued_notifications(hwnd);
     }
@@ -9678,7 +9720,7 @@ fn handle_print(hwnd: HWND) {
             return;
         };
         let name = tab_display_name(tab);
-        (name, state.editor)
+        (name, state.editor())
     };
     print::print_active_document(hwnd, &display_name, editor);
 }
@@ -9697,7 +9739,7 @@ fn handle_print_now(hwnd: HWND) {
             return;
         };
         let name = tab_display_name(tab);
-        (name, state.editor)
+        (name, state.editor())
     };
     print::print_active_document_now(hwnd, &display_name, editor);
 }
@@ -9716,7 +9758,7 @@ fn handle_print_preview(hwnd: HWND) {
             return;
         };
         let name = tab_display_name(tab);
-        (name, state.editor)
+        (name, state.editor())
     };
     print_preview::show_print_preview(hwnd, &display_name, editor);
 }
@@ -9897,7 +9939,7 @@ fn editor_is_pristine(editor: &EditorHandle) -> bool {
 /// The measurement reads whatever document the one shared Scintilla
 /// view is *currently* bound to, which is not automatically the active
 /// tab's: this backend binds lazily and defers rebinds
-/// (`handle_tab_selchange`, `apply_load_result`), so `active_tab` can
+/// (`show_active_tab`, `apply_load_result`), so `active_tab` can
 /// move a step ahead of `SCI_SETDOCPOINTER`. Measuring the wrong
 /// buffer would answer "untouched" for a scratch that has typed
 /// content sitting in its unbound document, and the shell would then
@@ -9922,10 +9964,10 @@ fn active_buffer_is_pristine(state: &WindowState) -> bool {
     let Some(doc) = state.shell.active().map(|t| t.scintilla_doc) else {
         return false;
     };
-    if doc == 0 || state.editor.send(SCI_GETDOCPOINTER, 0, 0) != doc {
+    if doc == 0 || state.editor().send(SCI_GETDOCPOINTER, 0, 0) != doc {
         return false;
     }
-    editor_is_pristine(&state.editor)
+    editor_is_pristine(&state.editor())
 }
 
 /// Open `path` on behalf of a *user gesture* — the single shell call
@@ -9994,11 +10036,11 @@ fn open_recent_path_via_shell(hwnd: HWND, path: PathBuf) {
     unsafe { refresh_tab_chrome(hwnd) };
     if matches!(outcome, OpenFileOutcome::SwitchedToExisting(_)) {
         // Dedupe branch: shell flipped `active_tab` but no async
-        // load will wake to fire `handle_tab_selchange`. Fire it
+        // load will wake to fire `show_active_tab`. Fire it
         // manually so the Scintilla view rebinds to the newly
         // active buffer. Same pattern the multi-file Open path
         // uses on its own dedupe branch.
-        unsafe { handle_tab_selchange(hwnd) };
+        unsafe { show_active_tab(hwnd) };
     }
 }
 
@@ -10900,7 +10942,7 @@ unsafe fn handle_style_config_menu(main_hwnd: HWND) {
         // re-lex work.
         let active_lang = shell.active().map_or(codepp_core::lang::L_TEXT, |t| t.lang);
         ui.apply_lang(active_lang);
-        shell.reapply_second_view_lang(&mut ui);
+        shell.reapply_other_view_lang(&mut ui);
     }
 }
 
@@ -15496,8 +15538,10 @@ extern "system" fn find_replace_dlg_proc(
                     // the two ids gives us "Esc closes" for free.
                     IDC_FR_CLOSE | IDCANCEL_U16 => {
                         let _ = ShowWindow(hwnd, SW_HIDE);
-                        if let Some(window_state) = state_from_hwnd(state.main_hwnd) {
-                            let _ = SetFocus(Some(window_state.scintilla_hwnd));
+                        if let Some(editor) =
+                            state_from_hwnd(state.main_hwnd).map(|s| s.editor_hwnd())
+                        {
+                            let _ = SetFocus(Some(editor));
                         }
                         1
                     }
@@ -15626,8 +15670,9 @@ extern "system" fn find_replace_dlg_proc(
                 let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut FindReplaceState;
                 if !state_ptr.is_null() && (*state_ptr).controls_ready {
                     let state = &*state_ptr;
-                    if let Some(window_state) = state_from_hwnd(state.main_hwnd) {
-                        let _ = SetFocus(Some(window_state.scintilla_hwnd));
+                    if let Some(editor) = state_from_hwnd(state.main_hwnd).map(|s| s.editor_hwnd())
+                    {
+                        let _ = SetFocus(Some(editor));
                     }
                 }
                 1
@@ -15748,7 +15793,7 @@ unsafe fn prefill_from_selection(state: &FindReplaceState) {
     let Some(window_state) = (unsafe { state_from_hwnd(state.main_hwnd) }) else {
         return;
     };
-    let editor = window_state.editor;
+    let editor = window_state.editor();
     // One range only. Several, a multiple selection or a rectangle over
     // several lines, copy a line end after each, which the find box
     // refuses below anyway; refusing them here also keeps a selection of a
@@ -15838,7 +15883,7 @@ unsafe fn handle_find_next(state: &mut FindReplaceState) {
             let Some(window_state) = state_from_hwnd(state.main_hwnd) else {
                 return;
             };
-            editor = window_state.editor;
+            editor = window_state.editor();
             saved_anchor = editor.send(SCI_GETSELECTIONSTART, 0, 0).max(0) as usize;
             saved_caret = editor.send(SCI_GETSELECTIONEND, 0, 0).max(0) as usize;
             doc_len = editor.send(SCI_GETLENGTH, 0, 0).max(0) as usize;
@@ -15968,7 +16013,7 @@ unsafe fn handle_in_selection_toggle(state: &mut FindReplaceState) {
         let Some(window_state) = state_from_hwnd(state.main_hwnd) else {
             return;
         };
-        let editor = window_state.editor;
+        let editor = window_state.editor();
         let s = editor.send(SCI_GETSELECTIONSTART, 0, 0).max(0) as u64;
         let e = editor.send(SCI_GETSELECTIONEND, 0, 0).max(0) as u64;
         if e > s {
@@ -16399,14 +16444,14 @@ unsafe fn apply_fif_in_buffer_replace(
     // changes to whichever candidate was visited last. And where the
     // view stood in it, its folds included, which the swap clears, as
     // every helper that swaps the view away and back keeps them.
-    let original_doc = state.editor.send(SCI_GETDOCPOINTER, 0, 0);
-    let original_view = state.editor.save_view();
+    let original_doc = state.editor().send(SCI_GETDOCPOINTER, 0, 0);
+    let original_view = state.editor().save_view();
     // Own a reference on it for the whole swap loop (see `with_doc`'s pin on
     // the other backends): the first `SCI_SETDOCPOINTER` below drops the
     // view's, and a document the view alone holds would be freed.
     if original_doc != 0 {
         state
-            .editor
+            .editor()
             .send(codepp_scintilla_sys::SCI_ADDREFDOCUMENT, 0, original_doc);
     }
 
@@ -16416,7 +16461,7 @@ unsafe fn apply_fif_in_buffer_replace(
     // The guard restores redraw + InvalidateRect on Drop, so a panic
     // anywhere in the loop cannot leave the editor permanently
     // frozen. (Same RAII discipline as `PluginCallGuard` below.)
-    let _redraw_guard = unsafe { ScintillaRedrawGuard::enter(state.scintilla_hwnd) };
+    let _redraw_guard = unsafe { ScintillaRedrawGuard::enter(state.editor_hwnd()) };
 
     // SCI_REPLACETARGET fires SCN_MODIFIED via a synchronous
     // SendMessage(parent, WM_NOTIFY, ...). That re-enters
@@ -16442,13 +16487,13 @@ unsafe fn apply_fif_in_buffer_replace(
         // save points included: the view shows it only for this
         // iteration.
         let _plumbing = (*doc != original_doc).then(codepp_editor::HostPlumbing::enter);
-        // Bind the candidate document to the single Scintilla view.
+        // Bind the candidate document to the view in front.
         // Direct-call: the function pointer on `editor` was captured
         // from this same view, so it operates on whichever document
         // is currently bound.
-        state.editor.send(SCI_SETDOCPOINTER, 0, *doc);
+        state.editor().send(SCI_SETDOCPOINTER, 0, *doc);
 
-        let old_len = state.editor.send(SCI_GETLENGTH, 0, 0).max(0) as usize;
+        let old_len = state.editor().send(SCI_GETLENGTH, 0, 0).max(0) as usize;
         if old_len == 0 {
             continue;
         }
@@ -16457,7 +16502,7 @@ unsafe fn apply_fif_in_buffer_replace(
         let cap = old_len + 1;
         let mut buf = vec![0u8; cap];
         let written = state
-            .editor
+            .editor()
             .send(SCI_GETTEXT, cap, buf.as_mut_ptr() as isize);
         if written <= 0 {
             continue;
@@ -16490,18 +16535,18 @@ unsafe fn apply_fif_in_buffer_replace(
         // SCI_SETTARGETEND wants (the end offset of the region to
         // replace), distinct from `new_text.len()` (the size of
         // what we're writing in).
-        state.editor.send(SCI_BEGINUNDOACTION, 0, 0);
-        state.editor.send(SCI_SETTARGETSTART, 0, 0);
-        state.editor.send(SCI_SETTARGETEND, old_len, 0);
+        state.editor().send(SCI_BEGINUNDOACTION, 0, 0);
+        state.editor().send(SCI_SETTARGETSTART, 0, 0);
+        state.editor().send(SCI_SETTARGETEND, old_len, 0);
         // SCI_REPLACETARGET takes wparam = byte length, lparam =
         // pointer; embedded NULs survive (the call is
         // length-prefixed, not null-terminated).
-        state.editor.send(
+        state.editor().send(
             SCI_REPLACETARGET,
             new_text.len(),
             new_text.as_ptr() as isize,
         );
-        state.editor.send(SCI_ENDUNDOACTION, 0, 0);
+        state.editor().send(SCI_ENDUNDOACTION, 0, 0);
 
         files_modified += 1;
         total_replacements += n_replaced;
@@ -16510,16 +16555,16 @@ unsafe fn apply_fif_in_buffer_replace(
 
     // Restore the original document. Redraw is restored when
     // `_redraw_guard` drops at the end of this scope.
-    state.editor.send(SCI_SETDOCPOINTER, 0, original_doc);
+    state.editor().send(SCI_SETDOCPOINTER, 0, original_doc);
     if original_doc != 0 {
         state
-            .editor
+            .editor()
             .send(codepp_scintilla_sys::SCI_RELEASEDOCUMENT, 0, original_doc);
     }
     // A replacement in the active tab's own document may have moved its
     // lines; `restore_view` clamps the position to the document and skips a
     // fold line that no longer heads a fold.
-    state.editor.restore_view(&original_view);
+    state.editor().restore_view(&original_view);
     // No line-number work: the loop may have rewritten the active tab's
     // buffer across a digit boundary, and the paint that follows fits the
     // strip to the numbers then on screen (`fit_line_number_width`).
@@ -17769,36 +17814,8 @@ unsafe fn handle_window_menu_click(hwnd: HWND, tab_idx: usize) {
 }
 
 unsafe fn handle_window_menu_click_inner(hwnd: HWND, tab_idx: usize) {
-    // TCM_SETCURSEL doesn't generate TCN_SELCHANGE, so we manually
-    // invoke the selchange handler after a successful cursor move
-    // to do the rest of the work (doc rebind, status, lexer,
-    // notification queueing). The selchange call is gated on the
-    // cursor move actually happening — if `state_from_hwnd` returns
-    // None (e.g. PLUGIN_CALL_ACTIVE is set because a plugin's
-    // beNotified synthesised this WM_COMMAND), no cursor move
-    // occurred and firing selchange anyway would queue a spurious
-    // BUFFERACTIVATED on the wrong tab.
-    let did_move = if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
-        if tab_idx >= state.shell.tabs.len() {
-            return;
-        }
-        unsafe {
-            SendMessageW(
-                state.tab_hwnd,
-                TCM_SETCURSEL,
-                Some(WPARAM(tab_idx)),
-                Some(LPARAM(0)),
-            );
-        }
-        true
-    } else {
-        false
-    };
-    if did_move {
-        unsafe {
-            handle_tab_selchange(hwnd);
-        }
-    }
+    // SAFETY: caller's contract.
+    unsafe { go_to_tab(hwnd, tab_idx) };
 }
 
 // --- Window-geometry persistence -------------------------------------
@@ -18356,6 +18373,11 @@ fn build_default_accel_table() -> Vec<ACCEL> {
         },
         // View
         ACCEL {
+            fVirt: ACCEL_VIRT_FLAGS(FVIRTKEY.0),
+            key: VK_F8.0,
+            cmd: ID_VIEW_FOCUS_OTHER,
+        },
+        ACCEL {
             fVirt: ctrl,
             key: VK_OEM_PLUS.0,
             cmd: ID_VIEW_ZOOMIN,
@@ -18620,59 +18642,10 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         let toolbar_image_list = toolbar_handles.image_list;
         let toolbar_bitmap_px = toolbar_handles.bitmap_px;
 
-        // Tab control — sits below the toolbar, above Scintilla.
-        // One TCITEMW per `Shell.tabs[i]` is inserted lazily by
-        // `sync_tab_strip` after the first drain delivers a load
-        // result. WM_NOTIFY (TCN_SELCHANGE) wires click → tab
-        // switch via SCI_SETDOCPOINTER.
-        let tab_hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            WC_TABCONTROL,
-            PCWSTR::null(),
-            // `TCS_OWNERDRAWFIXED` makes the parent receive
-            // `WM_DRAWITEM` per tab cell so we paint each item
-            // ourselves: background + save icon + label + close-X.
-            // This is the only path on Win10/11 that reliably
-            // shows custom icons + per-tab hover state inside a
-            // themed tab control — UxTheme intercepts
-            // `NM_CUSTOMDRAW` for the system tab strip but leaves
-            // `WM_DRAWITEM` alone.
-            WS_CHILD | WS_VISIBLE | style_bits(TCS_OWNERDRAWFIXED as i32),
-            0,
-            0,
-            0,
-            0,
-            Some(main_hwnd),
-            None,
-            Some(instance.into()),
-            None,
-        )?;
-
-        // Reserve horizontal room either side of the tab text for
-        // the save icon (left) and the close-X (right).
-        // `TCM_SETPADDING` adds the wparam padding either side of
-        // the system-calculated text width. The vertical padding
-        // bumps the tab height a touch so the 16-px icon doesn't
-        // crowd the top/bottom borders.
-        SendMessageW(
-            tab_hwnd,
-            TCM_SETPADDING,
-            Some(WPARAM(0)),
-            Some(LPARAM(
-                makelong(TAB_TEXT_PADDING_X_PX, TAB_TEXT_PADDING_Y_PX) as isize,
-            )),
-        );
-
-        // Subclass the tab control so left-button mouse messages
-        // can drive drag-to-reorder, hover state for the close-X,
-        // and click-to-close-tab. `tab_subclass_proc` removes
-        // itself from the subclass chain on `WM_NCDESTROY` so the
-        // subclass storage doesn't leak when the window dies.
-        // `SetWindowSubclass` returns BOOL — failure is extremely
-        // rare (out-of-memory only) and would just mean drag
-        // doesn't work; fall through silently in that case rather
-        // than blocking startup.
-        let _ = SetWindowSubclass(tab_hwnd, Some(tab_subclass_proc), TAB_SUBCLASS_ID, 0);
+        // The main view's tab strip, below the toolbar and above the
+        // editor. Its items come with the first tabs (`sync_tab_strip`).
+        let tab_hwnd = panes::create_tab_strip(main_hwnd)?;
+        let _ = ShowWindow(tab_hwnd, SW_SHOW);
 
         // Scintilla child — sized via WM_SIZE relative to the status bar.
         let scintilla_hwnd = CreateWindowExW(
@@ -18979,7 +18952,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // text-selection drag on the read-only view — pointless
         // and would interfere with the map's own scroll-drag
         // gesture). Same failure mode as
-        // `SetWindowSubclass(tab_hwnd, ...)` above: BOOL return,
+        // `panes::create_tab_strip`'s: BOOL return,
         // near-impossible failure at OOM, degrades to
         // no-drag-to-scroll if it fails but no crash. Removed
         // implicitly at Scintilla control destruction — no
@@ -19240,8 +19213,19 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             toolbar_hwnd,
             toolbar_image_list,
             toolbar_bitmap_px,
-            tab_hwnd,
-            synced_tab_count: 0,
+            strips: [
+                panes::TabStrip {
+                    hwnd: tab_hwnd,
+                    ..panes::TabStrip::default()
+                },
+                panes::TabStrip::default(),
+            ],
+            tabbar_hidden: false,
+            view_splitter_hwnd: HWND::default(),
+            view_split: panes::DEFAULT_VIEW_SPLIT,
+            view_splitter_dragged: false,
+            laid_out_panes: [true, false],
+            focused_pane: Pane::Main,
             main_menu: menubar,
             plugin_menu,
             plugins_menu_initialized: false,
@@ -19301,14 +19285,10 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             tab_save_blue_hbm,
             tab_save_red_hbm,
             tab_bitmap_px,
-            tab_hover_idx: None,
-            tab_hover_close_x: false,
-            tab_mouse_tracking: false,
             tab_close_armed: None,
-            tab_hover_pin: false,
             tab_pin_armed: None,
             select_mark: SelectMarkMode::None,
-            editor,
+            main_editor: editor,
             second_view: None,
             shell,
             accel_handle: initial_accel_handle,
@@ -19494,7 +19474,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // bool round-trips as {0, 1} — matches the semantics of every
         // ID_VIEW_* toggle handler below.
         let saved_view = state.shell.saved_view_settings();
-        state.editor.send(
+        state.editor().send(
             SCI_SETINDENTATIONGUIDES,
             if saved_view.indent_guide {
                 SC_IV_LOOKBOTH
@@ -19504,13 +19484,13 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             0,
         );
         state
-            .editor
+            .editor()
             .send(SCI_SETWRAPMODE, usize::from(saved_view.word_wrap), 0);
         state
-            .editor
+            .editor()
             .send(SCI_SETVIEWWS, usize::from(saved_view.show_whitespace), 0);
         state
-            .editor
+            .editor()
             .send(SCI_SETVIEWEOL, usize::from(saved_view.show_eol), 0);
 
         // Bind the view to the tab that ended up in front, and seed
@@ -19535,7 +19515,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // new default.
         //
         // **The bind is not optional.** Each buffer restored from a
-        // backup binds the one Scintilla view to its own document,
+        // backup binds the main view to its own document,
         // so after the loop above the view shows the last of them,
         // while `active_tab` has since gone back to the tab the
         // session recorded. Without the bind the strip highlights
@@ -20013,8 +19993,7 @@ unsafe fn relayout_now(main_hwnd: HWND) {
         (
             state.toolbar_hwnd,
             state.toolbar_bitmap_px,
-            state.tab_hwnd,
-            state.scintilla_hwnd,
+            panes::ViewWindows::of(state),
             state.status_hwnd,
             state.fif_splitter_hwnd,
             state.fif_dock_hwnd,
@@ -20030,8 +20009,7 @@ unsafe fn relayout_now(main_hwnd: HWND) {
     let Some((
         toolbar_hwnd,
         toolbar_bitmap_px,
-        tabs,
-        scintilla,
+        views,
         status,
         fif_splitter,
         fif_dock,
@@ -20047,18 +20025,16 @@ unsafe fn relayout_now(main_hwnd: HWND) {
         if GetClientRect(main_hwnd, &raw mut rect).is_err() {
             return;
         }
-        let tab_hidden = !IsWindowVisible(tabs).as_bool();
+        views.show();
         layout_children(
             toolbar_hwnd,
             toolbar::toolbar_height_px(toolbar_bitmap_px),
-            tabs,
-            scintilla,
+            &views,
             status,
             fif_splitter,
             fif_dock,
             fif_dock_visible,
             fif_dock_height,
-            tab_hidden,
             &chrome,
             rect.right,
             rect.bottom,
@@ -20076,23 +20052,20 @@ unsafe fn relayout_now(main_hwnd: HWND) {
 unsafe fn layout_children(
     toolbar: HWND,
     toolbar_height: i32,
-    tabs: HWND,
-    scintilla: HWND,
+    views: &panes::ViewWindows,
     status: HWND,
     splitter: HWND,
     dock: HWND,
     dock_visible: bool,
     dock_height: i32,
-    tab_hidden: bool,
     dock_chrome: &DockChrome,
     width: i32,
     height: i32,
 ) {
     // Module-level `TAB_HEIGHT_PX` / `STATUS_HEIGHT_PX` carry the
-    // 96-DPI defaults. When the tab strip is hidden
-    // (NPPM_HIDETABBAR) it claims zero height — same visual result
-    // Notepad++ produces.
-    let tab_height = if tab_hidden { 0 } else { TAB_HEIGHT_PX };
+    // 96-DPI defaults. Hidden tab strips (NPPM_HIDETABBAR) claim no
+    // height (`panes::ViewWindows::place`), as in Notepad++.
+    let tab_height = views.strip_height(TAB_HEIGHT_PX);
     let status_height = STATUS_HEIGHT_PX;
 
     // The dock area — everything between toolbar-bottom and
@@ -20147,21 +20120,13 @@ unsafe fn layout_children(
             }
         }
 
-        // The editor cell: tab strip on top, then Scintilla (and
-        // the FIF dock below it when visible).
+        // The editor cell: the views, each under its tab strip, and the
+        // FIF dock below them when visible.
         let cell = frame.editor;
-        let _ = MoveWindow(tabs, cell.x, cell.y, cell.w.max(0), tab_height, true);
 
         let scintilla_top = cell.y + tab_height;
         let cell_mid_height = (cell.h - tab_height).max(0);
 
-        // Inset the Scintilla view by `EDITOR_BORDER_PX` on every
-        // side of its cell; the parent's `WM_ERASEBKGND` paints the
-        // revealed strips with `editor_border_brush`, producing the
-        // four-sided delimiter around the edit area.
-        let editor_x = cell.x + EDITOR_BORDER_PX;
-        let editor_w = (cell.w - 2 * EDITOR_BORDER_PX).max(0);
-        let editor_y = scintilla_top + EDITOR_BORDER_PX;
         let fif_dock_x = cell.x;
         let fif_dock_w = cell.w.max(0);
 
@@ -20177,10 +20142,10 @@ unsafe fn layout_children(
             let dock_top = splitter_top + SPLITTER_HEIGHT_PX;
             let actual_dock_height =
                 (cell_mid_height - scintilla_height - SPLITTER_HEIGHT_PX).max(0);
-            // Editor: top + left + right insets only — the FIF
-            // splitter sits flush below it as the bottom delimiter.
-            let editor_h = (scintilla_height - EDITOR_BORDER_PX).max(0);
-            let _ = MoveWindow(scintilla, editor_x, editor_y, editor_w, editor_h, true);
+            // No border below the editors: the FIF splitter sits flush
+            // there.
+            let views_h = tab_height + scintilla_height;
+            views.place((cell.x, cell.y), cell.w, views_h, tab_height, true);
             let _ = MoveWindow(
                 splitter,
                 fif_dock_x,
@@ -20203,9 +20168,7 @@ unsafe fn layout_children(
         } else {
             // Splitter and dock are hidden — leave them where they
             // are; ShowWindow toggles their visibility separately.
-            // Editor: full inset on all four sides.
-            let editor_h = (cell_mid_height - 2 * EDITOR_BORDER_PX).max(0);
-            let _ = MoveWindow(scintilla, editor_x, editor_y, editor_w, editor_h, true);
+            views.place((cell.x, cell.y), cell.w, cell.h, tab_height, false);
         }
     }
 }
@@ -20760,7 +20723,7 @@ unsafe extern "system" fn docmap_scintilla_subclass_proc(
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let (main_editor, docmap_editor) = if let Some(state) = state_from_hwnd(main) {
-                    (state.editor, state.docmap_editor)
+                    (state.editor(), state.docmap_editor)
                 } else {
                     return LRESULT(0);
                 };
@@ -20785,7 +20748,7 @@ unsafe extern "system" fn docmap_scintilla_subclass_proc(
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let (main_editor, docmap_editor) = if let Some(state) = state_from_hwnd(main) {
-                    (state.editor, state.docmap_editor)
+                    (state.editor(), state.docmap_editor)
                 } else {
                     return LRESULT(0);
                 };
@@ -20822,7 +20785,7 @@ unsafe extern "system" fn docmap_scintilla_subclass_proc(
                 // editor's Scintilla control — it handles wheel
                 // scrolling natively.
                 let main_scintilla = if let Some(state) = state_from_hwnd(main) {
-                    state.scintilla_hwnd
+                    state.editor_hwnd()
                 } else {
                     return LRESULT(0);
                 };
@@ -20946,7 +20909,7 @@ unsafe extern "system" fn docmap_scintilla_subclass_proc(
 unsafe fn paint_docmap_viewport_overlay(dst_hdc: HDC, client_rect: RECT, main_hwnd: HWND) {
     unsafe {
         let (main_editor, docmap_editor) = if let Some(state) = state_from_hwnd(main_hwnd) {
-            (state.editor, state.docmap_editor)
+            (state.editor(), state.docmap_editor)
         } else {
             return;
         };
@@ -21228,7 +21191,7 @@ unsafe fn load_plugins_where(hwnd: HWND, scope: PluginLoadScope) {
     let mut withheld: Vec<DockPanel> = Vec::new();
     let focus_before = match dock_panels::focus_now() {
         h if !h.is_invalid() => h,
-        _ => unsafe { state_from_hwnd(hwnd) }.map_or(HWND::default(), |s| s.scintilla_hwnd),
+        _ => unsafe { state_from_hwnd(hwnd) }.map_or(HWND::default(), |s| s.editor_hwnd()),
     };
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // Ended part-way by a quit asked for from inside a handler —
@@ -22389,7 +22352,7 @@ unsafe fn handle_fif_listview_dblclk(main_hwnd: HWND, row: usize) {
         // wnd_proc.
         unsafe {
             refresh_tab_chrome(main_hwnd);
-            handle_tab_selchange(main_hwnd);
+            show_active_tab(main_hwnd);
             apply_pending_fif_jumps(main_hwnd);
         }
     }
@@ -22419,7 +22382,7 @@ unsafe fn apply_pending_fif_jumps(main_hwnd: HWND) {
     if active.pending_load.is_some() {
         return;
     }
-    let editor = state.editor;
+    let editor = state.editor();
     let mut applied_any = false;
     state.fif_pending_jumps.retain(|jump| {
         if jump.path != active_path {
@@ -23254,7 +23217,7 @@ unsafe fn handle_tree_double_click(main_hwnd: HWND, tree: HWND) {
     unsafe {
         refresh_tab_chrome(main_hwnd);
         if matches!(outcome, OpenFileOutcome::SwitchedToExisting(_)) {
-            handle_tab_selchange(main_hwnd);
+            show_active_tab(main_hwnd);
         }
         crate::fire_queued_notifications(main_hwnd);
     }
@@ -24686,7 +24649,7 @@ unsafe fn save_session_now(hwnd: HWND) {
     }
     // Each borrow ends with its statement: the `sync_*` captures take
     // their own.
-    let Some(scintilla_hwnd) = (unsafe { state_from_hwnd(hwnd) }).map(|s| s.scintilla_hwnd) else {
+    let Some(scintilla_hwnd) = (unsafe { state_from_hwnd(hwnd) }).map(|s| s.editor_hwnd()) else {
         return;
     };
     // Freeze the editor's WM_PAINT delivery around the save pass.
@@ -25071,7 +25034,7 @@ unsafe fn toggle_docmap_panel(main_hwnd: HWND) {
 /// lockstep with the main view — that covers every activation,
 /// the tab switch and the close included, since both bind through
 /// `Shell::bind_active_view`. This helper runs after those two
-/// (`handle_tab_selchange`, `handle_close_active_tab_inner`) as
+/// (`show_active_tab`, `handle_close_active_tab_inner`) as
 /// defence in depth, seeds the map at cold start, and catches the
 /// map up when the dock reconciler
 /// (`dock_panels::apply_dock_layout`) shows it. A same-doc
@@ -25099,7 +25062,7 @@ unsafe fn sync_docmap_to_active_tab(main_hwnd: HWND) {
     let (main_editor, docmap_editor, doc) =
         if let Some(state) = unsafe { state_from_hwnd(main_hwnd) } {
             let doc = state.shell.active().map_or(0, |t| t.scintilla_doc);
-            (state.editor, state.docmap_editor, doc)
+            (state.editor(), state.docmap_editor, doc)
         } else {
             return;
         };
@@ -25376,7 +25339,7 @@ extern "system" fn splitter_wnd_proc(
                             drag,
                             state.fif_dock_height,
                             state.toolbar_bitmap_px,
-                            state.scintilla_hwnd,
+                            state.editor_hwnd(),
                         )
                     })
                 } else {
@@ -25534,7 +25497,7 @@ extern "system" fn tab_subclass_proc(
                         // to a live tab: the strip and `Shell.tabs`
                         // should be in sync on the UI thread, but a
                         // race would be worse than a missed close.
-                        if let Some(id) = state.shell.tabs.get(idx).map(|t| t.id) {
+                        if let Some(id) = state.tab_id_at(hwnd, idx) {
                             state.tab_close_armed = Some(id);
                         }
                         // Clear any drag the previous click might
@@ -25545,7 +25508,9 @@ extern "system" fn tab_subclass_proc(
                         state.tab_drag = None;
                     }
                     let _ = SetCapture(hwnd);
-                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                    let answer = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    panes::go_to_pressed_strip(parent, hwnd);
+                    return answer;
                 }
                 // Pin-toggle click. Same click-fires-on-matching-
                 // release convention as close-X: arm now on
@@ -25560,13 +25525,15 @@ extern "system" fn tab_subclass_proc(
                 if let Some(idx) = pin_hit {
                     if let Some(state) = state_from_hwnd(parent) {
                         // Arm on `Tab.id` — see the field docstring.
-                        if let Some(id) = state.shell.tabs.get(idx).map(|t| t.id) {
+                        if let Some(id) = state.tab_id_at(hwnd, idx) {
                             state.tab_pin_armed = Some(id);
                         }
                         state.tab_drag = None;
                     }
                     let _ = SetCapture(hwnd);
-                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                    let answer = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    panes::go_to_pressed_strip(parent, hwnd);
+                    return answer;
                 }
                 let hit = tab_hit_test(hwnd, x, y);
                 if let Some(state) = state_from_hwnd(parent) {
@@ -25583,7 +25550,8 @@ extern "system" fn tab_subclass_proc(
                         // normally.
                         //
                         // Armed on `Tab.id` — see the field docstring.
-                        if let Some(tab) = state.shell.tabs.get(idx).filter(|t| !t.pinned) {
+                        let tab = state.tab_at(hwnd, idx).map(|i| &state.shell.tabs[i]);
+                        if let Some(tab) = tab.filter(|t| !t.pinned) {
                             state.tab_drag = Some(TabDrag {
                                 source_id: tab.id,
                                 start_x: x,
@@ -25598,7 +25566,11 @@ extern "system" fn tab_subclass_proc(
                 // grabbed tab — that's the right UX (clicking a
                 // tab activates it, dragging then reorders the
                 // already-active tab).
-                DefSubclassProc(hwnd, msg, wparam, lparam)
+                let answer = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if hit.is_some() {
+                    panes::go_to_pressed_strip(parent, hwnd);
+                }
+                answer
             }
             WM_MOUSEMOVE => {
                 // WM_MOUSEMOVE fires constantly while the cursor is
@@ -25618,13 +25590,16 @@ extern "system" fn tab_subclass_proc(
                 // held) updates the visible X / pin glyphs
                 // immediately.
                 if let Some(state) = state_from_hwnd(parent) {
-                    let prev_idx = state.tab_hover_idx;
-                    let prev_on_x = state.tab_hover_close_x;
-                    let prev_on_pin = state.tab_hover_pin;
-                    state.tab_hover_idx = hit;
-                    state.tab_hover_close_x = close_hit;
-                    state.tab_hover_pin = pin_hit;
-                    if !state.tab_mouse_tracking {
+                    let Some(strip) = state.pane_of_strip(hwnd).map(|p| state.strip_mut(p)) else {
+                        return DefSubclassProc(hwnd, msg, wparam, lparam);
+                    };
+                    let prev_idx = strip.hover_idx;
+                    let prev_on_x = strip.hover_close_x;
+                    let prev_on_pin = strip.hover_pin;
+                    strip.hover_idx = hit;
+                    strip.hover_close_x = close_hit;
+                    strip.hover_pin = pin_hit;
+                    if !strip.mouse_tracking {
                         let mut tme = TRACKMOUSEEVENT {
                             cbSize: core::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                             dwFlags: TME_LEAVE,
@@ -25636,7 +25611,7 @@ extern "system" fn tab_subclass_proc(
                         // call; the call writes nothing back and
                         // arms a one-shot WM_MOUSELEAVE.
                         let _ = TrackMouseEvent(&raw mut tme);
-                        state.tab_mouse_tracking = true;
+                        strip.mouse_tracking = true;
                     }
                     // Repaint affected cells on transitions. We
                     // invalidate two indices (old + new) to cover
@@ -25645,10 +25620,10 @@ extern "system" fn tab_subclass_proc(
                     // path collapses to one InvalidateRect.
                     if prev_idx != hit || prev_on_x != close_hit || prev_on_pin != pin_hit {
                         if let Some(prev) = prev_idx {
-                            invalidate_tab(hwnd, prev);
+                            invalidate_cell(hwnd, prev);
                         }
                         if let Some(now) = hit {
-                            invalidate_tab(hwnd, now);
+                            invalidate_cell(hwnd, now);
                         }
                     }
                 }
@@ -25658,11 +25633,14 @@ extern "system" fn tab_subclass_proc(
                         // drain or a keyboard close since the last
                         // mousemove may have moved it. Gone (closed)
                         // or pinned (a landing applied the pin its
-                        // session recorded), the drag ends rather
+                        // session recorded), or moved to the other
+                        // view (by a plugin), the drag ends rather
                         // than carry another tab or burn `move_tab`
                         // refusals on every mousemove.
                         let Some(source_idx) =
-                            tab_drag_source_idx(&state.shell.tabs, drag.source_id)
+                            tab_drag_source_idx(&state.shell.tabs, drag.source_id).filter(|&i| {
+                                state.pane_of_strip(hwnd) == Some(state.shell.tabs[i].pane)
+                            })
                         else {
                             state.tab_drag = None;
                             return DefSubclassProc(hwnd, msg, wparam, lparam);
@@ -25677,7 +25655,9 @@ extern "system" fn tab_subclass_proc(
                             drag.threshold_passed = true;
                         }
                         if drag.threshold_passed {
-                            if let Some(target_idx) = hit {
+                            // In its own strip: a drag takes no tab to the
+                            // other view.
+                            if let Some(target_idx) = hit.and_then(|p| state.tab_at(hwnd, p)) {
                                 if carry_tab_toward(&mut state.shell, source_idx, target_idx) {
                                     force_tab_strip_resync(state);
                                 }
@@ -25699,6 +25679,9 @@ extern "system" fn tab_subclass_proc(
                     return DefSubclassProc(hwnd, msg, wparam, lparam);
                 };
                 let parent = GetParent(hwnd).unwrap_or_default();
+                let Some(idx) = state_from_hwnd(parent).and_then(|s| s.tab_at(hwnd, idx)) else {
+                    return LRESULT(0);
+                };
                 let mut pt = POINT { x, y };
                 let _ = ClientToScreen(hwnd, &raw mut pt);
                 tab_menu::show(parent, idx, pt);
@@ -25745,12 +25728,10 @@ extern "system" fn tab_subclass_proc(
                         let close_armed_id = state.tab_close_armed.take();
                         let pin_armed_id = state.tab_pin_armed.take();
                         state.tab_drag = None;
-                        let close_release_id = release_close_hit_idx
-                            .and_then(|i| state.shell.tabs.get(i))
-                            .map(|t| t.id);
-                        let pin_release_id = release_pin_hit_idx
-                            .and_then(|i| state.shell.tabs.get(i))
-                            .map(|t| t.id);
+                        let close_release_id =
+                            release_close_hit_idx.and_then(|i| state.tab_id_at(hwnd, i));
+                        let pin_release_id =
+                            release_pin_hit_idx.and_then(|i| state.tab_id_at(hwnd, i));
                         let close_current_idx = resolve_tab_arm_commit(
                             &state.shell.tabs,
                             close_armed_id,
@@ -25766,32 +25747,20 @@ extern "system" fn tab_subclass_proc(
                 if let Some(armed_idx) = close_current_idx {
                     // Activate the clicked tab if it wasn't
                     // already, then post the close. The
-                    // activation runs synchronously via
-                    // `TCM_SETCURSEL` + a synthesised
-                    // `TCN_SELCHANGE`; the close runs after we
+                    // activation runs synchronously; the close runs after we
                     // return so any per-tab close prompt appears
                     // against the just-activated buffer.
                     //
                     // `armed_idx` here is the *current* position
                     // of the armed `Tab.id`, resolved above — so
                     // even if a mid-click `move_tab` shuffled the
-                    // strip, the SETCURSEL and the queued
+                    // strip, the switch and the queued
                     // `ID_FILE_CLOSE` still operate on the buffer
                     // the user pressed on.
-                    let cur = SendMessageW(hwnd, TCM_GETCURSEL, None, None).0 as i32;
-                    if cur != armed_idx as i32 {
-                        SendMessageW(
-                            hwnd,
-                            TCM_SETCURSEL,
-                            Some(WPARAM(armed_idx)),
-                            Some(LPARAM(0)),
-                        );
-                        // TCM_SETCURSEL doesn't fire
-                        // TCN_SELCHANGE — synthesise it so
-                        // `handle_tab_selchange` runs the
-                        // SCI_SETDOCPOINTER swap and the close
-                        // path operates on the right buffer.
-                        handle_tab_selchange(parent);
+                    let in_front = state_from_hwnd(parent)
+                        .is_some_and(|state| state.shell.active_tab == Some(armed_idx));
+                    if !in_front {
+                        go_to_tab(parent, armed_idx);
                     }
                     let _ = PostMessageW(
                         Some(parent),
@@ -25829,8 +25798,8 @@ extern "system" fn tab_subclass_proc(
                             // Refresh hover state against the NEW
                             // tab order — the cursor hasn't moved
                             // but a different logical tab now sits
-                            // under it, so `tab_hover_idx` /
-                            // `tab_hover_pin` etc. are stale.
+                            // under it, so the strip's hover
+                            // state is stale.
                             // Without this, the next paint renders
                             // hover-darkened glyphs on whichever
                             // tab happens to land at the stale
@@ -25848,15 +25817,12 @@ extern "system" fn tab_subclass_proc(
                 // arm), and repaint the previously-hovered cell so
                 // its close-X / pin returns to non-hover colour.
                 let parent = GetParent(hwnd).unwrap_or_default();
-                if let Some(state) = state_from_hwnd(parent) {
-                    let prev = state.tab_hover_idx;
-                    state.tab_hover_idx = None;
-                    state.tab_hover_close_x = false;
-                    state.tab_hover_pin = false;
-                    state.tab_mouse_tracking = false;
-                    if let Some(idx) = prev {
-                        invalidate_tab(hwnd, idx);
-                    }
+                let prev = state_from_hwnd(parent).and_then(|state| {
+                    let pane = state.pane_of_strip(hwnd)?;
+                    state.strip_mut(pane).clear_hover()
+                });
+                if let Some(idx) = prev {
+                    invalidate_cell(hwnd, idx);
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
@@ -25874,21 +25840,15 @@ extern "system" fn tab_subclass_proc(
                 // with its hover-shaded background and visible close-X
                 // / pin until the cursor next moves over the strip.
                 let parent = GetParent(hwnd).unwrap_or_default();
-                let prev_hover = if let Some(state) = state_from_hwnd(parent) {
+                let prev_hover = state_from_hwnd(parent).and_then(|state| {
                     state.tab_drag = None;
                     state.tab_close_armed = None;
                     state.tab_pin_armed = None;
-                    let prev = state.tab_hover_idx;
-                    state.tab_hover_idx = None;
-                    state.tab_hover_close_x = false;
-                    state.tab_hover_pin = false;
-                    state.tab_mouse_tracking = false;
-                    prev
-                } else {
-                    None
-                };
+                    let pane = state.pane_of_strip(hwnd)?;
+                    state.strip_mut(pane).clear_hover()
+                });
                 if let Some(idx) = prev_hover {
-                    invalidate_tab(hwnd, idx);
+                    invalidate_cell(hwnd, idx);
                 }
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
@@ -26236,6 +26196,9 @@ const TAB_FG_INACTIVE: u32 = 0x00_60_60_60;
 /// visible portion is ~7 px — reads as a bold accent band rather
 /// than a thin hairline. COLORREF is BGR.
 const TAB_ACTIVE_INDICATOR: u32 = 0x00_26_A7_FF;
+/// The bar over the tab that the view *not* in front shows: a grey, so a
+/// `COLORREF` as it is.
+const TAB_OTHER_VIEW_INDICATOR: u32 = codepp_shell::OTHER_VIEW_TAB_BAR_RGB;
 /// Pixel height of the active-tab indicator strip at standard DPI
 /// (kept dormant — see [`pick_tab_bitmap_size`]). 6 px painted ≈
 /// 5 px visible after the system's themed-outline overdraw; would
@@ -26523,7 +26486,7 @@ unsafe fn tab_close_x_hit_test(tab_hwnd: HWND, x: i32, y: i32) -> Option<usize> 
 /// `None` otherwise. Called from `tab_subclass_proc::WM_LBUTTONDOWN`
 /// so a click on the pin intercepts before drag-detect / tab
 /// activation, and from `WM_MOUSEMOVE` so the hover state
-/// [`WindowState::tab_hover_pin`] tracks accurately.
+/// `TabStrip::hover_pin` tracks accurately.
 ///
 /// Structurally identical to [`tab_close_x_hit_test`] — same
 /// linear scan (tab counts are small), same `TCM_GETITEMRECT`
@@ -26642,16 +26605,25 @@ unsafe fn paint_tab_strip_dark(tab: HWND) -> bool {
 }
 
 unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
-    let idx = dis.itemID as usize;
-    let active = matches!(state.shell.active_tab, Some(a) if a == idx);
-    let hovered = matches!(state.tab_hover_idx, Some(h) if h == idx);
+    let place = dis.itemID as usize;
+    let Some((pane, idx)) = state
+        .pane_of_strip(dis.hwndItem)
+        .zip(state.tab_at(dis.hwndItem, place))
+    else {
+        return;
+    };
+    // Drawn as the tab its view shows, and, in the view in front, as the
+    // one the user is in.
+    let active = state.shell.is_front_tab(idx);
+    let in_front = state.shell.active_tab == Some(idx);
+    let hovered = state.strip(pane).hover_idx == Some(place);
     // Read the dirty bit off the cached `Tab.dirty` field rather
     // than off Scintilla's live `SCI_GETMODIFY`. Live read only
     // works for whichever tab the editor is currently bound to;
     // for inactive tabs the bound doc is the active tab's, not
     // this one. The cache is kept in sync via SCN_SAVEPOINT*
     // notifications (see the WM_NOTIFY arm in `main_wnd_proc`)
-    // and by `handle_tab_selchange` snapshotting the outgoing
+    // and by `show_active_tab` snapshotting the outgoing
     // tab's modify state before the doc-pointer swap.
     //
     // Untitled buffers follow the same rule as titled ones:
@@ -26715,7 +26687,8 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
     // icon centre stays aligned with the text centre — see the
     // paint block below and [`tab_save_icon_rect`]. Inactive tabs
     // get nothing — the strip is the visual cue that says "this
-    // is the focused buffer".
+    // is the focused buffer". The tab the other view shows gets a grey
+    // one: shown, but not where the user is.
     if active {
         // `state.tab_bitmap_px` is always `TAB_BITMAP_PX_HIDPI`
         // today ([`pick_tab_bitmap_size`] always returns HIDPI), so
@@ -26735,7 +26708,11 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
         // brush above; null-handle guard mirrored from there.
         unsafe {
             // The tab's own color, else the default orange.
-            let strip = color.map_or(TAB_ACTIVE_INDICATOR, |c| tab_menu::colorref(c.bar_rgb()));
+            let strip = if in_front {
+                color.map_or(TAB_ACTIVE_INDICATOR, |c| tab_menu::colorref(c.bar_rgb()))
+            } else {
+                TAB_OTHER_VIEW_INDICATOR
+            };
             let strip_brush = CreateSolidBrush(COLORREF(strip));
             if !strip_brush.is_invalid() {
                 FillRect(dis.hDC, &raw const strip_rc, strip_brush);
@@ -26863,7 +26840,7 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
     // ambient text rather than as a clickable button.
     let show_x = active || hovered;
     if show_x {
-        let on_x = hovered && state.tab_hover_close_x;
+        let on_x = hovered && state.strip(pane).hover_close_x;
         let box_color = if on_x {
             TAB_CLOSEX_BOX_LIGHT
         } else if active {
@@ -26937,7 +26914,7 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
     // into the pin rect at paint time via `pin_rc.left/top`.
     if idx < state.shell.tabs.len() {
         let is_pinned = state.shell.tabs[idx].pinned;
-        let on_pin = hovered && state.tab_hover_pin;
+        let on_pin = hovered && state.strip(pane).hover_pin;
         let pin_rc = tab_pin_rect(dis.rcItem);
         let template = if is_pinned {
             TAB_PIN_POLYGON_PINNED
@@ -27013,13 +26990,13 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
 }
 
 /// Re-run the tab-strip hit-tests against the current cursor
-/// position and update `WindowState::tab_hover_*` fields
+/// position and update the strip's hover state
 /// accordingly, then invalidate the affected cells.
 ///
 /// Called from the pin-commit path after `force_tab_strip_resync`
 /// reorders the tab strip: the cursor hasn't moved, but a
 /// different logical tab now sits under it. Without this refresh
-/// the stale `tab_hover_idx` would drive the next `WM_DRAWITEM`
+/// the stale hover state would drive the next `WM_DRAWITEM`
 /// to render hover-darkened glyphs on whichever tab landed at
 /// the old index, until the user's next `WM_MOUSEMOVE` corrected
 /// the tracker naturally.
@@ -27044,18 +27021,14 @@ unsafe fn refresh_tab_hover_from_cursor(state: &mut WindowState, tab_hwnd: HWND)
     let hit = unsafe { tab_hit_test(tab_hwnd, pt.x, pt.y) };
     let close_hit = unsafe { tab_close_x_hit_test(tab_hwnd, pt.x, pt.y).is_some() };
     let pin_hit = unsafe { tab_pin_hit_test(tab_hwnd, pt.x, pt.y).is_some() };
-    let prev_idx = state.tab_hover_idx;
-    let prev_on_x = state.tab_hover_close_x;
-    let prev_on_pin = state.tab_hover_pin;
-    state.tab_hover_idx = hit;
-    state.tab_hover_close_x = close_hit;
-    state.tab_hover_pin = pin_hit;
-    if prev_idx != hit || prev_on_x != close_hit || prev_on_pin != pin_hit {
-        if let Some(prev) = prev_idx {
-            unsafe { invalidate_tab(tab_hwnd, prev) };
-        }
-        if let Some(now) = hit {
-            unsafe { invalidate_tab(tab_hwnd, now) };
+    let Some(strip) = state.pane_of_strip(tab_hwnd).map(|p| state.strip_mut(p)) else {
+        return;
+    };
+    let before = (strip.hover_idx, strip.hover_close_x, strip.hover_pin);
+    (strip.hover_idx, strip.hover_close_x, strip.hover_pin) = (hit, close_hit, pin_hit);
+    if before != (hit, close_hit, pin_hit) {
+        for place in [before.0, hit].into_iter().flatten() {
+            unsafe { invalidate_cell(tab_hwnd, place) };
         }
     }
 }
@@ -27064,7 +27037,7 @@ unsafe fn refresh_tab_hover_from_cursor(state: &mut WindowState, tab_hwnd: HWND)
 /// `WM_DRAWITEM` for it. Called from hover-state transitions and from
 /// the dirty-bit hook so the icon/X repaints don't wait for an
 /// incidental refresh.
-unsafe fn invalidate_tab(tab_hwnd: HWND, idx: usize) {
+unsafe fn invalidate_cell(tab_hwnd: HWND, idx: usize) {
     let mut rc = RECT::default();
     // SAFETY: `tab_hwnd` is our owned tab control HWND on this thread;
     // `rc` is a stack binding alive across the synchronous SendMessage.
@@ -27127,6 +27100,10 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 // no CREATESTRUCT.lpCreateParams to harvest here.
                 // Fall through to default processing.
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            panes::WM_APP_VIEW_FOCUSED => {
+                panes::on_view_focused(hwnd);
+                LRESULT(0)
             }
             WM_APP_WAKE => {
                 // Frozen for the span of a tab close — see
@@ -27191,8 +27168,11 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // label and would otherwise stay hidden until an
                     // unrelated repaint. Whole-strip invalidation is
                     // cheap (~one paint per tab per drain).
-                    let _ = InvalidateRect(Some(state.tab_hwnd), None, false);
+                    state.invalidate_strips();
                 }
+                // A drain can have closed the last tab of a view, or
+                // brought the other one to the front.
+                panes::sync_views(hwnd);
                 // Defense in depth for the "always at least one tab"
                 // invariant: a load failure on a fresh tab removes
                 // the tab in `apply_load_result`, which can leave the
@@ -27285,7 +27265,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 // just-activated buffer's Scintilla doc.
                 if deduped {
                     refresh_tab_chrome(hwnd);
-                    handle_tab_selchange(hwnd);
+                    show_active_tab(hwnd);
                 }
                 LRESULT(0)
             }
@@ -27388,7 +27368,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // dedupes already-open paths and pushes fresh
                         // tabs for the rest. `deduped` tracks whether
                         // ANY of the opens landed on an existing tab
-                        // so the final `handle_tab_selchange` fires
+                        // so the final `show_active_tab` fires
                         // once at the end and rebinds the view to
                         // whichever tab ended up active.
                         let paths = prompt_open_paths(hwnd);
@@ -27416,7 +27396,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         refresh_tab_chrome(hwnd);
                         // Dedupe branch: the shell flipped
                         // `active_tab` but no load will wake to
-                        // run `handle_tab_selchange` — and
+                        // run `show_active_tab` — and
                         // `sync_tab_strip`'s `TCM_SETCURSEL`
                         // doesn't generate `TCN_SELCHANGE`, so the
                         // view stays bound to the previous buffer's
@@ -27424,7 +27404,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // handler manually so the editor swaps to
                         // the just-activated tab's doc pointer.
                         if deduped {
-                            handle_tab_selchange(hwnd);
+                            show_active_tab(hwnd);
                         }
                         fire_queued_notifications(hwnd);
                     }
@@ -27575,6 +27555,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // the layout re-run + toolbar-check sync.
                         toggle_docmap_panel(hwnd);
                     }
+                    ID_VIEW_FOCUS_OTHER => panes::focus_other_view(hwnd),
                     IDC_WORKSPACE_UNFOLD => {
                         // Workspace panel: start the async
                         // "Unfold All" walk. See
@@ -27680,7 +27661,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 let outcome = open_user_path(hwnd, target.path);
                                 refresh_tab_chrome(hwnd);
                                 if matches!(outcome, OpenFileOutcome::SwitchedToExisting(_)) {
-                                    handle_tab_selchange(hwnd);
+                                    show_active_tab(hwnd);
                                 }
                                 // After the bind, as in the tree's
                                 // double-click.
@@ -28067,9 +28048,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // Only where the view shows this tab's document:
                         // otherwise the close asks.
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            let doc = state.editor.send(SCI_GETDOCPOINTER, 0, 0);
+                            let doc = state.editor().send(SCI_GETDOCPOINTER, 0, 0);
                             if state.shell.front_document_is(doc) {
-                                state.editor.send(SCI_SETSAVEPOINT, 0, 0);
+                                state.editor().send(SCI_SETSAVEPOINT, 0, 0);
                             }
                         }
                         // Close BEFORE delete for two reasons:
@@ -28163,7 +28144,8 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 state.shell.active().map_or((None, false), |t| {
                                     (t.path.is_some().then_some(t.id), t.dirty)
                                 });
-                            let dirty = state.editor.send(SCI_GETMODIFY, 0, 0) != 0 || cached_dirty;
+                            let dirty =
+                                state.editor().send(SCI_GETMODIFY, 0, 0) != 0 || cached_dirty;
                             (tab, dirty)
                         } else {
                             (None, false)
@@ -28221,7 +28203,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     ID_EDIT_UNDO | ID_EDIT_REDO | ID_EDIT_CUT | ID_EDIT_COPY | ID_EDIT_PASTE
                     | ID_EDIT_DELETE | ID_EDIT_SELECTALL => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            let editor = state.editor;
+                            let editor = state.editor();
                             let sci_msg = match cmd_u16 {
                                 ID_EDIT_UNDO => SCI_UNDO,
                                 ID_EDIT_REDO => SCI_REDO,
@@ -28251,7 +28233,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // the check mark from the now-updated state.
                     ID_VIEW_WORDWRAP => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            let editor = state.editor;
+                            let editor = state.editor();
                             let toolbar_hwnd = state.toolbar_hwnd;
                             let on = editor.send(SCI_GETWRAPMODE, 0, 0) != 0;
                             editor.send(SCI_SETWRAPMODE, usize::from(!on), 0);
@@ -28262,7 +28244,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut view = state.shell.saved_view_settings();
                             view.word_wrap = !on;
                             state.shell.set_view_settings(view);
-                            state.second_view_follows();
+                            state.other_view_follows();
                             // SCI_SETWRAPMODE doesn't fire SCN_UPDATEUI,
                             // so push the new check state onto the
                             // toolbar explicitly.
@@ -28271,7 +28253,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     }
                     ID_VIEW_SHOWWS => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            let editor = state.editor;
+                            let editor = state.editor();
                             let toolbar_hwnd = state.toolbar_hwnd;
                             let on = editor.send(SCI_GETVIEWWS, 0, 0) != 0;
                             // SCWS_INVISIBLE = 0, SCWS_VISIBLEALWAYS = 1.
@@ -28279,20 +28261,20 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut view = state.shell.saved_view_settings();
                             view.show_whitespace = !on;
                             state.shell.set_view_settings(view);
-                            state.second_view_follows();
+                            state.other_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
                     ID_VIEW_SHOWEOL => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            let editor = state.editor;
+                            let editor = state.editor();
                             let toolbar_hwnd = state.toolbar_hwnd;
                             let on = editor.send(SCI_GETVIEWEOL, 0, 0) != 0;
                             editor.send(SCI_SETVIEWEOL, usize::from(!on), 0);
                             let mut view = state.shell.saved_view_settings();
                             view.show_eol = !on;
                             state.shell.set_view_settings(view);
-                            state.second_view_follows();
+                            state.other_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
@@ -28305,7 +28287,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // mode it represents).
                     ID_VIEW_SHOW_ALL_CHARS => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            let editor = state.editor;
+                            let editor = state.editor();
                             let toolbar_hwnd = state.toolbar_hwnd;
                             let ws_on = editor.send(SCI_GETVIEWWS, 0, 0) != 0;
                             let eol_on = editor.send(SCI_GETVIEWEOL, 0, 0) != 0;
@@ -28327,7 +28309,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             view.show_whitespace = new_on;
                             view.show_eol = new_on;
                             state.shell.set_view_settings(view);
-                            state.second_view_follows();
+                            state.other_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
@@ -28338,7 +28320,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // Notepad++ enables).
                     ID_VIEW_SHOW_INDENT_GUIDE => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            let editor = state.editor;
+                            let editor = state.editor();
                             let toolbar_hwnd = state.toolbar_hwnd;
                             let mode = editor.send(SCI_GETINDENTATIONGUIDES, 0, 0) as usize;
                             let target = if mode == SC_IV_NONE {
@@ -28357,23 +28339,23 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut view = state.shell.saved_view_settings();
                             view.indent_guide = target == SC_IV_LOOKBOTH;
                             state.shell.set_view_settings(view);
-                            state.second_view_follows();
+                            state.other_view_follows();
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
                     ID_VIEW_ZOOMIN => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            state.editor.send(SCI_ZOOMIN, 0, 0);
+                            state.editor().send(SCI_ZOOMIN, 0, 0);
                         }
                     }
                     ID_VIEW_ZOOMOUT => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            state.editor.send(SCI_ZOOMOUT, 0, 0);
+                            state.editor().send(SCI_ZOOMOUT, 0, 0);
                         }
                     }
                     ID_VIEW_ZOOMRESET => {
                         if let Some(state) = state_from_hwnd(hwnd) {
-                            state.editor.send(SCI_SETZOOM, 0, 0);
+                            state.editor().send(SCI_SETZOOM, 0, 0);
                         }
                     }
                     // Edit → EOL Conversion. The shell converts the
@@ -28394,16 +28376,16 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             match (eol_conversion_target(cmd_u16), state_from_hwnd(hwnd)) {
                                 (Some(ending), Some(state)) => {
                                     let _call_guard = PluginCallGuard::enter();
-                                    let tab_hwnd = state.tab_hwnd;
                                     let (shell, mut ui) = state.split();
                                     shell
                                         .convert_active_eol(&mut ui, ending)
-                                        .then_some((tab_hwnd, shell.active_tab))
+                                        .then_some(shell.active_tab)
+                                        .flatten()
                                 }
                                 _ => None,
                             };
-                        if let Some((tab_hwnd, Some(idx))) = converted {
-                            invalidate_tab(tab_hwnd, idx);
+                        if let (Some(idx), Some(state)) = (converted, state_from_hwnd(hwnd)) {
+                            state.invalidate_tab(idx);
                         }
                     }
                     // Encoding menu (m5): "Convert to ..." items.
@@ -28577,7 +28559,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // immediately.
                     ID_SEARCH_GOTOLINE => {
                         let seed = if let Some(state) = state_from_hwnd(hwnd) {
-                            let editor = state.editor;
+                            let editor = state.editor();
                             let pos = editor.send(SCI_GETCURRENTPOS, 0, 0).max(0) as u32;
                             let cur_line =
                                 editor.send(SCI_LINEFROMPOSITION, pos as usize, 0).max(0) as u32;
@@ -28588,33 +28570,39 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 total_lines.max(1),
                                 pos,
                                 length,
-                                state.scintilla_hwnd,
+                                editor.send(SCI_GETDOCPOINTER, 0, 0),
                             ))
                         } else {
                             None
                         };
-                        if let Some((cur_line, max_line, cur_offset, max_offset, scintilla_hwnd)) =
-                            seed
-                        {
+                        if let Some((cur_line, max_line, cur_offset, max_offset, doc)) = seed {
                             if let Some(target) =
                                 show_goto_dialog(hwnd, cur_line, max_line, cur_offset, max_offset)
                             {
-                                if let Some(state) = state_from_hwnd(hwnd) {
+                                // The line is one of the document the
+                                // dialog was opened for; a plugin's timer may
+                                // have brought another to the front.
+                                if let Some(state) = state_from_hwnd(hwnd)
+                                    .filter(|s| s.editor().send(SCI_GETDOCPOINTER, 0, 0) == doc)
+                                {
                                     match target {
                                         GotoTarget::Line(n) => {
-                                            state.editor.send(
+                                            state.editor().send(
                                                 SCI_GOTOLINE,
                                                 n.saturating_sub(1) as usize,
                                                 0,
                                             );
                                         }
                                         GotoTarget::Offset(p) => {
-                                            state.editor.send(SCI_GOTOPOS, p as usize, 0);
+                                            state.editor().send(SCI_GOTOPOS, p as usize, 0);
                                         }
                                     }
                                 }
                             }
-                            let _ = SetFocus(Some(scintilla_hwnd));
+                            // The view in front now.
+                            if let Some(editor) = state_from_hwnd(hwnd).map(|s| s.editor_hwnd()) {
+                                let _ = SetFocus(Some(editor));
+                            }
                         }
                     }
                     // Find / Replace — open the modeless dialog and
@@ -28878,9 +28866,10 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     } else if popup_hmenu_value == state.view_menu.0 as usize {
                         refresh_view_menu(
                             state.view_menu,
-                            &state.editor,
+                            &state.editor(),
                             state.dock_layout.is_visible(DockPanel::Workspace),
                             state.dock_layout.is_visible(DockPanel::DocMap),
+                            state.shell.other_pane_to_focus().is_some(),
                         );
                     } else if popup_hmenu_value == state.encoding_menu.0 as usize {
                         if let Some(active) = state.shell.active() {
@@ -28932,7 +28921,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // session cache so the next clean shutdown
                     // writes the size the user actually wants.
                     track_window_geometry(hwnd, &mut state.shell, wparam.0 as u32);
-                    Some((state.editor, state.docmap_editor))
+                    Some((state.editor(), state.docmap_editor))
                 } else {
                     None
                 };
@@ -28951,8 +28940,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 LRESULT(0)
             }
             WM_SETFOCUS => {
-                if let Some(state) = state_from_hwnd(hwnd) {
-                    let _ = SetFocus(Some(state.scintilla_hwnd));
+                // The borrow ends first: the view tells of the focus at once.
+                if let Some(editor) = state_from_hwnd(hwnd).map(|s| s.editor_hwnd()) {
+                    let _ = SetFocus(Some(editor));
                 }
                 LRESULT(0)
             }
@@ -29062,6 +29052,12 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // somewhere new, and nothing if none did, so a
                     // stray tick costs a look and nothing else.
                     dock_panels::check_plugin_panel_placements(hwnd);
+                    return LRESULT(0);
+                }
+                if wparam.0 == panes::VIEW_FOCUS_TIMER_ID {
+                    // The keyboard came to a view when the host could not
+                    // bring it to the front.
+                    panes::on_view_focused(hwnd);
                     return LRESULT(0);
                 }
                 if wparam.0 == scheme::RETRY_TIMER_ID {
@@ -29501,7 +29497,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // load-completion time — nothing will re-fire
                     // the load, so waiting on WM_APP_WAKE would
                     // leave them permanently unrebound.
-                    // `handle_tab_selchange` already lazily
+                    // `show_active_tab` already lazily
                     // materialises the document from `tab.text`
                     // in that case (see its `text_to_populate`
                     // branch); the interactive paths above
@@ -29530,7 +29526,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         .is_some();
                     if needs_rebind {
                         refresh_tab_chrome(hwnd);
-                        handle_tab_selchange(hwnd);
+                        show_active_tab(hwnd);
                     }
                     // A `NPPM_DMM*` handler may have shown, hidden or
                     // re-activated a plugin panel. The *model* can be
@@ -29552,7 +29548,6 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // reconcile has put it on screen.
                     dock_panels::apply_requested_panel_focus(hwnd);
                     if let Some(state) = state_from_hwnd(hwnd) {
-                        let tab_hwnd = state.tab_hwnd;
                         let moved: Vec<usize> = state
                             .shell
                             .tabs
@@ -29562,7 +29557,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             .map(|(i, _)| i)
                             .collect();
                         for idx in moved {
-                            invalidate_tab(tab_hwnd, idx);
+                            state.invalidate_tab(idx);
                         }
                     }
                     // `NPPM_SETUNTITLEDNAME` gave a tab another name.
@@ -29689,16 +29684,12 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         }
                     }
                     if nmhdr.code == TCN_SELCHANGE {
-                        // Filter on the source HWND so a future
-                        // sibling tab control doesn't accidentally
-                        // drive our state machine.
-                        let owns_source = if let Some(state) = state_from_hwnd(hwnd) {
-                            nmhdr.hwndFrom == state.tab_hwnd
-                        } else {
-                            false
-                        };
-                        if owns_source {
-                            handle_tab_selchange(hwnd);
+                        // Only from one of the two tab strips.
+                        let strip = nmhdr.hwndFrom;
+                        let ours = state_from_hwnd(hwnd)
+                            .is_some_and(|state| state.pane_of_strip(strip).is_some());
+                        if ours {
+                            handle_tab_selchange(hwnd, strip);
                         }
                     } else if nmhdr.code == SCN_STYLENEEDED {
                         // Container-lexer styling request (Phase
@@ -29711,27 +29702,21 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // SCNotification, look up the active
                         // UDL, and paint the line-aligned range.
                         //
-                        // Only handle notifications from OUR
-                        // Scintilla view — plugin-created
-                        // Scintilla controls (via
-                        // NPPM_CREATESCINTILLAHANDLE) would
-                        // also route through this WM_NOTIFY
-                        // handler, but their styling is the
-                        // plugin's own concern.
+                        // Only for one of the two editor views, whose
+                        // front tab it is: a plugin's own Scintilla
+                        // control routes through this arm too, and
+                        // its styling is the plugin's concern.
                         //
                         // SAFETY (outer `unsafe`): Win32 hands
                         // us a valid `SCNotification` pointer;
                         // we read `position` by value into a
                         // local.
-                        let owns_source = if let Some(state) = state_from_hwnd(hwnd) {
-                            nmhdr.hwndFrom == state.scintilla_hwnd
-                        } else {
-                            false
-                        };
-                        if owns_source {
+                        let pane = state_from_hwnd(hwnd)
+                            .and_then(|state| state.pane_of_view(nmhdr.hwndFrom));
+                        if let Some(pane) = pane {
                             let sci = &*(lparam.0 as *const SCNotification);
                             let target = sci.position.max(0) as usize;
-                            handle_udl_style_needed(hwnd, target);
+                            handle_udl_style_needed(hwnd, pane, target);
                         }
                     } else if nmhdr.code == SCN_PAINTED {
                         // Scintilla finished painting. This is the
@@ -29752,19 +29737,24 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // repaint arrives here too. Without the check,
                         // a plugin panel redrawing would consume the
                         // `pending_key` set by a keystroke in the main
-                        // editor and silently corrupt both the
+                        // view and silently corrupt both the
                         // cold-start figure and the latency
                         // distribution. Same guard the sibling
                         // `SCN_STYLENEEDED` / `SCN_MODIFIED` /
                         // `SCN_SAVEPOINT*` / `SCN_UPDATEUI` arms apply,
                         // for the same reason.
-                        let main = state_from_hwnd(hwnd).and_then(|state| {
-                            (nmhdr.hwndFrom == state.scintilla_hwnd)
-                                .then(|| (std::rc::Rc::clone(&state.perf), state.editor))
+                        let painted = state_from_hwnd(hwnd).and_then(|state| {
+                            let pane = state.pane_of_view(nmhdr.hwndFrom)?;
+                            let perf = std::rc::Rc::clone(&state.perf);
+                            Some((perf, pane, state.view(pane)?))
                         });
-                        if let Some((perf, editor)) = main {
-                            perf.mark_first_draw();
-                            perf.painted();
+                        if let Some((perf, pane, editor)) = painted {
+                            // The measurement is the main view's, whose
+                            // keys the message loop counts.
+                            if pane == Pane::Main {
+                                perf.mark_first_draw();
+                                perf.painted();
+                            }
                             // A tab's top partway into a wrapped line waits
                             // for the paint that wraps it.
                             editor.settle_wrapped_top();
@@ -29819,17 +29809,18 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // valid for the dispatch; nmhdr is just its
                         // first field. We read modification_type
                         // by value into a local; nothing escapes.
-                        let owns_source = if let Some(state) = state_from_hwnd(hwnd) {
-                            nmhdr.hwndFrom == state.scintilla_hwnd
-                        } else {
-                            false
-                        };
-                        if owns_source {
+                        let edited = state_from_hwnd(hwnd).and_then(|state| {
+                            let pane = state.pane_of_view(nmhdr.hwndFrom)?;
+                            Some((state.view(pane)?, pane == state.shell.front_pane()))
+                        });
+                        if let Some((view, in_front)) = edited {
                             let sci = &*(lparam.0 as *const SCNotification);
                             let modtype = sci.modification_type;
                             if (modtype & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) != 0 {
-                                if let Some(state) = state_from_hwnd(hwnd) {
-                                    state.editor.send(SCI_SETSCROLLWIDTH, 1, 0);
+                                view.send(SCI_SETSCROLLWIDTH, 1, 0);
+                                // The status bar and the toolbar are the
+                                // view in front's.
+                                if let Some(state) = state_from_hwnd(hwnd).filter(|_| in_front) {
                                     // No line-number work here: the
                                     // strip's width is fitted to the
                                     // numbers on screen after the
@@ -29853,7 +29844,10 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     // SB_SETTEXTW writes) and
                                     // keeps length/lines in sync
                                     // unconditionally.
-                                    refresh_status_dynamic_parts(state.status_hwnd, &state.editor);
+                                    refresh_status_dynamic_parts(
+                                        state.status_hwnd,
+                                        &state.editor(),
+                                    );
                                     // SCN_MODIFIED implies the undo
                                     // stack changed (every edit
                                     // pushes onto it; every
@@ -29868,7 +29862,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     // paste, FIF in-buffer replace)
                                     // that don't trigger the
                                     // SCN_UPDATEUI path.
-                                    toolbar::refresh_state(state.toolbar_hwnd, &state.editor);
+                                    toolbar::refresh_state(state.toolbar_hwnd, &state.editor());
                                 }
                             }
                         }
@@ -29895,32 +29889,27 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // while it is bound belongs to that tab —
                         // a Replace-in-Files or an
                         // `NPPM_SETBUFFERFORMAT` addressed to tab B
-                        // must not paint tab A's glyph. The active
-                        // tab is the fallback for a document no tab
+                        // must not paint tab A's glyph. The tab in
+                        // front of that view is the fallback for a document no tab
                         // claims (the implicit startup document
                         // before the first tab binds it); a zero
                         // pointer is never matched, since every
                         // unmaterialised tab carries zero.
                         let dirty = nmhdr.code == SCN_SAVEPOINTLEFT;
-                        let (active, tab_hwnd) = if let Some(state) = state_from_hwnd(hwnd) {
-                            if nmhdr.hwndFrom == state.scintilla_hwnd {
-                                let bound = state.editor.send(SCI_GETDOCPOINTER, 0, 0);
-                                let owner = (bound != 0)
-                                    .then(|| {
-                                        state
-                                            .shell
-                                            .tabs
-                                            .iter()
-                                            .position(|t| t.scintilla_doc == bound)
-                                    })
-                                    .flatten();
-                                (owner.or(state.shell.active_tab), state.tab_hwnd)
-                            } else {
-                                (None, state.tab_hwnd)
-                            }
-                        } else {
-                            (None, HWND::default())
-                        };
+                        let active = state_from_hwnd(hwnd).and_then(|state| {
+                            let pane = state.pane_of_view(nmhdr.hwndFrom)?;
+                            let bound = state.view(pane)?.send(SCI_GETDOCPOINTER, 0, 0);
+                            let owner = (bound != 0)
+                                .then(|| {
+                                    state
+                                        .shell
+                                        .tabs
+                                        .iter()
+                                        .position(|t| t.scintilla_doc == bound)
+                                })
+                                .flatten();
+                            owner.or_else(|| state.shell.front_of(pane))
+                        });
                         if let Some(idx) = active {
                             if let Some(state) = state_from_hwnd(hwnd) {
                                 if let Some(tab) = state.shell.tabs.get(idx) {
@@ -29938,36 +29927,44 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     let unsaved = dirty || state.shell.is_unsaved_restore(id);
                                     state.shell.tabs[idx].dirty = unsaved;
                                 }
+                                state.invalidate_tab(idx);
                             }
-                            invalidate_tab(tab_hwnd, idx);
                         }
                     } else if nmhdr.code == SCN_UPDATEUI {
                         // SCN_UPDATEUI fires on caret movement,
                         // selection change, scrolling, and most
                         // other UI-relevant Scintilla state
-                        // shifts. Scoping the source filter to
-                        // our Scintilla view keeps a future
-                        // sibling editor (Phase 5 split-view)
-                        // from cross-talking into our status
-                        // bar. The dynamic parts are cheap (a
+                        // shifts. The brace highlight is each view's
+                        // own; the status bar, the toolbar and the
+                        // Document Map are the view in front's. The
+                        // dynamic parts are cheap (a
                         // handful of direct-call queries plus
                         // three SB_SETTEXTW writes), well below
                         // the per-keystroke budget in
                         // DESIGN.md §8.
-                        let owns_source = if let Some(state) = state_from_hwnd(hwnd) {
-                            nmhdr.hwndFrom == state.scintilla_hwnd
-                        } else {
-                            false
-                        };
-                        if owns_source {
+                        let source = state_from_hwnd(hwnd).and_then(|state| {
+                            let pane = state.pane_of_view(nmhdr.hwndFrom)?;
+                            Some((state.view(pane)?, pane == state.shell.front_pane()))
+                        });
+                        if let Some((view, in_front)) = source {
                             // Read the `updated` flags out of the
                             // notification before any
                             // `state_from_hwnd` re-borrow — same
                             // pattern as the SCN_MODIFIED arm.
                             let sci = &*(lparam.0 as *const SCNotification);
                             let updated = sci.updated;
-                            if let Some(state) = state_from_hwnd(hwnd) {
-                                refresh_status_dynamic_parts(state.status_hwnd, &state.editor);
+                            // Brace-match highlight — repaint
+                            // whenever the selection moved OR the
+                            // document content changed (typing past
+                            // a highlighted pair leaves stale
+                            // highlight otherwise). Ignore pure-
+                            // scroll updates; the caret position
+                            // hasn't changed then.
+                            if (updated & (SC_UPDATE_SELECTION | SC_UPDATE_CONTENT)) != 0 {
+                                update_brace_highlight(&view);
+                            }
+                            if let Some(state) = state_from_hwnd(hwnd).filter(|_| in_front) {
+                                refresh_status_dynamic_parts(state.status_hwnd, &state.editor());
                                 // Sync the toolbar's dynamic state
                                 // (Undo/Redo enabled, view-toggle
                                 // checks). SCN_UPDATEUI fires after
@@ -29976,7 +29973,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 // tab switch, view-toggle setter
                                 // — so this single call covers all
                                 // of those without per-event hooks.
-                                toolbar::refresh_state(state.toolbar_hwnd, &state.editor);
+                                toolbar::refresh_state(state.toolbar_hwnd, &state.editor());
                                 // Vertical scroll moved the visible
                                 // window. Filter on
                                 // `SC_UPDATE_V_SCROLL` so the broad
@@ -29994,27 +29991,19 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                     // `state_from_hwnd` — that
                                     // would materialise an
                                     // overlapping `&mut WindowState`
-                                    // (aliasing UB) since `state` is
-                                    // still live for the
-                                    // `update_brace_highlight` call
-                                    // below.
+                                    // (aliasing UB) while `state` is
+                                    // live.
                                     update_docmap_viewport_indicator(
-                                        state.editor,
+                                        state.editor(),
                                         state.docmap_editor,
                                     );
                                 }
-                                // Brace-match highlight — repaint
-                                // whenever the selection moved OR the
-                                // document content changed (typing past
-                                // a highlighted pair leaves stale
-                                // highlight otherwise). Ignore pure-
-                                // scroll updates; the caret position
-                                // hasn't changed then.
-                                if (updated & (SC_UPDATE_SELECTION | SC_UPDATE_CONTENT)) != 0 {
-                                    update_brace_highlight(&state.editor);
-                                }
                             }
                         }
+                    } else if nmhdr.code == SCN_FOCUSIN {
+                        // A click into the other view, or a plugin that
+                        // gave it the keyboard, brings it to the front.
+                        panes::view_focused(hwnd, nmhdr.hwndFrom);
                     } else if nmhdr.code == NM_DBLCLK && !document_is_notifying() {
                         // Source-filter on the FIF listview so we
                         // don't poach double-clicks meant for the
@@ -32269,8 +32258,12 @@ mod tab_drag_tests {
         );
         let mv = squash(&block_after(&proc, "WM_MOUSEMOVE => {"));
         let find = mv
-            .find("letSome(source_idx)=tab_drag_source_idx(&state.shell.tabs,drag.source_id)else{")
-            .expect("the mousemove no longer finds the grabbed tab by its id");
+            .find(
+                "letSome(source_idx)=tab_drag_source_idx(&state.shell.tabs,drag.source_id)\
+                 .filter(|&i|{state.pane_of_strip(hwnd)==Some(state.shell.tabs[i].pane)})\
+                 else{",
+            )
+            .expect("the mousemove no longer finds the grabbed tab by its id, in its own strip");
         let carry = mv
             .find("carry_tab_toward(&mutstate.shell,source_idx,target_idx)")
             .expect("the mousemove no longer carries the tab it found");
@@ -33104,20 +33097,20 @@ mod plugin_reentry_guards {
     /// headless test here can see.
     #[test]
     fn a_tab_switch_goes_through_the_shells_rule() {
-        let body = code_only(&fn_body(production_src(), "handle_tab_selchange"));
+        let body = code_only(&fn_body(production_src(), "go_to_tab"));
         assert!(
-            body.contains("state.shell.switch_to_tab(new_idx);"),
-            "`handle_tab_selchange` no longer switches through `Shell::switch_to_tab`"
+            body.contains("state.shell.switch_to_tab(idx);"),
+            "`go_to_tab` no longer switches through `Shell::switch_to_tab`"
         );
         assert!(
             !body.contains("active_tab = Some"),
-            "`handle_tab_selchange` moves `active_tab` itself, which announces nothing"
+            "`go_to_tab` moves `active_tab` itself, which announces nothing"
         );
     }
 
     /// Opening a file that is already open is a switch the shell has
     /// already announced, so the two workspace-tree opens must deliver
-    /// only once `handle_tab_selchange` has bound the view. Delivered
+    /// only once `show_active_tab` has bound the view. Delivered
     /// first, a plugin's `NPPN_BUFFERACTIVATED` handler is told about
     /// the new buffer and reads the previous one out of the view. Both
     /// orders compile, so the order is pinned here, and the count
@@ -33139,7 +33132,7 @@ mod plugin_reentry_guards {
             ("context menu Open", ctx.as_str(), "hwnd"),
         ] {
             let fire = format!("fire_queued_notifications({hwnd});");
-            let rebind = format!("handle_tab_selchange({hwnd});");
+            let rebind = format!("show_active_tab({hwnd});");
             assert_eq!(
                 body.matches(&fire).count(),
                 1,
@@ -33229,7 +33222,7 @@ mod plugin_reentry_guards {
         // reload confirmed unasked each compiles and reads naturally.
         let squashed: String = arm.split_whitespace().collect();
         assert!(
-            squashed.contains("letdirty=state.editor.send(SCI_GETMODIFY,0,0)!=0||cached_dirty;"),
+            squashed.contains("letdirty=state.editor().send(SCI_GETMODIFY,0,0)!=0||cached_dirty;"),
             "File → Reload no longer counts what Scintilla knows is modified as unsaved"
         );
         assert!(
@@ -33483,14 +33476,14 @@ mod scratch_replacement_guards {
     /// This is the clause with no runtime symptom on the happy path and
     /// a data-loss one off it: drop it, and a deferred rebind means the
     /// gate measures one buffer and the shell retargets a load onto
-    /// another. `handle_tab_selchange` and `apply_load_result` are the
+    /// another. `show_active_tab` and `apply_load_result` are the
     /// two deferring paths, so the invariant this rests on is not one
     /// the types enforce.
     #[test]
     fn the_measurement_confirms_the_view_is_bound_to_the_tab_it_judges() {
         let body = code_only(&fn_body(production_src(), "active_buffer_is_pristine"));
         assert!(
-            body.contains("state.editor.send(SCI_GETDOCPOINTER, 0, 0) != doc"),
+            body.contains("state.editor().send(SCI_GETDOCPOINTER, 0, 0) != doc"),
             "`active_buffer_is_pristine` no longer compares the bound document \
              against the active tab's; with a deferred rebind outstanding it \
              would measure a different buffer than the shell judges"
@@ -33743,7 +33736,7 @@ mod recycle_bin_guard {
         let asked = at("if!confirmed{returnLRESULT(0);}");
         let looked = at("if!front_is_still(hwnd,asked_id,&path){");
         let cleaned =
-            at("ifstate.shell.front_document_is(doc){state.editor.send(SCI_SETSAVEPOINT,0,0);}");
+            at("ifstate.shell.front_document_is(doc){state.editor().send(SCI_SETSAVEPOINT,0,0);}");
         let closed = at("handle_close_active_tab_with_outcome(hwnd)");
         assert!(asked < looked && looked < cleaned && cleaned < closed);
         // The plugins are told in between, and can move the front as well:
@@ -33993,7 +33986,7 @@ mod drain_freeze_guards {
         assert!(
             squashed[reread..].starts_with(
                 "letstill_dirty=ifletSome(state)=unsafe{state_from_hwnd(hwnd)}{\
-                 state.editor.send(SCI_GETMODIFY,0,0)!=0\
+                 state.editor().send(SCI_GETMODIFY,0,0)!=0\
                  ||state.shell.is_unsaved_restore(prompted_id)\
                  }else{returnCloseOutcome::Aborted;};\
                  ifstill_dirty{returnCloseOutcome::Aborted;}"
@@ -36130,7 +36123,7 @@ mod view_binding_guards {
         let body =
             code_without_strings(&fn_body(production_src(), "handle_close_active_tab_inner"));
         binds_through_the_shell(
-            &block_after(&body, "if let Some(active_idx) = state.shell.active_tab {"),
+            &block_after(&body, "if state.shell.active_tab.is_some() {"),
             "the close",
         );
     }
@@ -36208,7 +36201,7 @@ mod view_binding_guards {
     #[test]
     fn a_tab_switch_binds_through_the_shell() {
         binds_through_the_shell(
-            &code_without_strings(&fn_body(production_src(), "handle_tab_selchange")),
+            &code_without_strings(&fn_body(production_src(), "show_active_tab")),
             "the tab switch",
         );
     }
@@ -36313,7 +36306,7 @@ mod udl_rescan_guards {
             "the re-show no longer arms `PluginCallGuard`"
         );
         let shown_split = at("let (shell, mut ui) = state.split();");
-        let reapply = at("shell.reapply_active_lang(&mut ui);");
+        let reapply = at("shell.reapply_shown_langs(&mut ui);");
         assert!(
             guard < reapply,
             "the re-lex runs unguarded; each SCI_SETSTYLING re-enters the window \
@@ -38602,7 +38595,7 @@ mod eol_conversion_guards {
             .expect("a row no longer converts through Shell::convert_active_eol");
         assert!(split < convert, "the conversion runs before the split");
         let repaint = arm
-            .find("invalidate_tab(tab_hwnd,idx);")
+            .find("state.invalidate_tab(idx);")
             .expect("a row no longer repaints its tab's glyph");
         assert!(
             convert < repaint,
@@ -38642,10 +38635,11 @@ mod plugin_scintilla_tests {
     use super::plugin_reentry_guards::{code_without_strings, fn_body, production_src};
     use super::view_position_tests::scintilla;
     use super::{
-        capture_editor, configure_editor_view, make_plugin_scintilla, EditorHandle, UiPlatform,
-        Win32Ui, HMENU, SCI_GETDOCPOINTER, SCI_GETINDENTATIONGUIDES, SCI_GETVIEWEOL, SCI_GETVIEWWS,
-        SCI_GETWRAPMODE, SCI_SETINDENTATIONGUIDES, SCI_SETVIEWEOL, SCI_SETVIEWWS, SCI_SETWRAPMODE,
-        SCI_SETZOOM, SC_IV_LOOKBOTH,
+        capture_editor, configure_editor_view, make_plugin_scintilla, EditorHandle, Pane,
+        UiPlatform, Win32Ui, HMENU, SCI_CREATEDOCUMENT, SCI_GETDOCPOINTER,
+        SCI_GETINDENTATIONGUIDES, SCI_GETVIEWEOL, SCI_GETVIEWWS, SCI_GETWRAPMODE,
+        SCI_RELEASEDOCUMENT, SCI_SETDOCPOINTER, SCI_SETINDENTATIONGUIDES, SCI_SETVIEWEOL,
+        SCI_SETVIEWWS, SCI_SETWRAPMODE, SCI_SETZOOM, SC_DOCUMENTOPTION_DEFAULT, SC_IV_LOOKBOTH,
     };
 
     /// A top-level window that is never shown, destroyed when it drops
@@ -38713,7 +38707,8 @@ mod plugin_scintilla_tests {
     fn ui_over(editor: EditorHandle, second_view: Option<EditorHandle>) -> Win32Ui {
         Win32Ui {
             status_hwnd: HWND::default(),
-            tab_hwnd: HWND::default(),
+            strips: [HWND::default(); 2],
+            tabbar_hidden: core::ptr::null_mut(),
             toolbar_hwnd: HWND::default(),
             main_menu: HMENU::default(),
             accel_handle: core::ptr::null_mut(),
@@ -38722,13 +38717,15 @@ mod plugin_scintilla_tests {
             dock_layout: core::ptr::null_mut(),
             dock_dirty: core::ptr::null_mut(),
             udl_registry: core::ptr::null(),
-            editor,
+            main_editor: editor,
             second_view,
+            editor,
+            pane: Pane::Main,
             docmap_editor: editor,
         }
     }
 
-    /// The hidden second view is set up as the main one is, takes over its
+    /// The second view is set up as the main one is, takes over its
     /// View-menu settings and keeps a zoom of its own, as Notepad++'s does
     /// (measured).
     #[test]
@@ -38762,11 +38759,11 @@ mod plugin_scintilla_tests {
         assert_eq!(second.send(codepp_scintilla_sys::SCI_GETZOOM, 0, 0), 0);
     }
 
-    /// Styles and the vertical edge reach both views; `swap_views` makes
-    /// the other methods act on the second and then on the main one again,
-    /// and answers that there is none before it is made.
+    /// Styles and the vertical edge reach both views; `use_pane` makes the
+    /// other methods act on the view asked for, and answers that there is no
+    /// second one before it is made.
     #[test]
-    fn the_second_view_is_styled_with_the_main_one_and_swapped_for_it() {
+    fn the_second_view_is_styled_with_the_main_one_and_used_in_its_place() {
         register_scintilla();
         let top = top();
         let (main, second) = two_views(&top);
@@ -38805,10 +38802,22 @@ mod plugin_scintilla_tests {
             second.send(SCI_GETDOCPOINTER, 0, 0),
         );
         assert_ne!(main_doc, second_doc);
-        assert!(ui.swap_views());
-        assert_eq!(ui.bound_doc(), second_doc);
-        assert!(ui.swap_views());
-        assert_eq!(ui.bound_doc(), main_doc);
+        for (pane, doc) in [(Pane::Second, second_doc), (Pane::Main, main_doc)] {
+            assert!(ui.use_pane(pane));
+            assert_eq!((ui.pane(), ui.bound_doc()), (pane, doc));
+        }
+
+        // Given an empty document of its own, the second lets go of the one
+        // it had and the main one keeps its own.
+        let held = main.send(SCI_CREATEDOCUMENT, 0, SC_DOCUMENTOPTION_DEFAULT);
+        assert!(ui.use_pane(Pane::Second));
+        second.send(SCI_SETDOCPOINTER, 0, held);
+        ui.bind_empty_doc();
+        assert_ne!(ui.bound_doc(), held);
+        assert_eq!(second.send(SCI_GETLENGTH, 0, 0), 0);
+        assert_eq!(main.send(SCI_GETDOCPOINTER, 0, 0), main_doc);
+        main.send(SCI_RELEASEDOCUMENT, 0, held);
+        assert!(ui.use_pane(Pane::Main));
 
         // Both are the host's own, which a plugin cannot dock; the second's
         // handle is one it holds.
@@ -38822,13 +38831,13 @@ mod plugin_scintilla_tests {
             top.0,
             HWND(second.hwnd())
         ));
-        assert!(!alone.swap_views());
-        assert_eq!(alone.bound_doc(), main_doc);
+        assert!(!alone.use_pane(Pane::Second));
+        assert_eq!((alone.pane(), alone.bound_doc()), (Pane::Main, main_doc));
     }
 
     /// A plugin is handed the second view, made once there is a plugin to
-    /// load and not before, so a session that loads none does without it;
-    /// and the view follows every change of a setting the two share.
+    /// load or a tab to move to it and not before, so a session with
+    /// neither does without it; and the view follows every change of a setting the two share.
     #[test]
     fn the_second_view_is_made_for_the_first_plugin_and_follows_the_main_one() {
         let squashed = |text: &str| -> String {
@@ -38849,12 +38858,11 @@ mod plugin_scintilla_tests {
             pending < data,
             "the second view is made with no plugin to load"
         );
-        for (call, times) in [
-            ("plugin_npp_data(hwnd)", 1),
-            ("ensure_second_view(hwnd)", 1),
-        ] {
-            assert_eq!(src.matches(call).count(), times, "`{call}` elsewhere");
+        let panes = squashed(crate::panes::tests::production_src());
+        for call in ["plugin_npp_data(hwnd)", "ensure_second_view(hwnd)"] {
+            assert_eq!(src.matches(call).count(), 1, "`{call}` elsewhere");
         }
+        assert_eq!(panes.matches("ensure_second_view(hwnd)").count(), 1);
         // Made once, set up and styled as the main view is, with the window
         // procedure declining for as long as the state is held.
         let made = squashed(&fn_body(production_src(), "ensure_second_view"));
@@ -38862,23 +38870,26 @@ mod plugin_scintilla_tests {
         for step in [
             "ifletSome(view)=made{returnview.hwnd();}",
             "HostPlumbing::enter();",
+            "panes::create_second_chrome(hwnd)",
             "configure_editor_view(&view);",
             "PluginCallGuard::enter);",
             "state.second_view=Some(view);",
-            "state.second_view_follows();",
+            "state.strip_mut(Pane::Second).hwnd,state.view_splitter_hwnd)=chrome;",
+            "state.other_view_follows();",
             "new_view.apply_default_style(&shell.styles);",
             "shell.apply_vertical_edge(&mutnew_view);",
-            "shell.reapply_second_view_lang(&mutui);",
+            "shell.reapply_other_view_lang(&mutui);",
         ] {
             at += made[at..]
                 .find(step)
                 .unwrap_or_else(|| panic!("`{step}` is gone or out of order"));
         }
         assert!(
-            squashed(&fn_body(production_src(), "second_view_follows")).contains(
-                "ifletSome(view)=self.second_view{view.mirror_view_settings(&self.editor);}"
+            squashed(&fn_body(production_src(), "other_view_follows")).contains(
+                "self.view(self.shell.front_pane().other()){\
+                 view.mirror_view_settings(&self.editor());}"
             ),
-            "the second view no longer follows"
+            "the other view no longer follows"
         );
         assert!(
             squashed(&fn_body(production_src(), "plugin_npp_data"))
@@ -38887,9 +38898,9 @@ mod plugin_scintilla_tests {
         );
         assert_eq!(
             src.matches("state.shell.set_view_settings(view);").count(),
-            src.matches("state.shell.set_view_settings(view);state.second_view_follows();")
+            src.matches("state.shell.set_view_settings(view);state.other_view_follows();")
                 .count(),
-            "a View setting changes without the second view following"
+            "a View setting changes without the other view following"
         );
     }
 
@@ -39022,7 +39033,7 @@ mod plugin_scintilla_tests {
                 src,
                 "create_plugin_scintilla"
             ))),
-            "{letmain_hwnd=unsafe{GetParent(self.tab_hwnd)}.unwrap_or_default();\
+            "{letmain_hwnd=unsafe{GetParent(self.strips[0])}.unwrap_or_default();\
              make_plugin_scintilla(parent,main_hwnd)}",
             "`create_plugin_scintilla` no longer hands the parent and the main window on as they are"
         );

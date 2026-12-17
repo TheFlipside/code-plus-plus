@@ -220,6 +220,7 @@ fn carry_out(command: &HostCommand) {
         H::ProjectPage => with_window(|w| menu::open_uri(w, menu::HELP_PROJECT_URL)),
         H::Community => with_window(|w| menu::open_uri(w, menu::HELP_COMMUNITY_URL)),
         H::Tab(command) => tab_command(*command),
+        H::FocusOtherView => crate::panes::focus_other_view(),
         // Their menu items are greyed on this backend: the editor for a
         // User Defined Language is Win32's, and a package manager updates
         // Code++ here.

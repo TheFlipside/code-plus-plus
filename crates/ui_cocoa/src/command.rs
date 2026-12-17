@@ -255,6 +255,7 @@ fn carry_out(command: &HostCommand) {
                 crate::updater::check_now();
             }
         }
+        H::FocusOtherView => crate::panes::focus_other_view(),
         H::Tab(command) => tab_command(*command),
         // This backend has no such command, or a greyed menu item for it.
         H::LoadSession

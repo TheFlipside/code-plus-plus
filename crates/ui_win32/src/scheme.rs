@@ -509,7 +509,7 @@ mod guards {
             hc.contains("dark_chrome::apply(hwnd,scheme::current());"),
             "{hc}"
         );
-        // The only callers of `register`: `run`'s list, the hidden second
+        // The only callers of `register`: `run`'s list, the second
         // view, and the dock groups, which are the host's own windows.
         let docks = squashed(include_str!("dock_panels.rs"));
         let docks = docks.split("#[cfg(test)]").next().unwrap_or(&docks);

@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::panes::pane_range;
 use crate::{close_multi_enabled, slot_behind_pinned_tabs, untitled_name, CloseMultiKind, Shell};
 
 /// One of the five colors a tab can be given from its context menu. The
@@ -36,6 +37,10 @@ pub enum TabColor {
 /// The bar a tab without a color shows when it is the active tab: Material
 /// orange 400, as `0xRRGGBB`. The default every backend paints.
 pub const DEFAULT_TAB_BAR_RGB: u32 = 0x00FF_A726;
+
+/// The bar over the tab that the view *not* in front shows, whatever its
+/// color: grey, as `0xRRGGBB`.
+pub const OTHER_VIEW_TAB_BAR_RGB: u32 = 0x00A8_A8A8;
 
 /// How much of a color goes into the background tint of an inactive tab
 /// that has it, out of 100; the rest is white.
@@ -170,7 +175,8 @@ pub enum TabCommand {
     MoveToStart,
     /// Move the tab to the end of the strip, or of the pinned tabs.
     MoveToEnd,
-    /// Not implemented yet: always greyed.
+    /// Move the tab to the other editor view, which is shown for it
+    /// ([`Shell::move_to_other_pane`]).
     MoveToOtherView,
     /// Not implemented yet: always greyed.
     CloneToOtherView,
@@ -317,25 +323,17 @@ pub fn spawn_new_instance(path: &Path) -> std::io::Result<()> {
 }
 
 /// Where the tab at `idx` goes for Move to Start (`end` false) or Move to
-/// End, as an index in the strip with the tab taken out: the edge of the
-/// pinned tabs for a pinned tab, and of the unpinned ones for the others,
-/// so the pinned-before-unpinned rule holds.
+/// End, as an index in the list with the tab taken out: in its own view's
+/// strip, the edge of the pinned tabs for a pinned tab, and of the unpinned
+/// ones for the others, so the pinned-before-unpinned rule holds.
 pub(crate) fn edge_slot(tabs: &[crate::Tab], idx: usize, end: bool) -> usize {
-    if tabs[idx].pinned {
-        if end {
-            // Behind the last pinned tab, counted with this one taken out.
-            tabs.iter()
-                .enumerate()
-                .rev()
-                .find(|&(i, t)| i != idx && t.pinned)
-                .map_or(0, |(i, _)| if i > idx { i } else { i + 1 })
-        } else {
-            0
-        }
-    } else if end {
-        tabs.len() - 1
-    } else {
-        slot_behind_pinned_tabs(tabs, idx)
+    let strip = pane_range(tabs, tabs[idx].pane);
+    match (tabs[idx].pinned, end) {
+        (true, false) => strip.start,
+        (false, true) => strip.end - 1,
+        // The last pinned tab's far side: where a pinned tab ends up at the
+        // end of its block, and an unpinned one at the start of its own.
+        (true, true) | (false, false) => slot_behind_pinned_tabs(tabs, idx),
     }
 }
 
@@ -450,7 +448,11 @@ impl Shell {
                 items: move_doc,
             },
             TabMenuItem::Separator,
-            cmd("Move to Other View", C::MoveToOtherView, false),
+            cmd(
+                "Move to Other View",
+                C::MoveToOtherView,
+                self.can_move_to_other_pane(),
+            ),
             cmd("Clone to Other View", C::CloneToOtherView, false),
             cmd("Move to New Instance", C::MoveToNewInstance, new_instance),
             cmd("Open in New Instance", C::OpenInNewInstance, new_instance),

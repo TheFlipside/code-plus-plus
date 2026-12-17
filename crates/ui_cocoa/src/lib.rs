@@ -49,6 +49,7 @@ mod docmap;
 mod dropview;
 mod fif;
 mod menu;
+mod panes;
 mod platform;
 mod plugin;
 mod preferences;
@@ -84,7 +85,7 @@ use codepp_core::session::WindowGeometry;
 use codepp_editor::EditorHandle;
 use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_scintilla_sys::scintilla_cocoa_new;
-use codepp_shell::{PendingDialog, SessionRestoreEntry, Shell, UiPlatform};
+use codepp_shell::{Pane, PendingDialog, SessionRestoreEntry, Shell, UiPlatform};
 use dispatch2::DispatchQueue;
 
 use objc2::rc::Retained;
@@ -102,7 +103,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSUR
 use crate::menu::Actions;
 use crate::state::{install, uninstall, with_state, CocoaUiState};
 use crate::status::{StatusBar, STATUS_BAR_HEIGHT};
-use crate::tabs::{TabStrip, TAB_STRIP_HEIGHT};
+use crate::tabs::TabStrip;
 use crate::toolbar::{Toolbar, TOOLBAR_HEIGHT};
 
 /// Initial window size, matching the other two backends' defaults.
@@ -114,11 +115,8 @@ const DEFAULT_HEIGHT: f64 = 768.0;
 pub(crate) const AUTOSAVE_INTERVAL_SECS: f64 = 7.0;
 
 thread_local! {
-    /// The buffer the tab strip was last scrolled to show, so an
-    /// ordinary chrome refresh does not undo the overflow arrows. See
-    /// [`refresh_tab_chrome`].
-    static LAST_SCROLLED_TO: Cell<Option<i32>> = const { Cell::new(None) };
-    /// The document the horizontal scroll range was last seeded for, so
+    /// The document each view's horizontal scroll range was last seeded
+    /// for (the main view's, then the second's), so
     /// the seed fires when the view comes to rest on a different buffer
     /// and not on the bookkeeping swaps `Shell::save_all` makes. `0` is
     /// Scintilla's "no document" value and is never a live pointer, so
@@ -159,11 +157,7 @@ thread_local! {
     /// released before allocating, would break the premise above. There
     /// is no drop-in key to switch to if that happens — a real identity
     /// would have to be threaded from the bind itself.
-    static LAST_SEEDED_DOC: Cell<isize> = const { Cell::new(0) };
-    /// Last dirty state pushed into the tab strip, so a notification
-    /// storm only rebuilds it when the marker actually changes. See
-    /// [`on_sci_notify`].
-    static LAST_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_SEEDED_DOC: [Cell<isize>; 2] = const { [const { Cell::new(0) }; 2] };
     /// Nesting depth of active [`DrainFreeze`] guards. Non-zero while a
     /// modal is up and [`drain_shell`] must not run.
     static MODAL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -310,13 +304,8 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), CocoaUiError
     // `WM_NOTIFY` handling. Registered before the window is shown so no
     // early edit is missed.
     //
-    // SAFETY: `sci_ptr` is the live view; `on_sci_notify` matches
-    // `SciNotifyFunc`'s signature and is `extern "C"`, so nothing can
-    // unwind across the boundary from it (it only calls back into
-    // `with_state`, whose failure mode is `None`, not a panic).
-    unsafe {
-        codepp_scintilla_sys::scintilla_cocoa_set_notify_callback(sci_ptr, on_sci_notify, 0);
-    }
+    // SAFETY: `sci_ptr` is the live view.
+    unsafe { connect_view(sci_ptr, Pane::Main) };
 
     // The caret blinks as a layer of its own, so a blink redraws no view
     // content (DESIGN.md §8, "macOS 27.0.1"). The layer is attached once
@@ -422,11 +411,12 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), CocoaUiError
         window: window.clone(),
         sci_view: sci_view.clone(),
         sci_ptr,
-        editor,
+        main_editor: editor,
         second_view: None,
+        columns: views.columns,
+        keyboard_pane: Pane::Main,
         scroll_floor: ScrollFloor::default(),
         status: views.status,
-        tabs: views.tab_strip,
         toolbar: views.toolbar,
         actions: actions.clone(),
         menu,
@@ -697,11 +687,29 @@ pub(crate) fn at_callback_boundary<R>(
     })
 }
 
-/// Scintilla's notification callback.
+/// Have Scintilla tell [`on_sci_notify`] what happens in `view`, the host's
+/// own view `pane`.
+///
+/// # Safety
+///
+/// `view` must be a live `ScintillaView`.
+pub(crate) unsafe fn connect_view(view: *mut std::ffi::c_void, pane: Pane) {
+    // The number the callback is handed back is the view's, as plugins
+    // number the views.
+    let number = pane.npp_view() as isize;
+    // SAFETY: the caller's live view; `on_sci_notify` matches
+    // `SciNotifyFunc` and cannot unwind out of it.
+    unsafe {
+        codepp_scintilla_sys::scintilla_cocoa_set_notify_callback(view, on_sci_notify, number);
+    }
+}
+
+/// Scintilla's notification callback, for both of the host's own views.
 ///
 /// The Cocoa counterpart of GTK's `sci-notify` handler and Win32's
-/// `WM_NOTIFY` arm. Registered once in [`run`], for the host's own view —
-/// the views made for plugins have `plugin::on_plugin_sci_notify` — see
+/// `WM_NOTIFY` arm. Registered by [`connect_view`], whose number says which
+/// view notified — the views made for plugins have
+/// `plugin::on_plugin_sci_notify` — see
 /// `scintilla_cocoa_set_notify_callback` for why the entry point it goes
 /// through is the deprecated one.
 ///
@@ -717,8 +725,10 @@ pub(crate) fn at_callback_boundary<R>(
 ///   * `SCN_SAVEPOINTLEFT` / `SCN_SAVEPOINTREACHED` are the dirty
 ///     transitions. They are *edges*, not per-keystroke, so rebuilding
 ///     the strip there is cheap — but the strip is also rebuilt from
-///     `SCN_UPDATEUI` when the cached marker disagrees with reality,
-///     guarded by `LAST_DIRTY` so the common case is one `Cell` read.
+///     `SCN_UPDATEUI` when the cached marker disagrees with reality
+///     ([`refresh_shown_dirty`]), which the common case finds it does not.
+///   * `SCN_FOCUSIN` brings the view to the front, if the other is there
+///     ([`panes::view_focused`]).
 ///
 /// Deliberately does **not** call `drain_shell`: that is the worker-wake
 /// path, and running it per keystroke would poll channels thousands of
@@ -747,13 +757,17 @@ pub(crate) fn at_callback_boundary<R>(
 /// `SCNotification*` when `message` is
 /// [`codepp_scintilla_sys::COCOA_WM_NOTIFY`], live for the
 /// duration of this synchronous call and owned by Scintilla.
-unsafe extern "C" fn on_sci_notify(_windowid: isize, message: u32, _wparam: usize, lparam: usize) {
+unsafe extern "C" fn on_sci_notify(number: isize, message: u32, _wparam: usize, lparam: usize) {
     // Plain `extern "C"`, so an escaping panic is undefined behaviour
     // rather than merely unwise. See [`at_callback_boundary`].
     at_callback_boundary("SCN_notify", (), || {
         // SAFETY: unchanged from the enclosing signature's contract —
         // `lparam` is the live `SCNotification` Scintilla passed.
-        unsafe { on_sci_notify_inner(message, lparam) }
+        let pane = i32::try_from(number)
+            .ok()
+            .and_then(Pane::from_npp_view)
+            .unwrap_or(Pane::Main);
+        unsafe { on_sci_notify_inner(pane, message, lparam) }
     });
 }
 
@@ -763,7 +777,7 @@ unsafe extern "C" fn on_sci_notify(_windowid: isize, message: u32, _wparam: usiz
 ///
 /// `lparam` must be a live `SCNotification*` for the duration of the
 /// call, which is what Scintilla passes for `WM_NOTIFY`.
-unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
+unsafe fn on_sci_notify_inner(pane: Pane, message: u32, lparam: usize) {
     if message != codepp_scintilla_sys::COCOA_WM_NOTIFY || lparam == 0 {
         return;
     }
@@ -780,7 +794,7 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
     unsafe {
         plugin::relay_sci_notification(
             lparam as *const codepp_plugin_host::SCNotification,
-            &plugin::VALID_SCI,
+            plugin::view_slot(pane),
         );
     }
 
@@ -809,12 +823,18 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
             // The caret follows a move or a scroll. Not on `SCN_MODIFIED`,
             // which arrives inside the edit; the paint that follows it
             // syncs again.
-            if code == codepp_scintilla_sys::SCN_UPDATEUI {
+            if code == codepp_scintilla_sys::SCN_UPDATEUI && pane == Pane::Main {
                 caret::sync();
             }
-            with_state(|st| {
-                let (_, ui) = st.split();
-                ui.refresh_dynamic_status();
+            // The status bar and the Document Map follow the view in front
+            // only.
+            let in_front = with_state(|st| {
+                let in_front = pane == st.shell.front_pane();
+                if in_front {
+                    let (_, ui) = st.split();
+                    ui.refresh_dynamic_status();
+                }
+                in_front
             });
             // The Document Map's orange box tracks the viewport, so it
             // moves on a scroll (`SCN_UPDATEUI`) and its extent changes
@@ -828,15 +848,13 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
             // making one of the two conditional on the other — trades a
             // handful of direct-calls for a way to miss a refresh, which
             // is the failure this backend keeps having to fix.
-            docmap::refresh();
-            // Cheap guard: only touch the strip when the dirty marker
+            if in_front == Some(true) {
+                docmap::refresh();
+            }
+            // Cheap guard: only touch the strip when a dirty marker
             // would actually change. Without this, every caret move
             // would rebuild every tab button.
-            let Some(live) = active_dirty() else {
-                return;
-            };
-            if LAST_DIRTY.with(std::cell::Cell::get) != live {
-                LAST_DIRTY.with(|c| c.set(live));
+            if refresh_shown_dirty() {
                 refresh_tab_chrome();
             }
         }
@@ -861,17 +879,17 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
             // violation; treat it as nothing to style rather than
             // wrapping it into a huge range.
             if let Ok(target) = usize::try_from(position) {
-                udl::on_style_needed(target);
+                udl::on_style_needed(pane, target);
             }
         }
-        codepp_scintilla_sys::SCN_FOCUSIN => caret::focus_in(),
-        codepp_scintilla_sys::SCN_FOCUSOUT => caret::sync(),
-        codepp_scintilla_sys::SCN_SAVEPOINTLEFT => {
-            LAST_DIRTY.with(|c| c.set(true));
-            refresh_tab_chrome();
+        codepp_scintilla_sys::SCN_FOCUSIN => {
+            if pane == Pane::Main {
+                caret::focus_in();
+            }
+            panes::view_focused(pane);
         }
-        codepp_scintilla_sys::SCN_SAVEPOINTREACHED => {
-            LAST_DIRTY.with(|c| c.set(false));
+        codepp_scintilla_sys::SCN_FOCUSOUT if pane == Pane::Main => caret::sync(),
+        codepp_scintilla_sys::SCN_SAVEPOINTLEFT | codepp_scintilla_sys::SCN_SAVEPOINTREACHED => {
             refresh_tab_chrome();
         }
         // Width tracking recomputes `scrollWidth` during layout, so the
@@ -886,22 +904,19 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
             // closes any keystroke intervals waiting on this paint; see
             // `install_key_probe`, which opens them.
             //
-            // No `hwndFrom`-style filter, unlike Win32 — and since m4c
-            // that is a property of the *registration* rather than of
-            // the backend. There are two Scintilla views now (the editor
-            // and the Document Map's miniature), but only the editor has
-            // a notification callback installed, so nothing else can
-            // reach here. Registering one on the miniature would let a
-            // map repaint close the editor's pending keystroke interval
-            // and fabricate a cold-start figure; if a future milestone
-            // needs miniature notifications, the filter has to land in
-            // the same change. Same obligation for the plugin host's
-            // `create_plugin_scintilla`.
+            // The main view's paints only: that is the view the key
+            // probe watches. Besides the two editor views nothing can
+            // reach here, since only they have this callback installed:
+            // the Document Map's miniature has none, and the views made
+            // for plugins have another.
             //
             // Before the layout repair below, which takes a `with_state`
             // borrow: the mark is a plain timestamp and must not be
             // hostage to a re-entrant decline.
-            if let Some(p) = PERF.with(|p| p.borrow().clone()) {
+            if let Some(p) = PERF
+                .with(|p| p.borrow().clone())
+                .filter(|_| pane == Pane::Main)
+            {
                 p.mark_first_draw();
                 p.painted();
             }
@@ -910,8 +925,13 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
             updater::after_paint();
             // After a resize, a zoom or a margin change, which reach the
             // caret's place only through a paint. No borrow taken.
-            caret::sync();
+            if pane == Pane::Main {
+                caret::sync();
+            }
             with_state(|st| {
+                let Some((view, editor, floor)) = st.sci_view_of(pane) else {
+                    return;
+                };
                 // Repair first, measure second. `clamp_scroll_width_to_viewport`
                 // reads the clip's width, and on a paint that follows a
                 // re-tile that width is the wrong, scroller-covering one —
@@ -920,21 +940,20 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
                 // The views made for plugins keep the same order
                 // (`plugin::forward_plugin_sci_notify`).
                 if let Some(mtm) = MainThreadMarker::new() {
-                    enforce_scroller_layout(&st.sci_view, mtm);
+                    enforce_scroller_layout(view, mtm);
                 }
-                clamp_scroll_width_to_viewport(&st.editor, &st.sci_view, &st.scroll_floor);
+                clamp_scroll_width_to_viewport(&editor, view, floor);
                 // A tab's top partway into a wrapped line waits for the
                 // paint that wraps it. A paint made inside a borrow, where
                 // this is declined, leaves it to the next paint.
-                st.editor.settle_wrapped_top();
+                editor.settle_wrapped_top();
                 // The line-number margin is as wide as the numbers on
                 // screen: a scroll, an edit, a fold, a resize or a zoom
                 // can change them, and each ends in a paint. Five direct
                 // calls when nothing changed. Declined with the rest of
                 // this closure for a paint made inside a borrow, which
                 // leaves the fit to the next paint.
-                st.editor
-                    .fit_line_number_width(platform::LINE_NUMBER_MARGIN);
+                editor.fit_line_number_width(platform::LINE_NUMBER_MARGIN);
             });
         }
         _ => {}
@@ -953,7 +972,7 @@ unsafe fn on_sci_notify_inner(message: u32, lparam: usize) {
 /// lifetime-free `EditorHandle` it returns sound.
 ///
 /// **Deliberately no notification callback is registered for it.** That
-/// keeps `on_sci_notify` a single-view path: its `SCN_PAINTED` arm closes
+/// keeps `on_sci_notify` the editor views' own path: its `SCN_PAINTED` arm closes
 /// the cold-start mark and any pending keystroke interval, and a
 /// miniature repaint must not be able to close either.
 fn create_map_miniature() -> Result<(Retained<NSView>, EditorHandle), CocoaUiError> {
@@ -981,7 +1000,7 @@ fn create_map_miniature() -> Result<(Retained<NSView>, EditorHandle), CocoaUiErr
 /// window state.
 struct ContentViews {
     status: StatusBar,
-    tab_strip: TabStrip,
+    columns: panes::Columns,
     toolbar: Toolbar,
     fif_dock: fif::FifDock,
     docmap: docmap::DocMapPanel,
@@ -997,7 +1016,7 @@ struct ContentViews {
 fn build_content(
     window: &NSWindow,
     content_rect: NSRect,
-    sci_view: &NSView,
+    sci_view: &Retained<NSView>,
     map_view: Retained<NSView>,
     map_editor: EditorHandle,
     actions: &Retained<Actions>,
@@ -1014,7 +1033,6 @@ fn build_content(
     // views, not windows.
     let content = dropview::ContentView::new(content_rect, mtm);
     let status = StatusBar::new(DEFAULT_WIDTH, mtm);
-    let tab_strip = TabStrip::new(DEFAULT_WIDTH, mtm);
     let toolbar = Toolbar::new(DEFAULT_WIDTH, actions, mtm);
     // Starts hidden and contributes no height until a search opens it.
     let fif_dock = fif::FifDock::new(DEFAULT_WIDTH, actions, mtm);
@@ -1038,36 +1056,24 @@ fn build_content(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
 
-    // The editor cell: tab strip over the editor over the FIF dock. This
-    // is the one view the dock area carves the side bands around, placed
-    // at `DockFrame::editor` on every layout pass and never reparented —
-    // so the Scintilla view inside it is never reparented either. An
-    // ordinary unflipped view: its children keep their own
-    // springs-and-struts in the cell's coordinates.
+    // The editor cell: the two views' columns, each a tab strip over its
+    // editor, over the FIF dock. This is the one view the dock area carves
+    // the side bands around, placed at `DockFrame::editor` on every layout
+    // pass and never reparented — so the Scintilla views inside it are
+    // never reparented either. An ordinary unflipped view: its children
+    // keep their own springs-and-struts in the cell's coordinates.
     let editor_cell = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(DEFAULT_WIDTH, area_h)),
     );
-    let editor_height = area_h - TAB_STRIP_HEIGHT;
-    sci_view.setFrame(NSRect::new(
-        NSPoint::new(0.0, 0.0),
-        NSSize::new(DEFAULT_WIDTH, editor_height),
+    let columns = panes::Columns::new(panes::Column::new(
+        TabStrip::new(Pane::Main, DEFAULT_WIDTH, mtm),
+        sci_view,
+        editor_cell.bounds(),
+        mtm,
     ));
-    sci_view.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    // The strip sits at the top of the cell and stays there as the cell
-    // grows: width-sizable, with the flexible gap below it.
-    tab_strip.container.setFrame(NSRect::new(
-        NSPoint::new(0.0, editor_height),
-        NSSize::new(DEFAULT_WIDTH, TAB_STRIP_HEIGHT),
-    ));
-    tab_strip.container.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
-    );
-    editor_cell.addSubview(sci_view);
+    editor_cell.addSubview(&columns.main.view);
     editor_cell.addSubview(&fif_dock.container);
-    editor_cell.addSubview(&tab_strip.container);
     dock_area.addSubview(&editor_cell);
 
     // The toolbar is the topmost strip, above the tabs — Notepad++'s
@@ -1109,7 +1115,7 @@ fn build_content(
 
     ContentViews {
         status,
-        tab_strip,
+        columns,
         toolbar,
         fif_dock,
         docmap,
@@ -1472,7 +1478,7 @@ pub(crate) fn activate_main_window() {
 /// held. The incoming side notifies too (`SCN_FOCUSIN`), and its
 /// handler needs the state.
 pub(crate) fn focus_editor() {
-    if let Some(editor) = with_state(|st| st.editor) {
+    if let Some(editor) = with_state(|st| st.editor()) {
         editor.send(codepp_scintilla_sys::SCI_GRABFOCUS, 0, 0);
     }
 }
@@ -2275,7 +2281,7 @@ fn refresh_title() {
 /// `DirtyPoll::Unavailable` exists to preserve.
 fn active_dirty() -> Option<bool> {
     with_state(|st| {
-        let modified = st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
+        let modified = st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
         // Read the id out before any mutable borrow: `is_unsaved_restore`
         // takes `&self`.
         let restored = st
@@ -2287,42 +2293,44 @@ fn active_dirty() -> Option<bool> {
     })
 }
 
-/// Write the currently-bound document's dirty state onto the tab that
-/// owns it.
+/// Write the dirty state of the document each view shows onto the tab that
+/// owns it, as [`active_dirty`] computes it. Returns whether any marker
+/// changed.
 ///
-/// **Ordering is the whole contract: this must run while `active_tab`
-/// still names the tab whose document is bound.** It reads the modify
-/// bit of whatever document the single Scintilla view currently holds
-/// and attributes it to whatever tab is currently active, so running it
-/// after a switch records the *outgoing* buffer's dirtiness against the
-/// *incoming* tab. Hence [`switch_to`] calls it before the shell moves
-/// `active_tab`, not after.
-///
-/// Only the active tab is touched, because it is the only one whose
-/// document is bound to the view. Inactive tabs keep the value captured
-/// on their way out — which is exactly what this exists to make true.
-/// `ui_gtk` has the same function for the same reason; the Cocoa port
-/// was relying on `refresh_tab_chrome` happening to run at the right
-/// moment, which it does not on a tab switch.
-fn capture_active_dirty() {
-    let Some(dirty) = active_dirty() else {
-        // Unreachable state (a re-entrant call). Leave the cached marker
-        // alone rather than writing "clean" from a read that never
-        // happened.
-        return;
-    };
+/// Only the shown tabs are touched: theirs are the documents that are bound
+/// to a view. Every other tab keeps the value captured when it was last
+/// shown. An unreachable state (a re-entrant call) leaves the markers alone
+/// and reads as no change: whoever holds it refreshes the chrome afterwards.
+fn refresh_shown_dirty() -> bool {
     with_state(|st| {
-        if let Some(idx) = st.shell.active_tab {
-            if let Some(tab) = st.shell.tabs.get_mut(idx) {
-                tab.dirty = dirty;
-            }
+        let mut changed = false;
+        for pane in Pane::BOTH {
+            let (Some(view), Some(idx)) = (st.view(pane), st.shell.front_of(pane)) else {
+                continue;
+            };
+            let modified = view.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
+            let dirty = modified || st.shell.is_unsaved_restore(st.shell.tabs[idx].id);
+            let tab = &mut st.shell.tabs[idx];
+            changed |= tab.dirty != dirty;
+            tab.dirty = dirty;
         }
-        // Keep the notification handler's cached edge in step, so a
-        // model-driven refresh (a tab switch, a save) does not leave
-        // `LAST_DIRTY` disagreeing with what was just painted and cause
-        // a redundant rebuild on the next caret move.
-        LAST_DIRTY.with(|c| c.set(dirty));
-    });
+        changed
+    })
+    .unwrap_or(false)
+}
+
+/// Record the shown buffers' dirty state before anything moves the front or
+/// a tab.
+///
+/// **Ordering is the whole contract: this must run while the shell still
+/// names the tabs whose documents are bound.** It reads the modify bit of
+/// whatever document a view currently holds and attributes it to the tab
+/// the shell says that view shows, so running it after a switch records the
+/// *outgoing* buffer's dirtiness against the *incoming* tab. Hence
+/// [`switch_to`] calls it before the shell moves `active_tab`, not after.
+/// `ui_gtk` has the same function for the same reason.
+pub(crate) fn capture_active_dirty() {
+    let _ = refresh_shown_dirty();
 }
 
 /// Resync the tab strip and the window title from the shell.
@@ -2346,12 +2354,12 @@ pub(crate) fn relayout_chrome_bands() {
     });
 }
 
-/// Re-seed the horizontal scroll range when, and only when, the view has
-/// come to rest on a different document.
+/// Re-seed each view's horizontal scroll range when, and only when, the view
+/// has come to rest on a different document.
 ///
 /// **`scrollWidth` belongs to the view, not to the document.** It is a
-/// tracking-mode high-water mark shared by every buffer this one
-/// Scintilla view holds, and it never shrinks on its own — so a document
+/// tracking-mode high-water mark shared by every buffer a view holds, and
+/// it never shrinks on its own — so a document
 /// swapped in behind a file with long lines inherits that file's width
 /// and shows a horizontal scrollbar for content it does not have.
 /// Re-seeding drops it to 1 and lets tracking rediscover it, with the
@@ -2374,14 +2382,17 @@ pub(crate) fn relayout_chrome_bands() {
 /// the one it saw last, and it does nothing.
 fn seed_horizontal_scroll_if_document_changed() {
     with_state(|st| {
-        let doc = st
-            .editor
-            .send(codepp_scintilla_sys::SCI_GETDOCPOINTER, 0, 0);
-        if LAST_SEEDED_DOC.with(|c| c.replace(doc)) == doc {
-            return;
+        for (at, pane) in Pane::BOTH.into_iter().enumerate() {
+            let Some((view, editor, floor)) = st.sci_view_of(pane) else {
+                continue;
+            };
+            let doc = editor.send(codepp_scintilla_sys::SCI_GETDOCPOINTER, 0, 0);
+            if LAST_SEEDED_DOC.with(|docs| docs[at].replace(doc)) == doc {
+                continue;
+            }
+            seed_horizontal_scroll(&editor);
+            clamp_scroll_width_to_viewport(&editor, view, floor);
         }
-        seed_horizontal_scroll(&st.editor);
-        clamp_scroll_width_to_viewport(&st.editor, &st.sci_view, &st.scroll_floor);
     });
 }
 
@@ -2390,7 +2401,7 @@ pub(crate) fn refresh_tab_chrome() {
     // switch, close and File → New, which is exactly the set of moments
     // the bound document can have changed.
     seed_horizontal_scroll_if_document_changed();
-    // Pull the live modified bit into the active tab before painting, so
+    // Pull the live modified bit into each shown tab before painting, so
     // the strip's dirty marker reflects reality. `Tab.dirty` is only
     // ever written by the shell's crash-recovery restore paths, so
     // without this it would not reflect editing at all — the same gap
@@ -2399,38 +2410,31 @@ pub(crate) fn refresh_tab_chrome() {
     // dirty *edges*; this call is what keeps the two in agreement when a
     // model event (a tab switch, a save) repaints outside that path.
     capture_active_dirty();
-    with_state(|st| {
-        let mtm = MainThreadMarker::new();
-        if let Some(mtm) = mtm {
-            let active = st.shell.active_tab;
-            // Before the rebuild, so the strip is laid out at the offset
-            // that shows the active tab. Without it the arrows only solve
-            // half the problem: selecting a scrolled-off tab from the
-            // Window menu, or closing one, would leave the selection
-            // somewhere the user cannot see.
-            //
-            // **Only when the active buffer actually changed.** This runs
-            // on every chrome refresh — a save, a keystroke's dirty edge,
-            // a reorder — and scrolling unconditionally made the arrows
-            // inert: each press moved the offset and the refresh that
-            // followed dragged it straight back to the active tab.
-            // Keyed on `Tab.id` rather than the index so a reorder, which
-            // changes the index without changing the buffer, does not
-            // count as a switch.
-            let active_id = active.and_then(|i| st.shell.tabs.get(i)).map(|t| t.id);
-            if active_id.is_some() && LAST_SCROLLED_TO.with(Cell::get) != active_id {
-                LAST_SCROLLED_TO.with(|c| c.set(active_id));
-                if let Some(index) = active {
-                    st.tabs.scroll_into_view(index, st.shell.tabs.len());
-                }
+    // The views before their strips, which lay their tabs out by the width
+    // they have; and the keyboard last, once the strips are as they will be.
+    let keyboard = panes::sync_views();
+    if let Some(mtm) = MainThreadMarker::new() {
+        with_state(|st| {
+            let front = st.shell.front_pane();
+            for pane in Pane::BOTH {
+                let Some(column) = st.columns.of(pane) else {
+                    continue;
+                };
+                let tabs = &st.shell.tabs[st.shell.pane_tabs(pane)];
+                let shown = st
+                    .shell
+                    .front_of(pane)
+                    .map(|idx| st.shell.place_in_pane(idx));
+                // Before the rebuild, so the strip is laid out at the offset
+                // that shows its tab.
+                column.strip.follow(tabs, shown);
+                column
+                    .strip
+                    .sync(tabs, shown, pane == front, &st.actions, mtm);
             }
-            // Clone the receiver out first: `sync` borrows the tab list
-            // immutably while it reads, and `actions` lives on the same
-            // struct.
-            let actions = st.actions.clone();
-            st.tabs.sync(&st.shell.tabs, active, &actions, mtm);
-        }
-    });
+        });
+    }
+    panes::give_keyboard(keyboard);
     // After the strip, and outside the borrow above: rebinding the
     // miniature takes its own `with_state`. This runs after every drain,
     // open, tab switch, close and File → New — the same set of moments
@@ -2440,12 +2444,12 @@ pub(crate) fn refresh_tab_chrome() {
     refresh_title();
 }
 
-/// Rebind the single Scintilla view to whatever tab is now active.
+/// Bind the view in front to whatever tab is now active.
 ///
 /// The counterpart of `ui_gtk::rebind_active_view`. Every tab switch
 /// goes through here, because switching tabs on this backend means
-/// pointing one view at a different document rather than showing a
-/// different view.
+/// pointing a view at a different document rather than showing a view of
+/// the tab's own.
 pub(crate) fn rebind_active_view() {
     with_state(|st| {
         let (shell, mut ui) = st.split();
@@ -2543,15 +2547,23 @@ fn active_tab_is(id: i32) -> bool {
     with_state(|st| st.shell.active().is_some_and(|t| t.id == id)).unwrap_or(false)
 }
 
-/// Step the tab strip one tab left or right — the overflow arrows.
+/// Step the tab strip of the view plugins number `view` one tab left or
+/// right — the overflow arrows.
 ///
 /// The strip is rebuilt from the model afterwards rather than having its
 /// buttons repositioned, which is the same total-resync approach every
 /// other change to it takes.
-pub(crate) fn scroll_tabs(forward: bool) {
+pub(crate) fn scroll_tabs(forward: bool, view: isize) {
+    let pane = i32::try_from(view)
+        .ok()
+        .and_then(Pane::from_npp_view)
+        .unwrap_or(Pane::Main);
     with_state(|st| {
-        let count = st.shell.tabs.len();
-        st.tabs.scroll_by_one(forward, count);
+        if let Some(column) = st.columns.of(pane) {
+            column
+                .strip
+                .scroll_by_one(forward, st.shell.pane_tabs(pane).len());
+        }
     });
     refresh_tab_chrome();
 }
@@ -2591,8 +2603,8 @@ pub(crate) fn toggle_pin_by_id(id: i32) {
     drain_shell();
 }
 
-/// Move the tab with `id` to position `target` — the drop half of a
-/// tab-strip drag.
+/// Move the tab with `id` to place `target` in its view's strip — the drop
+/// half of a tab-strip drag.
 ///
 /// `Shell::move_tab` enforces the pinned-prefix invariant and declines a
 /// move that would break it. Either outcome ends in the same
@@ -2611,7 +2623,8 @@ pub(crate) fn reorder_tab_by_id(id: i32, target: usize) {
         // The strip derives `target` from a pixel position, so it can
         // point past the last tab when the drag overshoots the strip's
         // right edge.
-        let to = target.min(st.shell.tabs.len().saturating_sub(1));
+        let own = st.shell.pane_tabs(st.shell.tabs[from].pane);
+        let to = (own.start + target).min(own.end.saturating_sub(1));
         if to != from {
             st.shell.move_tab(from, to);
         }
@@ -2728,12 +2741,13 @@ pub(crate) fn refresh_toolbar_toggles() {
     }
 }
 
-/// Put a changed `ViewSettings` on the editor, and on the hidden second
-/// view with it, and keep it for the next session save.
+/// Put a changed `ViewSettings` on both views, which share them as in
+/// Notepad++, and keep it for the next session save.
 fn change_view_settings(st: &mut state::CocoaUiState, view: codepp_core::session::ViewSettings) {
-    apply_view_settings(&st.editor, view);
-    if let Some(second) = &st.second_view {
-        second.editor.mirror_view_settings(&st.editor);
+    let editor = st.editor();
+    apply_view_settings(&editor, view);
+    if let Some(other) = st.view(st.shell.front_pane().other()) {
+        other.mirror_view_settings(&editor);
     }
     st.shell.set_view_settings(view);
 }
@@ -2742,7 +2756,7 @@ fn change_view_settings(st: &mut state::CocoaUiState, view: codepp_core::session
 ///
 /// A straight port of `ui_gtk::apply_view_settings`, including the
 /// `SCI_SETSCROLLWIDTH` reset: the tracking-mode high-water mark is
-/// shared by the single view and never shrinks on its own, so toggling
+/// shared by every tab of a view and never shrinks on its own, so toggling
 /// wrap back off would otherwise leave a phantom horizontal scroll into
 /// empty space. Re-seeded through [`seed_horizontal_scroll`] rather than
 /// sent raw, because on this backend an unpaired reset collapses the
@@ -2794,20 +2808,20 @@ fn apply_view_settings(editor: &EditorHandle, view: codepp_core::session::ViewSe
 pub(crate) fn apply_saved_view_settings() {
     with_state(|st| {
         let view = st.shell.saved_view_settings();
-        apply_view_settings(&st.editor, view);
-        clamp_scroll_width_to_viewport(&st.editor, &st.sci_view, &st.scroll_floor);
+        apply_view_settings(&st.main_editor, view);
+        clamp_scroll_width_to_viewport(&st.main_editor, &st.sci_view, &st.scroll_floor);
     });
     refresh_toolbar_toggles();
 }
 
 /// Send one Scintilla command to the active view.
 fn editor_cmd(message: u32) {
-    with_state(|st| st.editor.send(message, 0, 0));
+    with_state(|st| st.editor().send(message, 0, 0));
 }
 
 /// Reset the zoom level to 100%.
 pub(crate) fn reset_zoom() {
-    with_state(|st| st.editor.send(codepp_scintilla_sys::SCI_SETZOOM, 0, 0));
+    with_state(|st| st.editor().send(codepp_scintilla_sys::SCI_SETZOOM, 0, 0));
 }
 
 /// The active buffer's language id, for the Language menu's radio mark.
@@ -3098,7 +3112,7 @@ fn editor_is_pristine(editor: &codepp_editor::EditorHandle) -> bool {
 fn open_path(path: PathBuf) {
     let outcome = with_state(|st| {
         st.shell
-            .open_file_replacing_scratch(path, editor_is_pristine(&st.editor))
+            .open_file_replacing_scratch(path, editor_is_pristine(&st.editor()))
     });
     if let Some(codepp_shell::OpenFileOutcome::SwitchedToExisting(_)) = outcome {
         rebind_active_view();
@@ -3893,7 +3907,7 @@ fn save_all_announced() -> Vec<(i32, codepp_shell::ShellError)> {
 /// [`drain_shell`] does: while a nested loop holds the [`DrainFreeze`],
 /// whose holder drains when it lets go, and for good once the quit has
 /// begun.
-fn deliver_queued() {
+pub(crate) fn deliver_queued() {
     if DrainFreeze::active() {
         return;
     }
@@ -3944,13 +3958,13 @@ fn confirm_discard_active() -> bool {
         // because a notification can be missed when it arrives inside an
         // outer `with_state` borrow (see `on_sci_notify`). Same OR
         // `ui_gtk::confirm_discard_active` does, for the same reason.
-        let live_dirty = st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
+        let live_dirty = st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
         st.shell.active().map(|t| {
             // Skip the prompt while a load is still in flight (the
             // cached bit is a lazy-populate artifact then, not a real
             // edit), and for an untitled buffer that has been typed into
             // and erased back to empty. Both carried over from GTK.
-            let length = st.editor.send(codepp_scintilla_sys::SCI_GETLENGTH, 0, 0);
+            let length = st.editor().send(codepp_scintilla_sys::SCI_GETLENGTH, 0, 0);
             let worth_prompting = t.pending_load.is_none() && (t.path.is_some() || length > 0);
             (
                 t.id,
@@ -4102,7 +4116,7 @@ pub(crate) fn action_close_tab() -> bool {
         // below. `ClosedTab` hands back the doc pointer precisely so the
         // UI can do this — dropping the tab without
         // `SCI_RELEASEDOCUMENT` leaks the whole buffer for the rest of
-        // the process, because the single view no longer references it
+        // the process, because the view no longer references it
         // and Scintilla refcounts documents.
         let closed_doc = {
             let _freeze = DrainFreeze::new();
@@ -4124,7 +4138,7 @@ pub(crate) fn action_close_tab() -> bool {
             closed = true;
             if doc != 0 {
                 with_state(|st| {
-                    st.editor
+                    st.editor()
                         .send(codepp_scintilla_sys::SCI_RELEASEDOCUMENT, 0, doc);
                 });
             }
@@ -4735,7 +4749,7 @@ mod source_invariants {
             .collect();
         let paint = block_after(&notify, "codepp_scintilla_sys::SCN_PAINTED=>{");
         assert!(
-            paint.contains("st.editor.fit_line_number_width(platform::LINE_NUMBER_MARGIN);"),
+            paint.contains("editor.fit_line_number_width(platform::LINE_NUMBER_MARGIN);"),
             "the `SCN_PAINTED` arm no longer fits the line-number margin"
         );
     }
@@ -5892,6 +5906,102 @@ mod source_invariants {
         );
     }
 
+    /// Both editor views tell one callback, which knows which of them it is:
+    /// the keyboard coming to a view brings it to the front, and what
+    /// belongs to the view in front — the status bar, the Document Map — is
+    /// left alone by the other. The layer caret and the latency probe are
+    /// the main view's.
+    #[test]
+    fn each_view_says_which_one_it_is() {
+        let squash = |body: String| code_only(&body).replace(char::is_whitespace, "");
+        let lib = production_src();
+        assert!(squash(fn_body(lib, "run")).contains("connect_view(sci_ptr,Pane::Main)"));
+        assert!(squash(fn_body(&plugin_src(), "ensure_second_view"))
+            .contains("crate::connect_view(ptr,codepp_shell::Pane::Second)"));
+        assert_eq!(
+            code_only(&all_production_code())
+                .matches("scintilla_cocoa_set_notify_callback(")
+                .count(),
+            2,
+            "a view is wired besides by `connect_view` and for a plugin"
+        );
+        let notify = squash(fn_body(lib, "on_sci_notify_inner"));
+        for part in [
+            "plugin::view_slot(pane)",
+            "letin_front=pane==st.shell.front_pane();ifin_front{",
+            "ifin_front==Some(true){docmap::refresh();}",
+            "udl::on_style_needed(pane,target);",
+            "SCN_FOCUSIN=>{ifpane==Pane::Main{caret::focus_in();}panes::view_focused(pane);}",
+            "SCN_FOCUSOUTifpane==Pane::Main=>caret::sync()",
+            ".filter(|_|pane==Pane::Main){p.mark_first_draw();p.painted();}",
+        ] {
+            assert!(notify.contains(part), "`{part}` is gone");
+        }
+        // Every caret sync asks first.
+        assert_eq!(notify.matches("caret::sync()").count(), 3);
+        assert_eq!(notify.matches("pane==Pane::Main{caret::").count(), 3);
+    }
+
+    /// The front moves to the view the keyboard went to only where the host
+    /// may act, the views are shown with no borrow held and before their
+    /// strips are laid out, and the keyboard follows the front last.
+    #[test]
+    fn the_views_follow_the_shell() {
+        let squash = |body: String| code_only(&body).replace(char::is_whitespace, "");
+        let panes = include_str!("panes.rs");
+        let focused = squash(fn_body(panes, "view_focused"));
+        assert!(
+            focused.starts_with(
+                "{ifstate_is_free()&&!crate::drains_are_held(){go_to_focused(pane);return;}later("
+            ) && focused.contains("if!crate::drains_are_held()&&has_keyboard(pane){"),
+            "a view comes to the front while the host may not act"
+        );
+        assert!(squash(fn_body(panes, "go_to_focused"))
+            .contains("ifgo_to_pane(pane){later(,crate::deliver_queued);}"));
+        assert!(squash(fn_body(panes, "later")).contains("performInModes_block(&modes,&block)"));
+
+        let chrome = squash(fn_body(production_src(), "refresh_tab_chrome"));
+        let at = |what: &str| {
+            chrome
+                .find(what)
+                .unwrap_or_else(|| panic!("`refresh_tab_chrome` no longer has `{what}`"))
+        };
+        let shown = at("letkeyboard=panes::sync_views();");
+        assert!(at("capture_active_dirty();") < shown);
+        assert!(shown < at("column.strip.follow(tabs,shown);"));
+        assert!(
+            at("column.strip.sync(tabs,shown,pane==front,&st.actions,mtm);")
+                < at("panes::give_keyboard(keyboard);")
+        );
+        let sync = squash(fn_body(panes, "sync_views"));
+        assert!(
+            sync.ends_with(
+                "})?;ifcolumns.show(shown){crate::relayout_chrome_bands();}\
+                 refocus.then_some(editor)}"
+            ) && sync.matches(".show(").count() == 1,
+            "the views are shown under the state's borrow, where what they notify is lost"
+        );
+
+        // A move: refused inside a document's own notification, and no
+        // plugin hears of the documents it puts on and takes off the views.
+        let moved = squash(fn_body(panes, "move_to_other_view"));
+        let mut from = 0;
+        for step in [
+            "ifcodepp_plugin_host::sci_relay::document_is_notifying(){return;}",
+            "crate::capture_active_dirty();",
+            "st.shell.can_move_to_other_pane()",
+            "if!can||crate::plugin::ensure_second_view().is_null(){return;}",
+            "letplumbing=codepp_editor::HostPlumbing::enter();",
+            "shell.move_to_other_pane(&mutui)",
+            "drop(plumbing);",
+            "ifmoved{crate::refresh_tab_chrome();crate::drain_shell();}",
+        ] {
+            from += moved[from..]
+                .find(step)
+                .unwrap_or_else(|| panic!("`{step}` is gone or out of order"));
+        }
+    }
+
     /// The dirty marker must consult `Shell::is_unsaved_restore`, not
     /// `SCI_GETMODIFY` alone.
     ///
@@ -5909,33 +6019,40 @@ mod source_invariants {
     /// test would need a live `CocoaUiState`, i.e. a window server and a
     /// real `Shell`, which is why the second assertion below exists
     /// instead: keeping the number of live-modify-bit readers pinned at
-    /// two is what stops a fourth site quietly growing its own,
+    /// three is what stops a fourth site quietly growing its own,
     /// unrestored-aware copy of this logic.
     #[test]
     fn the_dirty_poll_accounts_for_restored_buffers() {
-        let body = fn_body(production_src(), "active_dirty");
-        // The call form, not the bare identifier: the body carries a
+        // The call form, not the bare identifier: a body may carry a
         // comment naming `is_unsaved_restore` in prose, and matching that
         // made the guard pass against a mutation that removed the call.
-        assert!(
-            body.contains(".is_unsaved_restore("),
-            "active_dirty no longer ORs is_unsaved_restore, so a restored \
-             buffer paints clean after an edit-then-undo"
-        );
+        for poll in ["active_dirty", "refresh_shown_dirty"] {
+            assert!(
+                fn_body(production_src(), poll).contains(".is_unsaved_restore("),
+                "{poll} no longer ORs is_unsaved_restore, so a restored \
+                 buffer paints clean after an edit-then-undo"
+            );
+        }
         // And it must be the *only* place the raw bit is turned into a
         // marker, so there is one thing to keep correct.
         let src = production_src();
         // Call sites only — the pattern includes `send(` so the prose in
         // the doc comments above does not count as one.
         let raw = src
-            .matches("send(codepp_scintilla_sys::SCI_GETMODIFY")
+            .matches("st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY")
             .count();
         assert_eq!(
+            src.matches("send(codepp_scintilla_sys::SCI_GETMODIFY")
+                .count(),
+            raw + 1,
+            "only refresh_shown_dirty reads a view's modify bit by its pane"
+        );
+        assert_eq!(
             raw, 2,
-            "expected exactly two live-modify-bit reads in lib.rs \
-             (active_dirty, and confirm_discard_active's independent close \
-             gate); found {raw}. A third caller almost certainly wants \
-             active_dirty() instead."
+            "expected exactly two reads of the front's live modify bit in \
+             lib.rs (active_dirty, and confirm_discard_active's independent \
+             close gate) beside the poll of both views; found {raw}. A third \
+             caller almost certainly wants active_dirty() instead."
         );
     }
 
@@ -6196,17 +6313,34 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
             );
         }
 
-        // The host's view: its memory is the one on `CocoaUiState`, at
-        // every call, and the floor comes after the repair.
+        // The host's views: each has its memory beside it, at every call,
+        // and the floor comes after the repair.
         let src = production_src();
         let calls = code_only(src)
             .replace(char::is_whitespace, "")
             .matches("clamp_scroll_width_to_viewport(&")
             .count();
-        let with_own_memory = code_only(src)
-            .replace(char::is_whitespace, "")
-            .matches("clamp_scroll_width_to_viewport(&st.editor,&st.sci_view,&st.scroll_floor)")
-            .count();
+        let with_own_memory: usize = [
+            "clamp_scroll_width_to_viewport(&st.main_editor,&st.sci_view,&st.scroll_floor)",
+            // As `sci_view_of` hands them out.
+            "clamp_scroll_width_to_viewport(&editor,view,floor)",
+        ]
+        .iter()
+        .map(|call| {
+            code_only(src)
+                .replace(char::is_whitespace, "")
+                .matches(call)
+                .count()
+        })
+        .sum();
+        let handed = code_only(&fn_body(include_str!("panes.rs"), "sci_view_of"))
+            .replace(char::is_whitespace, "");
+        assert!(
+            handed
+                .contains("Pane::Main=>Some((&self.sci_view,self.main_editor,&self.scroll_floor))")
+                && handed.contains("(&*view.second_sci_view,view.editor,&view.scroll_floor)"),
+            "a view is handed out with another's memory"
+        );
         assert!(calls >= 3, "found only {calls} calls of the host's floor");
         assert_eq!(
             calls, with_own_memory,
@@ -6631,7 +6765,7 @@ let msg = \"found scintilla_cocoa_new() calls\";
     /// obligation structurally: the main editor and the Document Map's
     /// miniature are each created once in `run` and never finalised, and
     /// tabs get their own buffers through `SCI_SETDOCPOINTER` rather than
-    /// through views of their own. The hidden second view
+    /// through views of their own. The second view
     /// (`plugin::ensure_second_view`) is made once too. The fourth place is
     /// `create_plugin_scintilla`, and its views are kept for the process
     /// for the same reason from the other side: a plugin that captured a
@@ -6656,7 +6790,7 @@ let msg = \"found scintilla_cocoa_new() calls\";
         assert_eq!(
             calls, 4,
             "this backend makes Scintilla views in exactly four places — the main \
-             editor, the Document Map miniature and the hidden second view, once each, \
+             editor, the Document Map miniature and the second view, once each, \
              and the views made for plugins — found {calls}. The first two share tab \
              documents via SCI_SETDOCPOINTER; a *per-tab* view would leave every copied `EditorHandle` \
              dangling when a tab closes, which is the hazard this count guards. Adding \
@@ -7038,8 +7172,16 @@ let msg = \"found scintilla_cocoa_new() calls\";
             );
         }
         // The editor cell is what the dock carves around, and the
-        // permanent Scintilla view lives inside it — never reparented.
-        assert!(body.contains("editor_cell.addSubview(sci_view)"));
+        // permanent Scintilla views live inside it, in their columns —
+        // never reparented.
+        assert!(body.contains("editor_cell.addSubview(&columns.main.view)"));
+        let panes = include_str!("panes.rs");
+        let second = fn_body(panes, "add_second");
+        assert!(second.contains("cell.addSubview(&column.view)"));
+        assert!(second.contains("cell.addSubview(&splitter)"));
+        let column = fn_body(panes, "new");
+        assert!(column.contains("column.view.addSubview(&column.sci)"));
+        assert!(column.contains("column.view.addSubview(&column.strip.container)"));
         assert!(body.contains("dock_area.addSubview(&editor_cell)"));
         assert!(body.contains("content.addSubview(&dock_area)"));
     }
@@ -7461,11 +7603,11 @@ let msg = \"found scintilla_cocoa_new() calls\";
             .find("apply_default_style(")
             .expect("the Style Configurator no longer applies the default style");
         let lang = body
-            .find("apply_lang(")
-            .expect("the Style Configurator no longer re-applies the language");
+            .find("reapply_shown_langs(")
+            .expect("the Style Configurator no longer re-applies the languages shown");
         assert!(
             default < lang,
-            "`apply_lang` runs before `apply_default_style`, so SCI_STYLECLEARALL wipes \
+            "the languages are applied before `apply_default_style`, so SCI_STYLECLEARALL wipes \
              the lexer colours it just restored and the buffer renders unstyled"
         );
     }

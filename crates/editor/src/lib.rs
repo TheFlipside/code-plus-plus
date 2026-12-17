@@ -1572,8 +1572,8 @@ impl EditorHandle {
 
     /// Take over what the View menu sets on `main` and Notepad++ sets on
     /// both of its views: word wrap, white space, line endings and indent
-    /// guides. For the hidden second view, as it is made and whenever one
-    /// of them changes. The zoom is each view's own (measured: zooming the
+    /// guides. For the second view as it is made, and for the other view
+    /// whenever one of them changes. The zoom is each view's own (measured: zooming the
     /// main view leaves Notepad++'s second one alone).
     pub fn mirror_view_settings(&self, main: &Self) {
         use codepp_scintilla_sys::{

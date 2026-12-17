@@ -2,9 +2,11 @@
 //!
 //! # It is a selector, not a container
 //!
-//! The one Scintilla view is the strip's **sibling**, not its child.
-//! Clicking a tab does not swap views — it rebinds the single view to
-//! that tab's document with `SCI_SETDOCPOINTER`. That is the same model
+//! Each of the two editor views has a strip of its own (`crate::panes`),
+//! holding the tabs that are in it. The Scintilla view is the strip's
+//! **sibling**, not its child. Clicking a tab does not swap views — it
+//! rebinds its view to that tab's document with `SCI_SETDOCPOINTER`. That
+//! is the same model
 //! Win32 and GTK use, and on this backend it is load-bearing rather than
 //! merely consistent: `EditorHandle` is `Copy` with no lifetime, so a
 //! per-tab `NSView` would reintroduce exactly the dangling-pointer
@@ -53,8 +55,9 @@
 //! resolves to "gone" rather than to somebody else's buffer.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
-use codepp_shell::Tab;
+use codepp_shell::{Pane, Tab};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadOnly, Message};
@@ -181,16 +184,6 @@ const PIN_RGB_UNPINNED: (f64, f64, f64) = (0.5, 0.5, 0.5);
 const PIN_UNPINNED_SHRINK: f64 = 0.7;
 
 thread_local! {
-    /// How far the strip is scrolled, in points, when the tabs overflow
-    /// its width.
-    ///
-    /// A `thread_local` rather than a field on [`TabStrip`] because the
-    /// strip is `Clone` — it is handed out by `CocoaUiState::split` on
-    /// every drain — so a plain field would give each copy its own
-    /// offset. There is exactly one strip per process and every toucher
-    /// is on the main thread, which is the same reasoning [`DRAGGING`]
-    /// below is written against.
-    static SCROLL_OFFSET: Cell<f64> = const { Cell::new(0.0) };
     /// True while a tab-strip drag is in flight. See [`DragGuard`].
     ///
     /// A flag rather than the depth counter [`crate::DrainFreeze`] uses,
@@ -246,12 +239,15 @@ impl Drop for DragGuard {
 
 /// Per-instance state for [`TabButton`].
 ///
-/// Only the buffer id, and it is duplicated in the control's `tag`
-/// because AppKit itself reads the tag for `sender.tag()` dispatch. The
-/// ivar exists so the tracking loop can read it without a message send
-/// on every mouse-moved event.
+/// The buffer id is duplicated in the control's `tag` because AppKit
+/// itself reads the tag for `sender.tag()` dispatch. The ivar exists so the
+/// tracking loop can read it without a message send on every mouse-moved
+/// event.
 pub struct TabButtonIvars {
     id: Cell<i32>,
+    /// How far its strip is scrolled ([`TabStrip::scroll`]), which places
+    /// the button's frame among the strip's slots.
+    scroll: Rc<Cell<f64>>,
 }
 
 define_class!(
@@ -344,8 +340,11 @@ impl TabButton {
         crate::tab_menu::show(id, event);
     }
 
-    fn new(frame: NSRect, id: i32, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TabButtonIvars { id: Cell::new(id) });
+    fn new(frame: NSRect, id: i32, scroll: Rc<Cell<f64>>, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(TabButtonIvars {
+            id: Cell::new(id),
+            scroll,
+        });
         // SAFETY: `NSButton`'s designated initialiser, on a freshly
         // allocated instance whose ivars are already set.
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -375,6 +374,7 @@ impl TabButton {
             return;
         };
         let id = self.ivars().id.get();
+        let scroll = Rc::clone(&self.ivars().scroll);
         let mut outcome: Option<Gesture> = None;
         // SAFETY: reading the superview of a live view on the main
         // thread. It is the strip's **lane** — the clipped child view the
@@ -450,7 +450,7 @@ impl TabButton {
                 // touched again once the model is mutated** — see below.
                 outcome = if dragging {
                     Some(Gesture::Reorder(drop_target_index(
-                        self.frame().origin.x + TabStrip::scroll_offset(),
+                        self.frame().origin.x + scroll.get(),
                     )))
                 } else {
                     Some(Gesture::Select)
@@ -468,8 +468,8 @@ impl TabButton {
                 // gesture; see [`DragGuard`]. Taken here rather than at
                 // the top so an ordinary click never suppresses anything.
                 drag_guard = Some(DragGuard::new());
-                from_slot = slot_of(origin.x + TabStrip::scroll_offset());
-                peers = peer_tabs(&lane, id);
+                from_slot = slot_of(origin.x + scroll.get());
+                peers = peer_tabs(&lane, id, scroll.get());
                 // **Raise it above the others before it starts moving.**
                 // Subview order is paint order, so a button left at its
                 // original index in the array is painted *under* every
@@ -507,14 +507,14 @@ impl TabButton {
                 // "picked up, and the rest step aside" feel `GtkNotebook`
                 // provides for free.
                 let total = peers.len() + 1;
-                let target = drop_target_index(origin.x + dx + TabStrip::scroll_offset())
-                    .min(total.saturating_sub(1));
+                let target =
+                    drop_target_index(origin.x + dx + scroll.get()).min(total.saturating_sub(1));
                 for (peer, slot) in &peers {
                     // A strip holds tens of tabs, not 2^53 of them, so
                     // the widening is exact in every reachable case.
                     #[allow(clippy::cast_precision_loss)]
                     let want = slot_after_shift(*slot, from_slot, target) as f64 * TAB_WIDTH
-                        - TabStrip::scroll_offset();
+                        - scroll.get();
                     let at = peer.frame().origin;
                     // Only write when it actually moved: `setFrameOrigin`
                     // invalidates, and this runs per mouse-moved event.
@@ -662,7 +662,10 @@ fn offset_showing(index: usize, offset: f64, lane: f64) -> f64 {
 /// chevrons, so they match every other overflow control on the platform
 /// and follow the appearance into dark mode. A missing symbol degrades
 /// to a text chevron rather than an empty button.
+///
+/// The arrow's tag is its strip's view, as plugins number the views.
 fn make_arrow(
+    pane: Pane,
     forward: bool,
     x: f64,
     actions: &Actions,
@@ -700,6 +703,7 @@ fn make_arrow(
     } else {
         "Scroll tabs left"
     })));
+    button.setTag(pane.npp_view() as isize);
     // SAFETY: a compile-time `sel!` literal `Actions` implements, and a
     // weak target the window state owns for the process lifetime.
     unsafe {
@@ -748,23 +752,19 @@ fn slot_after_shift(slot: usize, from: usize, target: usize) -> usize {
 }
 
 /// Every tab body in the strip's `lane` except the one with `id`,
-/// paired with the slot it currently occupies.
+/// paired with the slot it currently occupies in a strip scrolled by
+/// `scroll`.
 ///
 /// Reads the slot back out of each button's frame rather than from the
 /// model: the two agree (the strip is laid out from the model), and
 /// reading the view keeps this a pure view-layer operation needing no
 /// borrow of `Shell` — which matters because it runs inside a
 /// `DrainFreeze`d tracking loop.
-fn peer_tabs(lane: &NSView, id: i32) -> Vec<(Retained<NSView>, usize)> {
+fn peer_tabs(lane: &NSView, id: i32, scroll: f64) -> Vec<(Retained<NSView>, usize)> {
     lane.subviews()
         .iter()
         .filter(|view| view.downcast_ref::<TabButton>().is_some() && view.tag() != id as isize)
-        .map(|view| {
-            (
-                view.clone(),
-                slot_of(view.frame().origin.x + TabStrip::scroll_offset()),
-            )
-        })
+        .map(|view| (view.clone(), slot_of(view.frame().origin.x + scroll)))
         .collect()
 }
 
@@ -1024,12 +1024,35 @@ fn rgb_color(rgb: u32) -> Retained<NSColor> {
     )
 }
 
-/// Paint a tab's color, as Win32's strip does: the active tab gets a bar
-/// along its top edge in its color, or the default orange
-/// ([`codepp_shell::DEFAULT_TAB_BAR_RGB`]) when it has none; an inactive
-/// tab with a color takes a tint of it as its background, with no bar:
-/// laid over white in the light scheme and over the window background in
-/// the dark one ([`crate::scheme::tint_base`]).
+/// How a tab is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TabFace {
+    /// The tab in front: the one its view shows, in the view in front.
+    Front,
+    /// The tab the other view shows.
+    Shown,
+    /// Behind the tab its view shows.
+    Behind,
+}
+
+impl TabFace {
+    /// The color of the bar along the top edge of a tab whose own color is
+    /// `color`, if it has a bar: the tab in front in its color, or the
+    /// default orange ([`codepp_shell::DEFAULT_TAB_BAR_RGB`]) when it has
+    /// none, and the one the other view shows in grey.
+    fn bar_rgb(self, color: Option<codepp_shell::TabColor>) -> Option<u32> {
+        match self {
+            Self::Front => Some(codepp_shell::tab_bar_rgb(color)),
+            Self::Shown => Some(codepp_shell::OTHER_VIEW_TAB_BAR_RGB),
+            Self::Behind => None,
+        }
+    }
+}
+
+/// Paint a tab's bar ([`TabFace::bar_rgb`]), as Win32's strip does. A tab
+/// with a color and no bar takes a tint of it as its background: laid over
+/// white in the light scheme and over the window background in the dark one
+/// ([`crate::scheme::tint_base`]).
 ///
 /// The tint goes **below** the button's other subviews, as
 /// [`TabBackdrop`] does, so it backs the title, the pin and the close
@@ -1038,11 +1061,11 @@ fn rgb_color(rgb: u32) -> Retained<NSColor> {
 fn paint_tab_color(
     button: &TabButton,
     color: Option<codepp_shell::TabColor>,
-    selected: bool,
+    face: TabFace,
     mtm: MainThreadMarker,
 ) {
     let bounds = button.bounds();
-    if selected {
+    if let Some(bar_rgb) = face.bar_rgb(color) {
         // The top edge is y = 0 in a flipped view and the far end in an
         // unflipped one.
         let y = if button.isFlipped() {
@@ -1055,7 +1078,7 @@ fn paint_tab_color(
                 NSPoint::new(0.0, y),
                 NSSize::new(bounds.size.width, TAB_BAR_HEIGHT),
             ),
-            codepp_shell::tab_bar_rgb(color),
+            bar_rgb,
             mtm,
         );
         button.addSubview(&bar);
@@ -1127,10 +1150,10 @@ fn draw_pin_glyph(pinned: bool, width: f64, height: f64) {
     }
 }
 
-/// Handle to the strip.
+/// Handle to a view's strip.
 ///
-/// `Clone` is a refcount bump on the container — this is stored on the
-/// window state and read on every drain, so it must stay cheap.
+/// `Clone` is a refcount bump per field — this is stored on the window
+/// state and read on every drain, so it must stay cheap.
 #[derive(Clone)]
 pub struct TabStrip {
     /// The whole strip: the tab lane plus, while overflowing, the
@@ -1148,10 +1171,17 @@ pub struct TabStrip {
     /// what makes the arrows sit *beside* the tabs, which is where the
     /// other two backends put them.
     lane: Retained<NSView>,
+    /// The view whose tabs it shows.
+    pane: Pane,
+    /// How far it is scrolled, in points, when the tabs overflow its width.
+    /// Shared by every copy of the strip.
+    scroll: Rc<Cell<f64>>,
+    /// The buffer it was last scrolled to show ([`Self::follow`]).
+    followed: Rc<Cell<Option<i32>>>,
 }
 
 impl TabStrip {
-    pub fn new(width: f64, mtm: MainThreadMarker) -> Self {
+    pub fn new(pane: Pane, width: f64, mtm: MainThreadMarker) -> Self {
         let container = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, TAB_STRIP_HEIGHT)),
@@ -1163,10 +1193,17 @@ impl TabStrip {
         );
         lane.setClipsToBounds(true);
         container.addSubview(&lane);
-        Self { container, lane }
+        Self {
+            container,
+            lane,
+            pane,
+            scroll: Rc::new(Cell::new(0.0)),
+            followed: Rc::new(Cell::new(None)),
+        }
     }
 
-    /// Rebuild the strip from the shell's tab list.
+    /// Rebuild the strip from its view's tabs and the place of the one that
+    /// view shows. `in_front` says the view is the one in front.
     ///
     /// Rebuilding wholesale rather than diffing is deliberate: the strip
     /// is at most a few dozen small controls, it is refreshed only on
@@ -1184,6 +1221,7 @@ impl TabStrip {
         &self,
         tabs: &[Tab],
         active: Option<usize>,
+        in_front: bool,
         actions: &Actions,
         mtm: MainThreadMarker,
     ) {
@@ -1216,8 +1254,8 @@ impl TabStrip {
         let full_width = self.container.frame().size.width;
         let overflowing = tab_span(tabs.len()) > full_width;
         let lane_width = lane_width_for(tabs.len(), full_width);
-        let offset = clamp_offset(SCROLL_OFFSET.with(Cell::get), tabs.len(), lane_width);
-        SCROLL_OFFSET.with(|c| c.set(offset));
+        let offset = clamp_offset(self.scroll.get(), tabs.len(), lane_width);
+        self.scroll.set(offset);
         // Resize the lane before filling it: it is what clips the tabs,
         // so it has to be the right width *first*.
         self.lane.setFrame(NSRect::new(
@@ -1227,8 +1265,12 @@ impl TabStrip {
 
         let mut x = -offset;
         for tab in tabs {
-            let selected = Some(tab.id) == active_id;
-            let button = make_tab_button(tab, selected, x, mtm);
+            let face = match (Some(tab.id) == active_id, in_front) {
+                (true, true) => TabFace::Front,
+                (true, false) => TabFace::Shown,
+                (false, _) => TabFace::Behind,
+            };
+            let button = make_tab_button(tab, face, x, &self.scroll, mtm);
 
             // **Children of the body, not siblings of it.** They have to
             // travel with the tab during a drag, and parenting them is
@@ -1258,7 +1300,7 @@ impl TabStrip {
 
             let close = make_close_button(tab.id, TAB_WIDTH - CLOSE_WIDTH, actions, mtm);
             button.addSubview(&close);
-            paint_tab_color(&button, tab.color, selected, mtm);
+            paint_tab_color(&button, tab.color, face, mtm);
 
             self.lane.addSubview(&button);
             x += TAB_WIDTH;
@@ -1272,12 +1314,31 @@ impl TabStrip {
             //
             // Disabled at the extremes, so an arrow that cannot move the
             // strip says so rather than silently doing nothing.
-            let left = make_arrow(false, full_width - ARROWS_WIDTH, actions, mtm);
+            let left = make_arrow(self.pane, false, full_width - ARROWS_WIDTH, actions, mtm);
             left.setEnabled(offset > 0.5);
             self.container.addSubview(&left);
-            let right = make_arrow(true, full_width - ARROW_WIDTH, actions, mtm);
+            let right = make_arrow(self.pane, true, full_width - ARROW_WIDTH, actions, mtm);
             right.setEnabled(offset < clamp_offset(f64::MAX, tabs.len(), lane_width) - 0.5);
             self.container.addSubview(&right);
+        }
+    }
+
+    /// Scroll the shown tab, `tabs[active]`, into view if it is not the one
+    /// last shown.
+    ///
+    /// **Only when that changed.** This runs on every chrome refresh — a
+    /// save, a keystroke's dirty edge, a reorder — and scrolling
+    /// unconditionally made the arrows inert: each press moved the offset
+    /// and the refresh that followed dragged it straight back to the active
+    /// tab. Keyed on `Tab.id` rather than the index so a reorder, which
+    /// changes the index without changing the buffer, does not count as a
+    /// switch.
+    pub fn follow(&self, tabs: &[Tab], active: Option<usize>) {
+        let Some((index, id)) = active.and_then(|i| Some((i, tabs.get(i)?.id))) else {
+            return;
+        };
+        if self.followed.replace(Some(id)) != Some(id) {
+            self.scroll_into_view(index, tabs.len());
         }
     }
 
@@ -1286,15 +1347,14 @@ impl TabStrip {
     /// Without this the arrows solve only half the problem: switching
     /// tabs with the Window menu, `⌘W`, or a plugin can select something
     /// that is scrolled off, and the strip would go on showing a
-    /// selection the user cannot see. Called on every chrome refresh, so
-    /// it also covers a tab being closed under the scrolled region.
-    pub fn scroll_into_view(&self, index: usize, count: usize) {
+    /// selection the user cannot see.
+    fn scroll_into_view(&self, index: usize, count: usize) {
         let full_width = self.container.frame().size.width;
         let lane = lane_width_for(count, full_width);
-        let offset = SCROLL_OFFSET.with(Cell::get);
+        let offset = self.scroll.get();
         let wanted = offset_showing(index, offset, lane);
         if (wanted - offset).abs() > 0.5 {
-            SCROLL_OFFSET.with(|c| c.set(clamp_offset(wanted, count, lane)));
+            self.scroll.set(clamp_offset(wanted, count, lane));
         }
     }
 
@@ -1303,14 +1363,8 @@ impl TabStrip {
         let full_width = self.container.frame().size.width;
         let lane = lane_width_for(count, full_width);
         let delta = if forward { TAB_WIDTH } else { -TAB_WIDTH };
-        let next = clamp_offset(SCROLL_OFFSET.with(Cell::get) + delta, count, lane);
-        SCROLL_OFFSET.with(|c| c.set(next));
-    }
-
-    /// The strip's scroll offset, for translating a button's frame into
-    /// the slot space the drag arithmetic works in.
-    pub fn scroll_offset() -> f64 {
-        SCROLL_OFFSET.with(Cell::get)
+        self.scroll
+            .set(clamp_offset(self.scroll.get() + delta, count, lane));
     }
 
     /// Whole-strip visibility, for `NPPM_HIDETABBAR` and the View menu.
@@ -1369,8 +1423,9 @@ fn tab_icon(dirty: bool) -> Option<Retained<NSImage>> {
 /// One tab body button.
 fn make_tab_button(
     tab: &Tab,
-    selected: bool,
+    face: TabFace,
     x: f64,
+    scroll: &Rc<Cell<f64>>,
     mtm: MainThreadMarker,
 ) -> Retained<TabButton> {
     // `tab_display_name` is the shared, already-sanitized display name —
@@ -1384,7 +1439,7 @@ fn make_tab_button(
         NSPoint::new(x, 0.0),
         NSSize::new(TAB_WIDTH, TAB_STRIP_HEIGHT),
     );
-    let button = TabButton::new(frame, tab.id, mtm);
+    let button = TabButton::new(frame, tab.id, Rc::clone(scroll), mtm);
     let font = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
     // Shortened against the space the pin and close leave, because AppKit
     // lays the title out across the button's whole width and would run it
@@ -1423,7 +1478,7 @@ fn make_tab_button(
     // it can tell a click from a drag. See the module docs.
     //
     // `NSControlStateValueOn` is 1, `Off` is 0.
-    button.setState(isize::from(selected));
+    button.setState(isize::from(face != TabFace::Behind));
     button
 }
 
@@ -1557,7 +1612,25 @@ fn make_close_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{drop_target_index, fit_label, slot_after_shift, slot_of, TAB_WIDTH};
+    use super::{drop_target_index, fit_label, slot_after_shift, slot_of, TabFace, TAB_WIDTH};
+
+    /// The tab in front has a bar in its color or orange, the one the other
+    /// view shows a grey one, and any other tab none.
+    #[test]
+    fn a_tab_a_view_shows_has_a_bar() {
+        let blue = Some(codepp_shell::TabColor::Blue);
+        for color in [None, blue] {
+            assert_eq!(
+                TabFace::Front.bar_rgb(color),
+                Some(codepp_shell::tab_bar_rgb(color))
+            );
+            assert_eq!(
+                TabFace::Shown.bar_rgb(color),
+                Some(codepp_shell::OTHER_VIEW_TAB_BAR_RGB)
+            );
+            assert_eq!(TabFace::Behind.bar_rgb(color), None);
+        }
+    }
 
     /// A stand-in for text measurement: every character is 10 units
     /// wide, the ellipsis included. Fixed-width on purpose — the policy

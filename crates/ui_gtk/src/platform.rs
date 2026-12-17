@@ -41,7 +41,7 @@ const CHANGE_HISTORY_MARGIN: u32 = 4;
 /// matching `ui_win32`.
 const CHANGE_HISTORY_MARGIN_PX: i32 = 4;
 
-use codepp_shell::{ClipboardData, SearchFlags, UiPlatform};
+use codepp_shell::{ClipboardData, Pane, SearchFlags, UiPlatform};
 use gtk::prelude::*;
 
 use crate::state::GtkUi;
@@ -90,9 +90,11 @@ impl GtkUi {
     }
 
     /// The editor views that share the user's settings: the main one and,
-    /// once it is made, the hidden second one.
+    /// once it is made, the second one.
     fn editor_views(&self) -> impl Iterator<Item = EditorHandle> {
-        [Some(self.editor), self.second_view].into_iter().flatten()
+        [Some(self.main_editor), self.second_view]
+            .into_iter()
+            .flatten()
     }
 
     /// Scroll the caret into view only if it has gone off-screen, so a
@@ -188,7 +190,9 @@ fn read_all(editor: &EditorHandle) -> String {
 }
 
 impl UiPlatform for GtkUi {
-    fn activate_tab(&mut self, _idx: usize, scintilla_doc: isize) -> isize {
+    // The Document Map follows the tab in front from
+    // `docmap::sync_to_active_tab`, so `in_front` has nothing to do here.
+    fn activate_tab(&mut self, _idx: usize, scintilla_doc: isize, _in_front: bool) -> isize {
         // 0 means "this tab has no document yet" — mint one. Every
         // other value is a live doc pointer from a previous call.
         let fresh = scintilla_doc == 0;
@@ -602,12 +606,17 @@ impl UiPlatform for GtkUi {
     // the trait documents as its result.
 
     fn is_tabbar_hidden(&self) -> bool {
-        !self.tabs.notebook.is_visible()
+        !self.tabs.notebook.get_visible()
     }
 
     fn set_tabbar_hidden(&mut self, hidden: bool) -> bool {
-        let prev = !self.tabs.notebook.is_visible();
+        let prev = !self.tabs.notebook.get_visible();
+        // Both views' strips, and the main one's says whether they are
+        // hidden: a view with no tab hides with its column.
         self.tabs.notebook.set_visible(!hidden);
+        if let Some(second) = &self.second_tabs {
+            second.notebook.set_visible(!hidden);
+        }
         prev
     }
 
@@ -849,12 +858,28 @@ impl UiPlatform for GtkUi {
         }
     }
 
-    fn swap_views(&mut self) -> bool {
-        let Some(second) = self.second_view.as_mut() else {
+    fn pane(&self) -> Pane {
+        self.pane
+    }
+
+    fn use_pane(&mut self, pane: Pane) -> bool {
+        let view = match pane {
+            Pane::Main => Some(self.main_editor),
+            Pane::Second => self.second_view,
+        };
+        let Some(view) = view else {
             return false;
         };
-        std::mem::swap(&mut self.editor, second);
+        self.editor = view;
+        self.pane = pane;
         true
+    }
+
+    fn bind_empty_doc(&mut self) {
+        // A null pointer has Scintilla make the view an empty document of
+        // its own.
+        self.editor.send(SCI_SETDOCPOINTER, 0, 0);
+        prepare_new_document(&self.editor);
     }
 
     fn set_colour_scheme(&mut self, scheme: codepp_shell::ColourScheme) {
@@ -1006,6 +1031,7 @@ pub(crate) mod doc_binding_tests {
     use crate::tabs::TabStrip;
     use codepp_editor::EditorHandle;
     use codepp_scintilla_sys::scintilla_new;
+    use codepp_shell::Pane;
     use gtk::glib::translate::FromGlibPtrNone;
 
     /// Build a real editor over a real Scintilla widget.
@@ -1027,6 +1053,8 @@ pub(crate) mod doc_binding_tests {
         GtkUi {
             window: gtk::Window::new(gtk::WindowType::Toplevel),
             editor,
+            pane: Pane::Main,
+            main_editor: editor,
             status: StatusBar::new(),
             menu_row: gtk::Box::new(gtk::Orientation::Horizontal, 0),
             toolbar: gtk::Toolbar::new(),
@@ -1039,6 +1067,7 @@ pub(crate) mod doc_binding_tests {
             // The tests have no Document Map; the main view stands in.
             docmap_editor: editor,
             second_view: None,
+            second_tabs: None,
         }
     }
 
@@ -1048,9 +1077,9 @@ pub(crate) mod doc_binding_tests {
     pub(crate) fn view_binding_follows_the_requested_document() {
         let mut ui = fixture();
 
-        let doc_a = ui.activate_tab(0, 0);
+        let doc_a = ui.activate_tab(0, 0, true);
         ui.set_buffer_text("AAAA-file-A-contents", 0);
-        let doc_b = ui.activate_tab(1, 0);
+        let doc_b = ui.activate_tab(1, 0, true);
         ui.set_buffer_text("BBBB-file-B-contents", 0);
         assert_ne!(doc_a, doc_b, "each tab must get its own document");
 
@@ -1062,7 +1091,7 @@ pub(crate) mod doc_binding_tests {
         // `SwitchedToExisting` or a tab close. Before the fix this step
         // was missing at those call sites, and this is the assertion
         // that would have failed: a save of "tab A" wrote B's bytes.
-        assert_eq!(ui.activate_tab(0, doc_a), doc_a);
+        assert_eq!(ui.activate_tab(0, doc_a, true), doc_a);
         assert_eq!(
             ui.get_buffer_text(),
             "AAAA-file-A-contents",
@@ -1087,20 +1116,24 @@ pub(crate) mod doc_binding_tests {
         single_view_invariant(&ui);
         regex_replace_expands_groups(&mut ui);
         a_document_only_the_view_holds_survives_every_swap();
-        the_second_view_is_styled_with_the_main_one_and_swapped_for_it();
+        the_second_view_is_styled_with_the_main_one_and_used_in_its_place();
     }
 
-    /// Styles and the vertical edge reach both views; `swap_views` makes
-    /// the other methods act on the second and then on the main one again,
-    /// and answers that there is none before it is made.
-    fn the_second_view_is_styled_with_the_main_one_and_swapped_for_it() {
+    /// Styles and the vertical edge reach both views, whichever is in front;
+    /// `use_pane` makes the other methods act on the one it names, and
+    /// answers that there is no second view before it is made; and a view
+    /// given an empty document shows none of the other's.
+    fn the_second_view_is_styled_with_the_main_one_and_used_in_its_place() {
         use codepp_core::styles::{StyleEntry, Styles};
         use codepp_scintilla_sys::{SCI_GETEDGECOLUMN, SCI_STYLEGETSIZE, STYLE_LINENUMBER};
         let mut ui = fixture();
-        assert!(!ui.swap_views(), "no second view yet");
-        let main_doc = ui.bound_doc();
+        assert!(!ui.use_pane(Pane::Second), "no second view yet");
+        assert_eq!(ui.pane(), Pane::Main);
+        let main_doc = ui.activate_tab(0, 0, true);
+        ui.set_buffer_text("in the main view", 0);
         let second = fixture().editor;
         ui.second_view = Some(second);
+        assert!(ui.use_pane(Pane::Second));
         ui.apply_default_style(&Styles {
             default: Some(StyleEntry {
                 font_size: 17,
@@ -1112,7 +1145,7 @@ pub(crate) mod doc_binding_tests {
             columns: vec![72],
             background_mode: true,
         });
-        for (what, view) in [("main", ui.editor), ("second", second)] {
+        for (what, view) in [("main", ui.main_editor), ("second", second)] {
             assert_eq!(
                 view.send(SCI_STYLEGETSIZE, STYLE_LINENUMBER, 0),
                 17,
@@ -1120,10 +1153,16 @@ pub(crate) mod doc_binding_tests {
             );
             assert_eq!(view.send(SCI_GETEDGECOLUMN, 0, 0), 72, "{what}");
         }
-        assert!(ui.swap_views());
+        assert_eq!(ui.pane(), Pane::Second);
         assert_ne!(ui.bound_doc(), main_doc);
-        assert!(ui.swap_views());
+        // Both views can show one document, and one of them leave it.
+        ui.activate_tab(0, main_doc, false);
+        assert_eq!(ui.get_buffer_text(), "in the main view");
+        ui.bind_empty_doc();
+        assert_eq!(ui.get_buffer_text(), "");
+        assert!(ui.use_pane(Pane::Main));
         assert_eq!(ui.bound_doc(), main_doc);
+        assert_eq!(ui.get_buffer_text(), "in the main view");
     }
 
     /// A document only the view still holds survives every helper that
@@ -1140,11 +1179,11 @@ pub(crate) mod doc_binding_tests {
     fn a_document_only_the_view_holds_survives_every_swap() {
         use codepp_scintilla_sys::SCI_GETDOCPOINTER;
         let mut ui = fixture();
-        let doc_a = ui.activate_tab(0, 0);
+        let doc_a = ui.activate_tab(0, 0, true);
         ui.set_buffer_text("AAAA-file-A-contents", 0);
-        let doc_b = ui.activate_tab(1, 0);
+        let doc_b = ui.activate_tab(1, 0, true);
         ui.set_buffer_text("BBBB-file-B-contents", 0);
-        assert_eq!(ui.activate_tab(0, doc_a), doc_a);
+        assert_eq!(ui.activate_tab(0, doc_a, true), doc_a);
         // The tab lets go of A, and only the view holds it now.
         ui.release_doc(doc_a);
 
@@ -1172,7 +1211,7 @@ pub(crate) mod doc_binding_tests {
         back_on_a(&mut ui, "replace_doc_text");
 
         // A real rebind lets go of A at last.
-        assert_eq!(ui.activate_tab(1, doc_b), doc_b);
+        assert_eq!(ui.activate_tab(1, doc_b, true), doc_b);
         assert_eq!(ui.get_buffer_text(), "BBBB-replaced");
     }
 
@@ -1188,7 +1227,7 @@ pub(crate) mod doc_binding_tests {
         use codepp_shell::SearchFlags;
 
         // Regex mode: `\1` is the captured digits.
-        ui.activate_tab(90, 0);
+        ui.activate_tab(90, 0, true);
         ui.set_buffer_text("item12 = x\nitem34 = y\n", 0);
         let n = ui.replace_all(r"item(\d+)", r"key_\1", SearchFlags::REGEX);
         assert_eq!(n, 2, "both lines match");
@@ -1200,7 +1239,7 @@ pub(crate) mod doc_binding_tests {
 
         // Literal mode: `\1` is two characters, and the query is not a
         // pattern — so nothing matches `item(\d+)` as literal text.
-        ui.activate_tab(91, 0);
+        ui.activate_tab(91, 0, true);
         ui.set_buffer_text("a\\1b\n", 0);
         let n = ui.replace_all(r"\1", "Z", SearchFlags::NONE);
         assert_eq!(n, 1, "the literal two-char string `\\1` occurs once");
@@ -1227,7 +1266,7 @@ pub(crate) mod doc_binding_tests {
         let mut churn = GtkUi { ..fixture_from(ui) };
         let mut docs = Vec::new();
         for i in 0..8 {
-            let doc = churn.activate_tab(i, 0);
+            let doc = churn.activate_tab(i, 0, true);
             churn.set_buffer_text(&format!("buffer {i}"), 0);
             docs.push(doc);
         }
@@ -1254,6 +1293,8 @@ pub(crate) mod doc_binding_tests {
         GtkUi {
             window: ui.window.clone(),
             editor: ui.editor,
+            pane: ui.pane,
+            main_editor: ui.main_editor,
             status: ui.status.clone(),
             menu_row: ui.menu_row.clone(),
             toolbar: ui.toolbar.clone(),
@@ -1262,6 +1303,7 @@ pub(crate) mod doc_binding_tests {
             colour_scheme: ui.colour_scheme,
             docmap_editor: ui.docmap_editor,
             second_view: ui.second_view,
+            second_tabs: ui.second_tabs.clone(),
         }
     }
 
@@ -1296,30 +1338,30 @@ pub(crate) mod doc_binding_tests {
 
         // Grow.
         let tabs = vec![tab("a.rs"), tab("b.rs"), tab("c.rs")];
-        strip.sync(&tabs, Some(0));
+        strip.sync(&tabs, Some(0), true);
         assert_eq!(strip.notebook.n_pages(), 3, "one page per tab");
         assert_eq!(strip.notebook.current_page(), Some(0));
 
         // Select a different tab.
-        strip.sync(&tabs, Some(2));
+        strip.sync(&tabs, Some(2), true);
         assert_eq!(strip.notebook.current_page(), Some(2));
 
         // Shrink. `remove_page` shifts the selection without emitting
         // `switch-page`, which is exactly why `sync` sets the selection
         // explicitly instead of trusting a signal.
         let fewer = vec![tab("a.rs")];
-        strip.sync(&fewer, Some(0));
+        strip.sync(&fewer, Some(0), true);
         assert_eq!(strip.notebook.n_pages(), 1, "pages follow the model down");
         assert_eq!(strip.notebook.current_page(), Some(0));
 
         // Empty.
-        strip.sync(&[], None);
+        strip.sync(&[], None, true);
         assert_eq!(strip.notebook.n_pages(), 0);
 
         // An out-of-range active index must not panic or select
         // anything — `Shell` and the strip can disagree for one call
         // while a load is in flight.
-        strip.sync(&fewer, Some(99));
+        strip.sync(&fewer, Some(99), true);
         assert_eq!(strip.notebook.n_pages(), 1);
 
         // Not one unsuppressed `switch-page` across all of the above.
@@ -1335,7 +1377,7 @@ pub(crate) mod doc_binding_tests {
         // order, so each page reports the index it currently occupies;
         // an unknown widget reports nothing rather than a wrong index.
         let three = vec![tab("a.rs"), tab("b.rs"), tab("c.rs")];
-        strip.sync(&three, Some(0));
+        strip.sync(&three, Some(0), true);
         for i in 0..3u32 {
             let page = strip.notebook.nth_page(Some(i)).expect("page exists");
             assert_eq!(strip.index_before_reorder(&page), Some(i as usize));
@@ -1349,7 +1391,7 @@ pub(crate) mod doc_binding_tests {
             custom_name: Some("renamed".to_string()),
             ..tab("a.rs")
         }];
-        strip.sync(&renamed, Some(0));
+        strip.sync(&renamed, Some(0), true);
         let page = strip.notebook.nth_page(Some(0)).expect("page exists");
         let label = strip.notebook.tab_label(&page).expect("tab has a label");
         assert!(

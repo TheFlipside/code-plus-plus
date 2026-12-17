@@ -26,7 +26,7 @@ use codepp_scintilla_sys::{
     SCI_SETSAVEPOINT, SCI_SETSELECTIONEND, SCI_SETSELECTIONSTART, SCI_SETTABWIDTH, SCI_SETTEXT,
     SCI_STYLEGETBACK, SCI_STYLEGETFORE, STYLE_DEFAULT,
 };
-use codepp_shell::{ClipboardData, SearchFlags, UiPlatform};
+use codepp_shell::{ClipboardData, Pane, SearchFlags, UiPlatform};
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString,
 };
@@ -100,9 +100,11 @@ fn apply_caret_and_selection(editor: &EditorHandle, palette: &codepp_editor::the
 
 impl CocoaUi {
     /// The editor views that share the user's settings: the main one and,
-    /// once it is made, the hidden second one.
+    /// once it is made, the second one.
     fn editor_views(&self) -> impl Iterator<Item = EditorHandle> {
-        [Some(self.editor), self.second_view].into_iter().flatten()
+        [Some(self.main_editor), self.second_view]
+            .into_iter()
+            .flatten()
     }
 
     /// Re-lay the content view after a chrome strip was shown or hidden.
@@ -163,31 +165,24 @@ impl CocoaUi {
         // editor cell's frame, which the rest of this method lays out
         // inside of.
         crate::dock::layout_area(size.width, area_h);
-        // Inside the cell, bottom-up: results dock, editor, tab strip.
-        // The status bar and toolbar are outside the cell now, so the
-        // dock's clamp is against the cell alone.
+        // Inside the cell, bottom-up: results dock, then the two views'
+        // columns, each an editor under its tab strip. The status bar and
+        // toolbar are outside the cell now, so the dock's clamp is against
+        // the cell alone.
         let cell = self.editor_cell.bounds().size;
-        let tabs_h = if self.tabs.is_hidden() {
-            0.0
-        } else {
-            crate::tabs::TAB_STRIP_HEIGHT
-        };
         // Zero while the dock is closed, which is most of the time, and
         // otherwise clamped to what this cell can give it — see
         // `FifDock::height_for_layout`.
-        let dock_h = self.fif_dock.height_for_layout(cell.height, tabs_h);
-        let editor_h = (cell.height - dock_h - tabs_h).max(0.0);
+        let dock_h = self
+            .fif_dock
+            .height_for_layout(cell.height, self.columns.tabs_height());
         self.fif_dock.container.setFrame(NSRect::new(
             NSPoint::new(0.0, 0.0),
             NSSize::new(cell.width, dock_h),
         ));
-        self.sci_view.setFrame(NSRect::new(
+        self.columns.layout(NSRect::new(
             NSPoint::new(0.0, dock_h),
-            NSSize::new(cell.width, editor_h),
-        ));
-        self.tabs.container.setFrame(NSRect::new(
-            NSPoint::new(0.0, dock_h + editor_h),
-            NSSize::new(cell.width, tabs_h),
+            NSSize::new(cell.width, (cell.height - dock_h).max(0.0)),
         ));
     }
 
@@ -332,7 +327,9 @@ fn read_all(editor: &EditorHandle) -> String {
 }
 
 impl UiPlatform for CocoaUi {
-    fn activate_tab(&mut self, _idx: usize, scintilla_doc: isize) -> isize {
+    // The Document Map follows the tab in front from
+    // `docmap::sync_to_active_tab`, so `in_front` has nothing to do here.
+    fn activate_tab(&mut self, _idx: usize, scintilla_doc: isize, _in_front: bool) -> isize {
         // 0 means "this tab has no document yet" — mint one. Every other
         // value is a live doc pointer from a previous call.
         let fresh = scintilla_doc == 0;
@@ -433,12 +430,28 @@ impl UiPlatform for CocoaUi {
         }
     }
 
-    fn swap_views(&mut self) -> bool {
-        let Some(second) = self.second_view.as_mut() else {
+    fn pane(&self) -> Pane {
+        self.pane
+    }
+
+    fn use_pane(&mut self, pane: Pane) -> bool {
+        let view = match pane {
+            Pane::Main => Some(self.main_editor),
+            Pane::Second => self.second_view,
+        };
+        let Some(view) = view else {
             return false;
         };
-        std::mem::swap(&mut self.editor, second);
+        self.editor = view;
+        self.pane = pane;
         true
+    }
+
+    fn bind_empty_doc(&mut self) {
+        // A null pointer has Scintilla make the view an empty document of
+        // its own.
+        self.editor.send(SCI_SETDOCPOINTER, 0, 0);
+        prepare_new_document(&self.editor);
     }
 
     fn set_colour_scheme(&mut self, scheme: codepp_shell::ColourScheme) {
@@ -783,14 +796,15 @@ impl UiPlatform for CocoaUi {
     // nothing to hide.
 
     fn is_tabbar_hidden(&self) -> bool {
-        self.tabs.is_hidden()
+        self.columns.tabbar_hidden()
     }
 
-    /// `NPPM_HIDETABBAR`. Returns the *previous* hidden state, which is
-    /// the trait's contract and what the plugin sees.
+    /// `NPPM_HIDETABBAR`, for both views' bars. Returns the *previous*
+    /// hidden state, which is the trait's contract and what the plugin
+    /// sees.
     fn set_tabbar_hidden(&mut self, hidden: bool) -> bool {
-        let was = self.tabs.is_hidden();
-        self.tabs.set_hidden(hidden);
+        let was = self.columns.tabbar_hidden();
+        self.columns.set_tabbar_hidden(hidden);
         // Give the freed band back to the editor rather than leaving a
         // gap — see [`CocoaUi::relayout_chrome`].
         self.relayout_chrome();

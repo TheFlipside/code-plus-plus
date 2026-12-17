@@ -357,6 +357,16 @@ define_class!(
             });
         }
 
+        /// View → Focus on Another View.
+        #[unsafe(method(codeppFocusOtherView:))]
+        fn focus_other_view(&self, _sender: Option<&NSObject>) {
+            crate::at_callback_boundary(
+                "view:focusOtherView",
+                (),
+                crate::panes::focus_other_view,
+            );
+        }
+
         // ---- m4d: the workspace tree -------------------------------
 
         /// The View menu's "Folder as Workspace" entry. With no folder
@@ -581,15 +591,19 @@ define_class!(
             });
         }
 
-        /// The tab strip's overflow arrows.
+        /// The overflow arrows of a tab strip, whose tag is its view.
         #[unsafe(method(codeppScrollTabsLeft:))]
-        fn scroll_tabs_left(&self, _sender: Option<&NSObject>) {
-            crate::at_callback_boundary("tabs:scrollLeft", (), || crate::scroll_tabs(false));
+        fn scroll_tabs_left(&self, sender: Option<&NSControl>) {
+            crate::at_callback_boundary("tabs:scrollLeft", (), || {
+                crate::scroll_tabs(false, sender.map_or(0, NSControl::tag));
+            });
         }
 
         #[unsafe(method(codeppScrollTabsRight:))]
-        fn scroll_tabs_right(&self, _sender: Option<&NSObject>) {
-            crate::at_callback_boundary("tabs:scrollRight", (), || crate::scroll_tabs(true));
+        fn scroll_tabs_right(&self, sender: Option<&NSControl>) {
+            crate::at_callback_boundary("tabs:scrollRight", (), || {
+                crate::scroll_tabs(true, sender.map_or(0, NSControl::tag));
+            });
         }
 
         #[unsafe(method(codeppSetEncoding:))]
@@ -883,6 +897,8 @@ fn validate(item: &NSMenuItem) -> bool {
         // `with_state`: AppKit validates while menus track, which can be
         // inside a borrow.
         item.setState(isize::from(crate::plugin::menu_mark(tag as i32)));
+    } else if action == sel!(codeppFocusOtherView:) {
+        return crate::panes::can_focus_other_view();
     } else if action == sel!(codeppConvertEol:) {
         // Enabled rather than marked: the row for the kind the buffer
         // already has is greyed, as Notepad++ greys it, and every row
@@ -1534,7 +1550,11 @@ fn build_search_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMen
     item
 }
 
-/// The View menu: zoom, the display toggles, and a window-size reset.
+/// F8 as a key equivalent: `NSF8FunctionKey`.
+const F8_KEY: &str = "\u{F70B}";
+
+/// The View menu: zoom, the display toggles, the other view, and a
+/// window-size reset.
 fn build_view_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let (item, menu) = submenu("View", mtm);
     add(
@@ -1595,6 +1615,18 @@ fn build_view_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuI
         "Document Map",
         sel!(codeppToggleDocMap:),
         "",
+        Some(actions),
+    );
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // To the other view and back. Greyed by `validateMenuItem:` while there
+    // is no other view, and its key is dead with it.
+    add_with_modifiers(
+        &menu,
+        mtm,
+        "Focus on Another View",
+        sel!(codeppFocusOtherView:),
+        F8_KEY,
+        NSEventModifierFlags::empty(),
         Some(actions),
     );
     menu.addItem(&NSMenuItem::separatorItem(mtm));

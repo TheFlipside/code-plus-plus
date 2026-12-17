@@ -112,6 +112,7 @@ fn local(command: &HostCommand) -> Option<Local> {
         H::ZoomReset => ID_VIEW_ZOOMRESET,
         H::ToggleDocumentMap => ID_VIEW_DOCMAP,
         H::ToggleWorkspace => ID_VIEW_FOLDER_AS_WORKSPACE,
+        H::FocusOtherView => ID_VIEW_FOCUS_OTHER,
         H::ActivateTab(target) => return Some(Local::ActivateTab(*target)),
         H::MoveTab { forward } => return Some(Local::MoveTab { forward: *forward }),
         H::SetEncoding(Encoding::Utf8) => ID_ENCODING_UTF8,

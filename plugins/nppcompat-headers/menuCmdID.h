@@ -128,6 +128,8 @@
 #define IDM_VIEW_TAB_SPACE        (IDM_VIEW + 25)
 #define IDM_VIEW_EOL              (IDM_VIEW + 26)
 #define IDM_PINTAB                (IDM_VIEW + 48)
+/* To the other of the two views, while both are shown. */
+#define IDM_VIEW_SWITCHTO_OTHER_VIEW (IDM_VIEW + 72)
 #define IDM_VIEW_DOC_MAP          (IDM_VIEW + 80)
 #define IDM_VIEW_FILEBROWSER      (IDM_VIEW + 85)
 #define IDM_VIEW_TAB1             (IDM_VIEW + 86)
@@ -141,6 +143,8 @@
 #define IDM_VIEW_TAB_END          (IDM_VIEW + 117)
 /* Numbered outside the View range, as the Window menu's tabs and the tab
  * bar's drop-down list are. */
+/* Move the current tab to the other view, showing that view for it. */
+#define IDM_VIEW_GOTO_ANOTHER_VIEW 10001
 #define IDM_VIEW_GOTO_NEW_INSTANCE 10003
 #define IDM_VIEW_LOAD_IN_NEW_INSTANCE 10004
 #define IDM_VIEW_GOTO_START       10005

@@ -425,7 +425,7 @@ fn visible_doc_range(main: EditorHandle) -> Option<(isize, isize)> {
 /// last, measured with `SCI_POINTYFROMPOSITION` **on the miniature** —
 /// the same geometry Win32's `paint_docmap_viewport_overlay` computes.
 fn viewport_rect(st: &crate::state::CocoaUiState, width: f64) -> Option<NSRect> {
-    let (main, dm) = (st.editor, st.docmap.editor);
+    let (main, dm) = (st.editor(), st.docmap.editor);
     let (first_doc, last_doc) = visible_doc_range(main)?;
     let first_pos = dm.send(SCI_POSITIONFROMLINE, first_doc as usize, 0);
     let last_pos = dm.send(SCI_POSITIONFROMLINE, last_doc as usize, 0);
@@ -457,7 +457,7 @@ fn viewport_rect(st: &crate::state::CocoaUiState, width: f64) -> Option<NSRect> 
 /// and invalidate the overlay so the box repaints against the fresh
 /// scroll position.
 fn update_indicator(st: &mut crate::state::CocoaUiState) {
-    let (main, dm) = (st.editor, st.docmap.editor);
+    let (main, dm) = (st.editor(), st.docmap.editor);
     let Some((first_doc, last_doc)) = visible_doc_range(main) else {
         // Empty buffer: clear any box left over from a previous tab.
         st.docmap.redraw();
@@ -492,7 +492,7 @@ fn update_indicator(st: &mut crate::state::CocoaUiState) {
 /// returns.
 fn scroll_main_to_y(y: f64) {
     with_state(|st| {
-        let (main, dm) = (st.editor, st.docmap.editor);
+        let (main, dm) = (st.editor(), st.docmap.editor);
         let row_h = dm.send(SCI_TEXTHEIGHT, 0, 0).max(1);
         let map_first = dm.send(SCI_GETFIRSTVISIBLELINE, 0, 0);
         let visible_line = (map_first + (y.max(0.0) as isize) / row_h).max(0);
@@ -543,7 +543,7 @@ fn scroll_main_by_wheel(event: &NSEvent) {
         return;
     }
     with_state(|st| {
-        st.editor.send(SCI_LINESCROLL, 0, lines);
+        st.editor().send(SCI_LINESCROLL, 0, lines);
         update_indicator(st);
     });
 }

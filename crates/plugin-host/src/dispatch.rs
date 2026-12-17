@@ -415,13 +415,13 @@ pub const SECOND_VIEW: i32 = 2;
 // The views, as the messages that take one name them:
 // `NPPM_GETCURRENTDOCINDEX`, `NPPM_ACTIVATEDOC`, `NPPM_GETBUFFERIDFROMPOS`
 // and `NPPM_GETPOSFROMBUFFERID`. `NPPM_GETNBOPENFILES` counts with
-// `PRIMARY_VIEW` and `SECOND_VIEW` instead. Notepad++'s second view is
-// hidden until a document is moved to it; Code++'s always is, holding one
-// empty buffer of its own, as Notepad++'s hidden second view does.
+// `PRIMARY_VIEW` and `SECOND_VIEW` instead. A view is hidden while it has
+// no tab, the second one until a tab is moved to it, and then holds one
+// empty buffer of its own, as Notepad++'s hidden view does.
 
-/// The main view, the one Code++ shows.
+/// The main view.
 pub const MAIN_VIEW: i32 = 0;
-/// The second view: always hidden in Code++, holding an empty `new 1`.
+/// The second view, hidden while it has no tab.
 pub const SUB_VIEW: i32 = 1;
 
 /// Selectors for [`NPPM_MODELESSDIALOG`] (`wparam`).
@@ -1208,9 +1208,8 @@ fn full_path_answer(name: &BufferPathName) -> Option<String> {
 /// a relative path, nor a space before or after. An untitled buffer is
 /// matched by its name, `new 1`.
 ///
-/// Only a shown view is searched, as Notepad++ searches only those: the
-/// main view, and the second while it shows a buffer. Code++'s second view
-/// is always hidden, so its `new 1` is never matched.
+/// Only a shown view is searched, as Notepad++ searches only those, so a
+/// hidden view's `new 1` is never matched.
 ///
 /// **The buffer whose name is exactly `name` wins**, wherever it is; only
 /// when none is does the first in tab order that matches regardless of
@@ -1222,14 +1221,11 @@ fn full_path_answer(name: &BufferPathName) -> Option<String> {
 /// one. Notepad++ cannot hold such a pair (read from its source), so the
 /// rule changes nothing a plugin written for it can see.
 fn buffer_named<S: HostServices + ?Sized>(services: &S, name: &str) -> Option<(i32, i32, isize)> {
-    let mut views = vec![MAIN_VIEW];
-    if services.current_doc_index(SUB_VIEW) >= 0 {
-        views.push(SUB_VIEW);
-    }
+    let shown = |view: &i32| services.current_doc_index(*view) >= 0;
     // Every shown buffer whose name matches regardless of ASCII case, in
     // tab order, the main view's first; each name is asked for once.
     let mut matches = Vec::new();
-    for view in views {
+    for view in [MAIN_VIEW, SUB_VIEW].into_iter().filter(shown) {
         for (pos, id) in services.view_buffer_ids(view).into_iter().enumerate() {
             let Some(full) = services
                 .buffer_path_name(id)
@@ -1276,10 +1272,8 @@ fn extension_start(file: &str) -> Option<usize> {
 /// the plugin-ABI freeze at end of Phase 3 — Phase 4 wires up
 /// behaviour without changing signatures.
 pub trait HostServices {
-    /// HWND of the active Scintilla view (the one with focus).
-    fn current_scintilla_hwnd(&self) -> Hwnd;
-    /// HWND of view 0 (main) or 1 (secondary). Phase 3 has only main;
-    /// `view==1` returns NULL until split-view lands.
+    /// HWND of view 0 (main) or 1 (second); NULL for any other, and for
+    /// one the host has not made.
     fn scintilla_hwnd_for_view(&self, view: i32) -> Hwnd;
     /// Active buffer's id. Phase 3 single-tab returns a stable
     /// nonzero id; multi-tab returns the per-tab id.
@@ -1372,10 +1366,9 @@ pub trait HostServices {
     fn set_menu_item_check(&mut self, cmd_id: i32, checked: bool);
     /// Activate the buffer at index `pos` in view `view`, [`MAIN_VIEW`] or
     /// [`SUB_VIEW`]. A view that is hidden cannot be switched to, so the
-    /// position is taken in the view in front, as Notepad++ does; Code++'s
-    /// second view is always hidden. Returns whether a buffer was
-    /// activated, which only the log reads: [`NPPM_ACTIVATEDOC`] answers
-    /// TRUE either way, as Notepad++'s does. [`NPPM_SWITCHTOFILE`] activates
+    /// position is taken in the view in front, as Notepad++ does.
+    /// Returns whether a buffer was activated, which only the log reads:
+    /// [`NPPM_ACTIVATEDOC`] answers TRUE either way, as Notepad++'s does. [`NPPM_SWITCHTOFILE`] activates
     /// the buffer it found by name through this too, and answers what it
     /// returns.
     fn activate_doc(&mut self, view: i32, pos: i32) -> bool;
@@ -1390,16 +1383,15 @@ pub trait HostServices {
     /// [`SUB_VIEW`]), in tab order: the positions
     /// [`NPPM_GETBUFFERIDFROMPOS`] takes. Every tab, an untitled one
     /// included, as Notepad++ counts its buffers. Drives
-    /// [`NPPM_GETNBOPENFILES`] and [`NPPM_GETOPENFILENAMES`]. Code++ has
-    /// one view, so the second is hidden; it holds one empty buffer of its
-    /// own, as Notepad++'s hidden second view does, which a host answers
-    /// for like any other.
+    /// [`NPPM_GETNBOPENFILES`] and [`NPPM_GETOPENFILENAMES`]. A hidden view
+    /// holds one empty buffer of its own, as in Notepad++, which a host
+    /// answers for like any other.
     fn view_buffer_ids(&self, view: i32) -> Vec<isize>;
 
     /// Index of the active tab in `view` ([`MAIN_VIEW`] or [`SUB_VIEW`])
     /// — same convention as [`Self::scintilla_hwnd_for_view`]. Returns
     /// `-1` when the view has no active tab, and for a hidden view, as
-    /// Notepad++ does: Code++'s second view always is.
+    /// Notepad++ does.
     fn current_doc_index(&self, view: i32) -> i32;
 
     /// Encoding (`UniMode`) of the buffer with id `id`. Return values
@@ -1484,8 +1476,8 @@ pub trait HostServices {
     ///
     /// Returns the new encoding numeric ([`UNI_COOKIE`]) on
     /// success, or `-1` if the requested view has no active
-    /// buffer. For `view == 1` that is the hidden second view's own
-    /// `new 1`, which no tab shows.
+    /// buffer. For a hidden view that is its own `new 1`, which no
+    /// tab shows.
     fn encode_sci(&mut self, view: i32) -> i32;
 
     /// Inverse of [`Self::encode_sci`]: switch the active buffer
@@ -1677,8 +1669,7 @@ pub trait HostServices {
 
     /// The view in front, [`MAIN_VIEW`] or [`SUB_VIEW`]. Drives
     /// [`NPPM_GETCURRENTVIEW`], and is the view [`NPPM_ACTIVATEDOC`]
-    /// takes a wParam that names neither in. Code++'s second view is
-    /// always hidden, so its answer is always [`MAIN_VIEW`].
+    /// takes a wParam that names neither in.
     fn current_view(&self) -> i32;
 
     /// Per-user plugins directory (the parent of every plugin
@@ -2138,14 +2129,13 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
 
     Some(match msg {
         NPPM_GETCURRENTSCINTILLA => {
-            // lParam is `int*` OUT — the active view index, 0 (main)
-            // or 1 (secondary). Code++ shows one view, so always 0.
-            // Plugins read NppData._scintillaMainHandle or
-            // _scintillaSecondHandle (set by setInfo) to get the
-            // handle; the LRESULT is the view index, **not** the HWND.
-            // Returning the HWND here would break plugins that gate
-            // on `lresult == 0 ? main : second` to pick a view.
-            if lparam != 0 {
+            // lParam is `int*` OUT: the view in front, `MAIN_VIEW` or
+            // `SUB_VIEW`. Answers TRUE, and FALSE for a NULL pointer,
+            // writing nothing, as Notepad++ does (read from its source).
+            // Until Phase 5 Code++ answered 0 either way. The handle is
+            // `NppData`'s of that view, which the plugin got in `setInfo`;
+            // the LRESULT is **not** it.
+            if lparam > 0 {
                 // SAFETY: plugin promises lparam is a valid `int*` it
                 // owns and that lives for the duration of this call.
                 // Use `write_unaligned` because a malicious or buggy
@@ -2153,10 +2143,10 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
                 // `*mut i32` store would be UB (silent corruption on
                 // x86, hardware fault on ARM64 Windows).
                 unsafe {
-                    core::ptr::write_unaligned(lparam as *mut i32, 0);
+                    core::ptr::write_unaligned(lparam as *mut i32, services.current_view());
                 }
             }
-            0
+            isize::from(lparam > 0)
         }
 
         NPPM_GETCURRENTLANGTYPE => {
@@ -2192,7 +2182,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // lparam: the selector, `ALL_OPEN_FILES`, `PRIMARY_VIEW` or
             // `SECOND_VIEW`; wparam is not used. Returns the number of
             // buffers in the views it names, an untitled one included,
-            // and the hidden second view's own buffer, and 0 for any
+            // and a hidden view's own buffer, and 0 for any
             // other selector, as Notepad++ does (measured against
             // 8.9.8.1). Until Phase 5 Code++ read the selector from
             // wparam, left untitled buffers out, and had no second-view
@@ -2221,7 +2211,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // names it, an untitled one included: the plain message
             // both views' buffers, the main view's first, and the
             // -PRIMARY / -SECOND aliases one view's each, as Notepad++
-            // does (measured against 8.9.8.1). The hidden second view's
+            // does (measured against 8.9.8.1). A hidden view's
             // buffer is `new 1`. Until Phase 5 Code++ left untitled
             // buffers out, and the second view's buffer with them.
             let views: &[i32] = match msg {
@@ -2357,7 +2347,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // whole lparam compared, as Notepad++ reads it (read from its
             // source, and measured against 8.9.8.1); wparam is not used.
             // Returns the active tab's index in that view, or -1 if the
-            // view has none or is hidden: Code++'s second view always is.
+            // view has none or is hidden.
             // Until Phase 5 Code++ read the view from wparam, so a plugin
             // asking for the second view was told the main view's index.
             // The `i as i32` cast in `HostBridge::current_doc_index` is
@@ -2393,8 +2383,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // lparam: the position in that view, its low 32 bits. Both as
             // Notepad++ reads them (read from its source). A hidden view
             // cannot be switched to, so the host takes the position in the
-            // view in front (`HostServices::activate_doc`), and Code++'s
-            // second view is always hidden. Answers TRUE whether or not a
+            // view in front (`HostServices::activate_doc`). Answers TRUE whether or not a
             // buffer was activated, as Notepad++ 8.9.8.1 does (measured:
             // view 1, an unknown view and a position past the last tab all
             // answer TRUE). Until Phase 5 Code++ answered FALSE for view
@@ -2494,8 +2483,8 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // (read from its source). A buffer is in one view only, so it
             // changes nothing.
             // Returns the tab index, with the 0x40000000 bit set if the
-            // buffer lives in the secondary view: the hidden second
-            // view's own buffer answers 0x40000000. Returns -1 if the
+            // buffer lives in the second view, whose own buffer while
+            // it is hidden answers 0x40000000. Returns -1 if the
             // buffer doesn't exist anywhere.
             let id = wparam as isize;
             match services.buffer_position(id) {
@@ -2516,8 +2505,8 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             // from its source): a value whose low 32 bits name a view or a
             // position, and whose high bits are not 0, names neither.
             // Returns the buffer id, or 0 for an out-of-range position or
-            // an unknown view. Position 0 of the second view is the hidden
-            // second view's own buffer, as in Notepad++ (measured against
+            // an unknown view. Position 0 of a hidden second view is that
+            // view's own buffer, as in Notepad++ (measured against
             // 8.9.8.1); until Phase 5 Code++ answered 0 for view 1.
             let view = match lparam {
                 0 => MAIN_VIEW,
@@ -4697,7 +4686,7 @@ mod tests {
         /// `NPPM_GETCURRENTDOCINDEX`). `-1` means no active tab.
         active_tab_primary: i32,
         /// The second view shows a buffer, so its current index is 0
-        /// rather than the hidden view's -1. Code++'s never does.
+        /// rather than the hidden view's -1.
         second_view_shown: bool,
         /// The view `current_view` answers: the view in front.
         view_in_front: i32,
@@ -4878,9 +4867,6 @@ mod tests {
     }
 
     impl HostServices for MockServices {
-        fn current_scintilla_hwnd(&self) -> Hwnd {
-            self.active_scintilla as Hwnd
-        }
         fn scintilla_hwnd_for_view(&self, view: i32) -> Hwnd {
             match view {
                 0 => self.active_scintilla as Hwnd,
@@ -5072,7 +5058,7 @@ mod tests {
         }
         fn encode_sci(&mut self, view: i32) -> i32 {
             // Only view 0 has an active buffer (when one is configured),
-            // as in the production host, whose second view is hidden.
+            // as in the production host while its second view is hidden.
             if view != 0 || self.current_buffer == 0 {
                 return -1;
             }
@@ -5594,13 +5580,19 @@ mod tests {
             active_scintilla: 0xABCD,
             ..Default::default()
         };
-        let mut view: i32 = -1;
-        let r =
-            unsafe { dispatch_nppm(&mut s, NPPM_GETCURRENTSCINTILLA, 0, &raw mut view as isize) };
-        // LRESULT is the view index (0: Code++ shows one view), not
-        // the HWND — plugins read the HWND from NppData.
-        assert_eq!(r, Some(0));
-        assert_eq!(view, 0);
+        for in_front in [MAIN_VIEW, SUB_VIEW] {
+            s.view_in_front = in_front;
+            let mut view: i32 = -1;
+            let out = &raw mut view as isize;
+            let r = unsafe { dispatch_nppm(&mut s, NPPM_GETCURRENTSCINTILLA, 0, out) };
+            // TRUE, not the HWND: plugins read that from NppData.
+            assert_eq!(r, Some(1));
+            assert_eq!(view, in_front);
+        }
+        for nowhere in [0, -8] {
+            let r = unsafe { dispatch_nppm(&mut s, NPPM_GETCURRENTSCINTILLA, 0, nowhere) };
+            assert_eq!(r, Some(0));
+        }
     }
 
     #[test]
@@ -6788,7 +6780,7 @@ mod tests {
 
     #[test]
     fn reload_file_searches_only_a_shown_second_view() {
-        // Code++'s second view is always hidden; a name only it holds is
+        // A name only a hidden second view holds is
         // no buffer to reload. Shown, it is searched after the main view.
         let mut s = MockServices::default();
         s.buffer_paths.push((9, PathBuf::from("D:/side.txt")));
@@ -6852,7 +6844,7 @@ mod tests {
     #[test]
     fn switch_to_file_searches_only_a_shown_second_view() {
         // A hidden view's buffer is not switched to, as in Notepad++
-        // (measured): Code++'s second view is always hidden, with a
+        // (measured): the second view starts hidden, with a
         // `new 1` of its own. A second view that shows a buffer is
         // searched, after the main view.
         let mut s = open_tabs(&["D:/a.txt"], &[]);

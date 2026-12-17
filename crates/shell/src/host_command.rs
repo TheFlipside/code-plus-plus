@@ -103,6 +103,9 @@ pub enum HostCommand {
     ToggleDocumentMap,
     /// View → Folder as Workspace, a toggle.
     ToggleWorkspace,
+    /// View → Focus on Another View: go to the other editor view, if it is
+    /// shown ([`Shell::other_pane_to_focus`]).
+    FocusOtherView,
     /// Bring a tab to the front.
     ActivateTab(TabTarget),
     /// Move the active tab one place along the strip.
@@ -360,6 +363,8 @@ pub fn host_command(id: i32) -> Option<HostCommand> {
         IDM_VIEW_TAB_COLOUR_NONE => H::Tab(T::RemoveColor),
         IDM_VIEW_GOTO_START => H::Tab(T::MoveToStart),
         IDM_VIEW_GOTO_END => H::Tab(T::MoveToEnd),
+        IDM_VIEW_GOTO_ANOTHER_VIEW => H::Tab(T::MoveToOtherView),
+        IDM_VIEW_SWITCHTO_OTHER_VIEW => H::FocusOtherView,
         IDM_VIEW_GOTO_NEW_INSTANCE => H::Tab(T::MoveToNewInstance),
         IDM_VIEW_LOAD_IN_NEW_INSTANCE => H::Tab(T::OpenInNewInstance),
 
@@ -453,22 +458,25 @@ impl Shell {
     /// `None` when there is no such tab.
     #[must_use]
     pub fn tab_at_target(&self, target: TabTarget) -> Option<usize> {
-        let last = self.tabs.len().checked_sub(1)?;
-        Some(match target {
+        // Places in the strip of the view in front.
+        let tabs = self.pane_tabs(self.front_pane());
+        let last = tabs.len().checked_sub(1)?;
+        let place = match target {
             TabTarget::AtOrLast(n) => n.min(last),
             TabTarget::At(n) if n <= last => n,
             TabTarget::At(_) => return None,
             TabTarget::First => 0,
             TabTarget::Last => last,
-            TabTarget::Next => match self.active_tab? {
+            TabTarget::Next => match self.place_in_pane(self.active_tab?) {
                 active if active < last => active + 1,
                 _ => 0,
             },
-            TabTarget::Previous => match self.active_tab? {
+            TabTarget::Previous => match self.place_in_pane(self.active_tab?) {
                 0 => last,
                 active => (active - 1).min(last),
             },
-        })
+        };
+        Some(tabs.start + place)
     }
 
     /// Move the active tab one place along the strip, for a
@@ -654,6 +662,8 @@ mod tests {
             (44_115, H::Tab(T::ApplyColor(TabColor::Pink))),
             (44_116, H::ActivateTab(TabTarget::First)),
             (44_117, H::ActivateTab(TabTarget::Last)),
+            (10_001, H::Tab(T::MoveToOtherView)),
+            (44_072, H::FocusOtherView),
             (10_003, H::Tab(T::MoveToNewInstance)),
             (10_004, H::Tab(T::OpenInNewInstance)),
             (10_005, H::Tab(T::MoveToStart)),
@@ -710,13 +720,12 @@ mod tests {
             46_000,
             48_000,
             // Encode in ANSI and Convert to ANSI; the unnamed User Defined
-            // Language; past the last row of one; the other view; word
+            // Language; past the last row of one; Clone to Other View; word
             // completion; past the last recent file.
             45_004,
             45_009,
             46_180,
             46_210,
-            10_001,
             10_002,
             50_001,
             41_058,

@@ -75,15 +75,19 @@ extern "C" {
  *                            this with NPPM_* requests.
  *   _scintillaMainHandle   — the primary Scintilla view's HWND. Plugins
  *                            SendMessage this with SCI_* requests.
- *   _scintillaSecondHandle — the second view's handle. Code++ shows one
- *                            view, so the second is always hidden, as
- *                            Notepad++'s is until a document is moved to
- *                            it: a live Scintilla, set up as the main
- *                            one is, holding the empty "new 1" that
- *                            NPPM_GETBUFFERIDFROMPOS(0, SUB_VIEW) names.
- *                            What it notifies reaches beNotified too, so
- *                            check hwndFrom. Text put into it is not
- *                            saved, and Code++ does not ask about it.
+ *   _scintillaSecondHandle — the second view's handle: a live Scintilla,
+ *                            set up as the main one is. As in Notepad++
+ *                            it is hidden until a tab is moved to it,
+ *                            and then holds the empty "new 1" that
+ *                            NPPM_GETBUFFERIDFROMPOS(0, SUB_VIEW) names;
+ *                            the main view is, the same way, while every
+ *                            tab is in the second. Ask which view is in
+ *                            front with NPPM_GETCURRENTSCINTILLA. What
+ *                            either notifies reaches beNotified, so
+ *                            check hwndFrom. Text put into a hidden view
+ *                            is not saved: it is dropped without a
+ *                            question, when a tab comes to that view or
+ *                            Code++ exits.
  *                            NULL until Phase 5, and still if the host
  *                            could not make the view.
  */

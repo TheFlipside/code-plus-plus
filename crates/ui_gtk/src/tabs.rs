@@ -2,10 +2,12 @@
 //!
 //! # Why a `GtkNotebook` with empty pages
 //!
-//! Code++ is single-view: one Scintilla widget serves every tab and
+//! One Scintilla widget serves every tab of a view and
 //! `SCI_SETDOCPOINTER` swaps the document underneath it (DESIGN.md
 //! §7.2, Phase 3). What this backend needs is therefore a tab *strip* —
-//! a selector — not a container that owns per-tab content.
+//! a selector — not a container that owns per-tab content. Each of the
+//! two views has a strip of its own (`crate::panes`), holding the tabs
+//! that are in it.
 //!
 //! `GtkNotebook` is still the right widget, because everything a tab
 //! strip has to do beyond selection is already in it: drag reorder,
@@ -45,7 +47,7 @@
 //! Note also what is *not* emitted: removing a page never fires
 //! `switch-page`, even when the selected index shifts, because the
 //! selected *widget* did not change. Selection is therefore always
-//! driven explicitly from `Shell.active_tab` at the end of `sync` and
+//! driven explicitly from the shell at the end of `sync` and
 //! never inferred from a signal.
 //!
 //! # Why the per-tab buttons key on buffer id
@@ -68,7 +70,7 @@ use gtk::gdk_pixbuf::Pixbuf;
 use gtk::glib;
 use gtk::prelude::*;
 
-use codepp_shell::{tab_bar_rgb, tab_display_name, Tab, TabColor};
+use codepp_shell::{tab_bar_rgb, tab_display_name, Tab, TabColor, OTHER_VIEW_TAB_BAR_RGB};
 
 /// Tab icons, embedded rather than read from disk at runtime. The same
 /// PNGs the Win32 owner-draw strip blits (`ui_win32`'s `PNG_TAB_SAVE_*`),
@@ -93,6 +95,8 @@ const LABEL_MAX_CHARS: i32 = 24;
 
 /// X11/Wayland button number for the middle button.
 const MIDDLE_BUTTON: u32 = 2;
+/// Likewise for the left button.
+const LEFT_BUTTON: u32 = 1;
 
 /// X11/Wayland button number for the right button.
 const RIGHT_BUTTON: u32 = 3;
@@ -122,25 +126,40 @@ notebook#codepp-tab-strip > header > tabs > tab { padding: 0; }
 notebook#codepp-tab-strip > header > tabs > tab:checked { box-shadow: none; }
 ";
 
+/// How a tab is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TabFace {
+    /// The tab in front: the one its view shows, in the view in front.
+    Front,
+    /// The tab the other view shows.
+    Shown,
+    /// Behind the tab its view shows.
+    Behind,
+}
+
 /// What a tab's label paints under its contents: the bar along the top of
-/// the active tab, in the tab's color or `codepp_shell::DEFAULT_TAB_BAR_RGB`,
-/// and the light tint of an inactive tab's color as its background. As
-/// `0xRRGGBB` values: `(bar, tint)`.
+/// the tab a view shows, in the tab's color or
+/// `codepp_shell::DEFAULT_TAB_BAR_RGB` for the one in front and grey for the
+/// other view's, and the light tint of any other tab's color as its
+/// background. As `0xRRGGBB` values: `(bar, tint)`.
 ///
 /// `tint_base` is the background the tint is laid over: `None` in the
 /// light scheme, where it is white (`TabColor::tint_rgb`), and the theme's
 /// window background in the dark one (`crate::scheme::tint_base`), so a
 /// tinted tab stays dark there.
 pub(crate) fn tab_paint(
-    active: bool,
+    face: TabFace,
     color: Option<TabColor>,
     tint_base: Option<u32>,
 ) -> (Option<u32>, Option<u32>) {
-    if active {
-        (Some(tab_bar_rgb(color)), None)
-    } else {
-        let tint = |c: TabColor| tint_base.map_or_else(|| c.tint_rgb(), |base| c.tint_over(base));
-        (None, color.map(tint))
+    match face {
+        TabFace::Front => (Some(tab_bar_rgb(color)), None),
+        TabFace::Shown => (Some(OTHER_VIEW_TAB_BAR_RGB), None),
+        TabFace::Behind => {
+            let tint =
+                |c: TabColor| tint_base.map_or_else(|| c.tint_rgb(), |base| c.tint_over(base));
+            (None, color.map(tint))
+        }
     }
 }
 
@@ -291,6 +310,27 @@ pub struct TabStrip {
     order: Rc<RefCell<Vec<gtk::Widget>>>,
 }
 
+/// Install [`TAB_STRIP_CSS`] for the screen, once for every strip.
+fn install_css() {
+    thread_local! {
+        static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    }
+    if INSTALLED.replace(true) {
+        return;
+    }
+    let provider = gtk::CssProvider::new();
+    if let Err(err) = provider.load_from_data(TAB_STRIP_CSS.as_bytes()) {
+        tracing::warn!(?err, "tab strip: the stylesheet was refused");
+    }
+    if let Some(screen) = gtk::gdk::Screen::default() {
+        gtk::StyleContext::add_provider_for_screen(
+            &screen,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
 impl TabStrip {
     /// Build an empty strip.
     pub fn new() -> Self {
@@ -302,29 +342,20 @@ impl TabStrip {
         // illegibility. Notepad++ scrolls too.
         notebook.set_scrollable(true);
         notebook.set_widget_name(NOTEBOOK_NAME);
-        let provider = gtk::CssProvider::new();
-        if let Err(err) = provider.load_from_data(TAB_STRIP_CSS.as_bytes()) {
-            tracing::warn!(?err, "tab strip: the stylesheet was refused");
-        }
-        if let Some(screen) = gtk::gdk::Screen::default() {
-            gtk::StyleContext::add_provider_for_screen(
-                &screen,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
+        install_css();
         Self {
             notebook,
             order: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
-    /// Reconcile the strip with a tab list and active index.
+    /// Reconcile the strip with its view's tabs and the place of the one
+    /// that view shows. `in_front` says the view is the one in front.
     ///
-    /// Takes the two fields it needs rather than a `&Shell`, so the
-    /// strip has no dependency on how they are stored and can be
-    /// exercised from a test without standing up a `Shell` (and its
-    /// file watcher and worker threads).
+    /// Takes what it needs rather than a `&Shell`, so the strip has no
+    /// dependency on how it is stored and can be exercised from a test
+    /// without standing up a `Shell` (and its file watcher and worker
+    /// threads).
     ///
     /// Idempotent and total: it does not track *what* changed, it makes
     /// the strip match the model. That is deliberate — the incremental
@@ -335,9 +366,14 @@ impl TabStrip {
     ///
     /// Callers should still avoid calling it on every Scintilla
     /// notification: the `sci-notify` handler gates its call on
-    /// `crate::refresh_active_dirty` returning `true`, so the strip is
+    /// `crate::refresh_shown_dirty` saying `Changed`, so the strip is
     /// only rebuilt on a transition that actually changes a label.
-    pub fn sync(&self, tabs: &[Tab], active: Option<usize>) {
+    pub fn sync(&self, tabs: &[Tab], active: Option<usize>, in_front: bool) {
+        let shown = if in_front {
+            TabFace::Front
+        } else {
+            TabFace::Shown
+        };
         suppressed(|| {
             let wanted = tabs.len();
             // Grow first, then shrink, so the two loops never both run.
@@ -366,7 +402,12 @@ impl TabStrip {
                 let Some(page) = self.notebook.nth_page(Some(idx_u32)) else {
                     break;
                 };
-                let label = build_tab_label(tab, scale, active == Some(idx));
+                let face = if active == Some(idx) {
+                    shown
+                } else {
+                    TabFace::Behind
+                };
+                let label = build_tab_label(tab, scale, face);
                 self.notebook.set_tab_label(&page, Some(&label));
                 // Pinned tabs are fixed in place — disable their drag-reorder,
                 // mirroring Win32's "skip drag arming on pinned tabs". The
@@ -447,7 +488,7 @@ fn tab_icon_image(dirty: bool, scale: i32) -> Option<gtk::Image> {
 /// nowhere for middle-click-to-close to land. `set_visible_window(false)`
 /// keeps the box input-only, so it does not paint over the theme's own
 /// tab background.
-fn build_tab_label(tab: &Tab, scale: i32, active: bool) -> gtk::Widget {
+fn build_tab_label(tab: &Tab, scale: i32, face: TabFace) -> gtk::Widget {
     let ebox = gtk::EventBox::new();
     ebox.set_visible_window(false);
     ebox.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
@@ -557,6 +598,11 @@ fn build_tab_label(tab: &Tab, scale: i32, active: bool) -> gtk::Widget {
                     }
                     return glib::Propagation::Stop;
                 }
+                // A left click on the tab the other view shows changes no
+                // page, so the notebook tells nobody; it goes to that view.
+                if ev.button() == LEFT_BUTTON && face == TabFace::Shown {
+                    crate::panes::tab_pressed(id);
+                }
                 // Anything else falls through to the notebook, which turns a
                 // left-click into the `switch-page` that selects this tab.
                 glib::Propagation::Proceed
@@ -564,9 +610,16 @@ fn build_tab_label(tab: &Tab, scale: i32, active: bool) -> gtk::Widget {
         )
     });
 
-    // The tab's color (`tab_paint`), painted before the contents: the
-    // signal's own handler draws the children after this one returns.
-    let (bar, tint) = tab_paint(active, tab.color, crate::scheme::tint_base());
+    connect_tab_paint(&ebox, face, tab.color);
+    ebox.add(&row);
+    ebox.show_all();
+    ebox.upcast()
+}
+
+/// Paint a tab's bar or tint ([`tab_paint`]) before its contents: the
+/// signal's own handler draws the children after this one returns.
+fn connect_tab_paint(ebox: &gtk::EventBox, face: TabFace, color: Option<TabColor>) {
+    let (bar, tint) = tab_paint(face, color, crate::scheme::tint_base());
     if bar.is_some() || tint.is_some() {
         ebox.connect_draw(move |area, cr| {
             crate::at_callback_boundary("tabs:ebox:draw", glib::Propagation::Proceed, || {
@@ -588,10 +641,6 @@ fn build_tab_label(tab: &Tab, scale: i32, active: bool) -> gtk::Widget {
             })
         });
     }
-
-    ebox.add(&row);
-    ebox.show_all();
-    ebox.upcast()
 }
 
 /// The tab glyph drawn for real, at both scales. Display-gated, driven
@@ -630,37 +679,43 @@ pub(crate) mod icon_display_tests {
 
 #[cfg(test)]
 mod css_tests {
-    use super::{tab_paint, TAB_STRIP_CSS};
-    use codepp_shell::{TabColor, DEFAULT_TAB_BAR_RGB};
+    use super::{tab_paint, TabFace, TAB_STRIP_CSS};
+    use codepp_shell::{TabColor, DEFAULT_TAB_BAR_RGB, OTHER_VIEW_TAB_BAR_RGB};
 
-    /// The active tab always has a bar, orange by default and the tab's
-    /// own color when it has one; an inactive tab has a tint only when it
-    /// has a color, and never a bar.
+    /// The tab in front always has a bar, orange by default and the tab's
+    /// own color when it has one; the one the other view shows a grey bar;
+    /// any other tab a tint when it has a color, and never a bar.
     #[test]
-    fn a_tab_paints_a_bar_when_active_and_a_tint_when_not() {
+    fn a_tab_paints_a_bar_when_shown_and_a_tint_when_not() {
         assert_eq!(
-            tab_paint(true, None, None),
+            tab_paint(TabFace::Front, None, None),
             (Some(DEFAULT_TAB_BAR_RGB), None)
         );
         let blue = TabColor::Blue;
+        for color in [None, Some(blue)] {
+            assert_eq!(
+                tab_paint(TabFace::Shown, color, None),
+                (Some(OTHER_VIEW_TAB_BAR_RGB), None)
+            );
+        }
         assert_eq!(
-            tab_paint(true, Some(blue), None),
+            tab_paint(TabFace::Front, Some(blue), None),
             (Some(blue.bar_rgb()), None)
         );
         assert_eq!(
-            tab_paint(false, Some(blue), None),
+            tab_paint(TabFace::Behind, Some(blue), None),
             (None, Some(blue.tint_rgb()))
         );
-        assert_eq!(tab_paint(false, None, None), (None, None));
+        assert_eq!(tab_paint(TabFace::Behind, None, None), (None, None));
         // In the dark scheme the tint is laid over the theme's background,
         // and the active tab's bar is its color as before.
         let base = 0x35_35_35;
         assert_eq!(
-            tab_paint(false, Some(blue), Some(base)),
+            tab_paint(TabFace::Behind, Some(blue), Some(base)),
             (None, Some(blue.tint_over(base)))
         );
         assert_eq!(
-            tab_paint(true, Some(blue), Some(base)),
+            tab_paint(TabFace::Front, Some(blue), Some(base)),
             (Some(blue.bar_rgb()), None)
         );
     }
@@ -674,7 +729,7 @@ mod css_tests {
     }
 
     /// The tab colors are painted by each label's own draw handler, which
-    /// `build_tab_label` installs from the tab and whether it is active.
+    /// `build_tab_label` installs from the tab and how it is shown.
     /// So `TabStrip::sync` must build every label afresh, every time: a
     /// sync that kept an unchanged label would leave the old tab's paint
     /// on it after a switch or an Apply Color.
@@ -685,10 +740,11 @@ mod css_tests {
         let sync = fn_body(&src, "sync");
         let labels = block_after(&sync, "for (idx, tab) in tabs.iter().enumerate() {");
         assert!(
-            occurs_at_depth_one(
-                &labels,
-                "let label = build_tab_label(tab, scale, active == Some(idx));"
-            ) && occurs_at_depth_one(&labels, "self.notebook.set_tab_label(&page, Some(&label));")
+            occurs_at_depth_one(&labels, "let label = build_tab_label(tab, scale, face);")
+                && occurs_at_depth_one(
+                    &labels,
+                    "self.notebook.set_tab_label(&page, Some(&label));"
+                )
                 && !labels.contains("continue"),
             "TabStrip::sync no longer rebuilds every label, so a tab's color can go stale"
         );

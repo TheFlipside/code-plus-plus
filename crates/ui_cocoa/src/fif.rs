@@ -41,9 +41,9 @@
 //!
 //! Keeping the rows in a main-thread `thread_local` that the data source
 //! reads directly removes the borrow from the query path entirely. The
-//! same reasoning `TabStrip`'s `SCROLL_OFFSET` is written against, for a
-//! sharper reason: there the alternative was merely wrong, here it would
-//! be intermittently wrong.
+//! reason is sharper than for other main-thread state kept that way:
+//! there the alternative is merely wrong, here it would be
+//! intermittently wrong.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -598,15 +598,7 @@ fn drag_divider_to(window_y: f64) {
             .editor_cell
             .convertPoint_toView(NSPoint::new(0.0, 0.0), None)
             .y;
-        (
-            window_y - cell_bottom,
-            cell_h,
-            if ui.tabs.is_hidden() {
-                0.0
-            } else {
-                crate::tabs::TAB_STRIP_HEIGHT
-            },
-        )
+        (window_y - cell_bottom, cell_h, ui.columns.tabs_height())
     }) else {
         return;
     };
@@ -931,13 +923,14 @@ fn apply_pending_jump() {
         }
         let line0 = jump.line_no.saturating_sub(1) as usize;
         // Brings the line into view.
-        st.editor.send(SCI_GOTOLINE, line0, 0);
-        let line_start = st.editor.send(SCI_POSITIONFROMLINE, line0, 0).max(0) as usize;
+        let editor = st.editor();
+        editor.send(SCI_GOTOLINE, line0, 0);
+        let line_start = editor.send(SCI_POSITIONFROMLINE, line0, 0).max(0) as usize;
         // The columns are UTF-8 byte offsets within the line — the same
         // units Scintilla positions use, so no re-encoding.
         let sel_start = line_start + jump.col_start as usize;
         let sel_end = line_start + jump.col_end as usize;
-        st.editor.send(SCI_SETSEL, sel_start, sel_end as isize);
+        editor.send(SCI_SETSEL, sel_start, sel_end as isize);
         st.fif_job.pending_jump = None;
         true
     })

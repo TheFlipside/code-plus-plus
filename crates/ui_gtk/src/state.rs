@@ -69,14 +69,16 @@ pub struct GtkUiState {
     /// `scintilla_send_message` when a plugin routes an `SCI_*` message —
     /// the GTK analogue of the real Scintilla `HWND` a Win32 plugin holds.
     pub sci_ptr: *mut std::ffi::c_void,
-    /// Direct-call handle for the one Scintilla view. m2 is
-    /// single-view: tabs switch documents under it via
-    /// `SCI_SETDOCPOINTER`, exactly as Win32 does.
-    pub editor: EditorHandle,
-    /// The hidden second view, once a plugin has been loaded: what plugins
-    /// are handed as `NppData._scintillaSecondHandle`
-    /// (`crate::plugin::ensure_second_view`).
+    /// Direct-call handle for the main view. Its tabs switch documents
+    /// under it via `SCI_SETDOCPOINTER`, exactly as Win32 does.
+    pub main_editor: EditorHandle,
+    /// The second view, once a plugin has been loaded or a tab has been
+    /// moved to it (`crate::plugin::ensure_second_view`). Plugins are handed
+    /// it as `NppData._scintillaSecondHandle`. [`Self::editor`] is the one
+    /// of the two in front.
     pub second_view: Option<SecondView>,
+    /// The two views' places in the window (`crate::panes`).
+    pub columns: crate::panes::Columns,
     /// The Document Map's miniature Scintilla widget, held for the same
     /// reason as [`Self::sci_widget`]: a `GObject` reference for the whole
     /// session so [`Self::docmap_editor`]'s raw pointers never dangle.
@@ -103,8 +105,8 @@ pub struct GtkUiState {
     /// The toolbar, held so its visibility toggle (`NPPM_HIDETOOLBAR`) and
     /// the split's `is_/set_toolbar_hidden` can reach the live widget.
     pub toolbar: gtk::Toolbar,
-    /// The tab strip. Purely a selector — the one Scintilla view is
-    /// its sibling, not its child. See `crate::tabs`.
+    /// The main view's tab strip. Purely a selector — the Scintilla view
+    /// is its sibling, not its child. See `crate::tabs`.
     pub tabs: TabStrip,
     /// Headless session/file/watcher logic. Owns the tab list.
     pub shell: Shell,
@@ -141,14 +143,17 @@ pub struct GtkUiState {
     pub select_mark: SelectMarkMode,
 }
 
-/// The hidden second editor view. Made once, then held for the process
-/// like the main one, and for the same reason ([`GtkUiState::sci_widget`]).
+/// The second editor view, hidden while it has no tab. Made once, then held
+/// for the process like the main one, and for the same reason
+/// ([`GtkUiState::sci_widget`]).
 pub struct SecondView {
     /// The reference that keeps it alive, whatever becomes of the
     /// container it is in.
     pub second_widget: gtk::Widget,
     /// Its direct-call handle.
     pub editor: EditorHandle,
+    /// Its tab strip.
+    pub tabs: TabStrip,
 }
 
 impl SecondView {
@@ -166,10 +171,14 @@ impl SecondView {
 /// the whole point of [`GtkUiState::split`].
 pub struct GtkUi {
     pub window: gtk::Window,
+    /// The view the methods that act on "the editor" act on: the one in
+    /// front, until [`codepp_shell::UiPlatform::use_pane`] says otherwise.
     pub editor: EditorHandle,
-    /// The hidden second view's handle ([`GtkUiState::second_view`]):
-    /// styled and set up with the main view, and changed places with it by
-    /// [`codepp_shell::UiPlatform::swap_views`].
+    /// Which of the two [`Self::editor`] is.
+    pub pane: codepp_shell::Pane,
+    pub main_editor: EditorHandle,
+    /// The second view's handle, once it is made
+    /// ([`GtkUiState::second_view`]).
     pub second_view: Option<EditorHandle>,
     pub status: StatusBar,
     /// The menu strip (menu bar + right-shortcut group), for the menu-hide
@@ -177,7 +186,10 @@ pub struct GtkUi {
     /// [`GtkUiState::menu_row`].
     pub menu_row: gtk::Box,
     pub toolbar: gtk::Toolbar,
+    /// The main view's tab strip.
     pub tabs: TabStrip,
+    /// The second view's.
+    pub second_tabs: Option<TabStrip>,
     /// Read-only pointer to `Shell.udl_registry` for the UDL
     /// container-lexer path. `apply_lang` runs inside a `drain` (the split
     /// `&mut Shell` borrow is live), so it can't reach the registry through
@@ -194,7 +206,7 @@ pub struct GtkUi {
     /// the new ids, through `with_state` **only** (no `GtkUi` on the
     /// stack), so this pointer never observes a `&mut UdlRegistry`. Only
     /// then may it split, in a later step, to show the tab in front again
-    /// with `Shell::reapply_active_lang`, and it must deliver the
+    /// with `Shell::reapply_shown_langs`, and it must deliver the
     /// `NPPN_LANGCHANGED` notices the replacement queued once no borrow is
     /// held, as Win32's `refresh_udl_registry` does. Win32 relies on the
     /// same hand-maintained discipline — see its field doc.
@@ -220,12 +232,15 @@ impl GtkUiState {
         let udl_registry = &raw const self.shell.udl_registry;
         let ui = GtkUi {
             window: self.window.clone(),
-            editor: self.editor,
+            editor: self.editor(),
+            pane: self.shell.front_pane(),
+            main_editor: self.main_editor,
             second_view: self.second_view.as_ref().map(|view| view.editor),
             status: self.status.clone(),
             menu_row: self.menu_row.clone(),
             toolbar: self.toolbar.clone(),
             tabs: self.tabs.clone(),
+            second_tabs: self.second_view.as_ref().map(|view| view.tabs.clone()),
             udl_registry,
             colour_scheme: self.shell.colour_scheme(),
             docmap_editor: self.docmap_editor,

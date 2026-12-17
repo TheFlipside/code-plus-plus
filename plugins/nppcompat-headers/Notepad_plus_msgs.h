@@ -70,7 +70,10 @@
 
 /* Buffer / view queries -------------------------------------------- */
 
-/* v1: returns the HWND of the active Scintilla view. */
+/* v1: writes which view is in front through lParam, an int*: MAIN_VIEW
+ *     or SUB_VIEW. Its handle is the NppData one of that view. Returns
+ *     TRUE; FALSE, writing nothing, for a NULL lParam. Until Phase 5
+ *     Code++ always wrote MAIN_VIEW and returned 0. */
 #define NPPM_GETCURRENTSCINTILLA          (NPPMSG + 4)
 /* v1: writes the active buffer's lang-type id (LangType) through
  *     lParam, an int*, and returns TRUE; FALSE, writing nothing, for a
@@ -89,9 +92,9 @@
  *     wParam: not used.
  *     lParam: the selector, ALL_OPEN_FILES, PRIMARY_VIEW or
  *             SECOND_VIEW; any other answers 0.
- *     Code++ has one view, so its second view is always hidden. As
- *     Notepad++'s hidden second view does, it holds an empty "new 1"
- *     of its own, which ALL and SECOND count: SECOND is 1. Until
+ *     A view with no tab is hidden, the second one until a tab is moved
+ *     to it. As in Notepad++, a hidden view holds an empty "new 1" of
+ *     its own, which ALL and that view's selector count. Until
  *     Phase 5 Code++ read the selector from wParam, left untitled
  *     buffers out, and had no second-view buffer. */
 #define NPPM_GETNBOPENFILES               (NPPMSG + 7)
@@ -233,10 +236,10 @@ typedef struct sessionInfo_ {
 /* v2: NPPM_GETOPENFILENAMES for the main view's buffers only. */
 #define NPPM_GETOPENFILENAMESPRIMARY      (NPPMSG + 17)
 /* v2: NPPM_GETOPENFILENAMES for the second view's buffers only.
- *     Code++'s second view is always hidden and holds an empty
- *     "new 1" of its own, as Notepad++'s hidden second view does, so
- *     given an array of at least one slot it writes "new 1" and
- *     returns 1. Until Phase 5 it wrote nothing and returned 0. */
+ *     While that view is hidden it holds an empty "new 1" of its own,
+ *     as in Notepad++, so given an array of at least one slot this
+ *     writes "new 1" and returns 1. Until Phase 5 it wrote nothing and
+ *     returned 0. */
 #define NPPM_GETOPENFILENAMESSECOND       (NPPMSG + 18)
 
 /* Scintilla handle management -------------------------------------- */
@@ -377,8 +380,8 @@ typedef struct sessionInfo_ {
  *     active tab's encoding, the same path as
  *     NPPM_SETBUFFERENCODING(id, UNI_COOKIE). Returns the new
  *     encoding numeric (UNI_COOKIE) on success, -1 if the view has
- *     no active buffer. `wParam == 1` is the hidden second view's
- *     "new 1", as in Notepad++; until Phase 5 it answered -1. */
+ *     no active buffer. A hidden view's is its own "new 1", as in
+ *     Notepad++; until Phase 5 wParam 1 answered -1. */
 #define NPPM_ENCODESCI                    (NPPMSG + 26)
 /* v2: inverse of NPPM_ENCODESCI — convert the active buffer of the
  *     view at wParam to single-byte ANSI. Same metadata-flip path
@@ -391,8 +394,8 @@ typedef struct sessionInfo_ {
  *     wParam: the view, MAIN_VIEW or SUB_VIEW; any other means the
  *             view in front.
  *     lParam: the position in that view.
- *     A hidden view cannot be switched to, so the position is taken
- *     in the view in front; Code++'s second view is always hidden.
+ *     A hidden view cannot be switched to, so the position is then
+ *     taken in the view in front.
  *     Returns TRUE whether or not a buffer was activated, as
  *     Notepad++ does. Until Phase 5 Code++ returned FALSE for the
  *     second view, any other view, and a position past the last
@@ -548,8 +551,8 @@ typedef struct sessionInfo_ {
  *             slashes, not a relative path. A buffer named exactly
  *             wins over one whose name differs in ASCII case alone.
  *     Returns TRUE when a buffer in a shown view has that name, and
- *     FALSE otherwise. Never opens a file: use NPPM_DOOPEN for that. The
- *     hidden second view's "new 1" is in no shown view, so it is never
+ *     FALSE otherwise. Never opens a file: use NPPM_DOOPEN for that. A
+ *     hidden view's "new 1" is in no shown view, so it is never
  *     switched to. As Notepad++ 8.9.8.1 does, measured; until Phase 5
  *     Code++ opened a name it did not find as a file.
  *     The name is read whole, as a path is (see the note at
@@ -758,8 +761,8 @@ typedef struct CommunicationInfo_ {
  *             Notepad++ searches first (read from its source). A
  *             buffer is in one view only, so it changes nothing.
  *     Returns the position in its view, with bit 0x40000000 set if
- *     the buffer is in the second view: the hidden second view's own
- *     "new 1" answers 0x40000000. -1 if the buffer id is unknown. */
+ *     the buffer is in the second view, whose own "new 1" while it is
+ *     hidden answers 0x40000000. -1 if the buffer id is unknown. */
 #define NPPM_GETPOSFROMBUFFERID           (NPPMSG + 57)
 /* v1: the full path of the buffer whose id is in wParam: its file,
  *     or for an untitled buffer its name ("new 1").
@@ -939,9 +942,7 @@ typedef struct CommunicationInfo_ {
  *     restriction). Code++ always loads from the per-user dir, so
  *     this is unconditionally `TRUE`. */
 #define NPPM_GETAPPDATAPLUGINSALLOWED     (NPPMSG + 87)
-/* v3: returns the view in front, MAIN_VIEW or SUB_VIEW. Code++
- *     shows one view, and its second is always hidden → always
- *     MAIN_VIEW. */
+/* v3: returns the view in front, MAIN_VIEW or SUB_VIEW. */
 #define NPPM_GETCURRENTVIEW               (NPPMSG + 88)
 /* v3: BOOL NPPM_DOCSWITCHERDISABLECOLUMN(0, BOOL hide) and
  *     BOOL NPPM_DOCLISTDISABLEPATHCOLUMN(0, BOOL hide)

@@ -188,7 +188,7 @@ pub(crate) fn show() {
             .shell
             .active()
             .map_or_else(|| "Untitled".to_string(), codepp_shell::tab_display_name);
-        (st.editor, header)
+        (st.editor(), header)
     }) else {
         return;
     };

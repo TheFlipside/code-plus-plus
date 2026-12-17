@@ -94,7 +94,7 @@ pub fn show_goto() {
                 with_state(|st| {
                     // Zero-based for Scintilla; `line - 1` cannot
                     // underflow given the `>= 1` guard above.
-                    st.editor
+                    st.editor()
                         .send(codepp_scintilla_sys::SCI_GOTOLINE, line - 1, 0);
                 });
             }
@@ -206,13 +206,13 @@ fn open_dialog(page: u32) {
     // display-hostile one seeds nothing (see [`seedable_query`]).
     let selection = with_state(|st| {
         let start = st
-            .editor
+            .editor()
             .send(codepp_scintilla_sys::SCI_GETSELECTIONSTART, 0, 0);
         let end = st
-            .editor
+            .editor()
             .send(codepp_scintilla_sys::SCI_GETSELECTIONEND, 0, 0);
         if end > start {
-            read_selection(&st.editor)
+            read_selection(&st.editor())
         } else {
             String::new()
         }

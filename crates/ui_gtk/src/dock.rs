@@ -2068,7 +2068,7 @@ pub(crate) fn return_focus(before: Option<&(gtk::Window, Option<gtk::Widget>)>) 
     let Some((window, focus)) = before else {
         // Code++ was in the background: the editor gets focus for when
         // the user comes back.
-        if let Some(editor) = with_state(|st| st.sci_widget.clone()) {
+        if let Some(editor) = with_state(|st| st.editor_widget()) {
             editor.grab_focus();
         }
         return;

@@ -71,6 +71,14 @@ pub(crate) fn is_free() -> bool {
     CERTIFIED.with(Cell::get) == BORROWS.with(Cell::get)
 }
 
+/// Whether the host was free as the `main_wnd_proc` frame on the stack was
+/// entered, and no guarded plugin call holds the state: what is done from
+/// here, with every borrow of this frame's own ended, may take it.
+pub(crate) fn frame_is_free() -> bool {
+    FRAME_FREE.with(Cell::get)
+        && !crate::PLUGIN_CALL_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn certify() {
     CERTIFIED.with(|c| c.set(BORROWS.with(Cell::get)));
 }
@@ -206,8 +214,7 @@ pub(crate) unsafe fn relay(main: HWND, notification: *const SCNotification) {
     // Free when this frame was entered free, since the `WM_NOTIFY` arm
     // calls this before it takes the state, and no guarded plugin call
     // holds it.
-    let free = FRAME_FREE.with(Cell::get)
-        && !crate::PLUGIN_CALL_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    let free = frame_is_free();
     // A handler may run a message loop. What the workers bring would land
     // in it, and a load that lands can take the document that is raising
     // this off the view (`document_is_notifying`).

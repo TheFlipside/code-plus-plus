@@ -254,9 +254,10 @@ pub(crate) fn run(id: i32, command: TabCommand) {
         C::OpenInNewInstance => new_instance(id, false),
         C::ApplyColor(color) => apply_color(Some(color)),
         C::RemoveColor => apply_color(None),
-        // PowerShell is offered on Windows only, and the other views wait
-        // for a second view: none of these entries can be chosen here.
-        C::OpenContainingPowerShell | C::MoveToOtherView | C::CloneToOtherView => {}
+        C::MoveToOtherView => crate::panes::move_to_other_view(),
+        // PowerShell is offered on Windows only, and cloning is greyed:
+        // neither entry can be chosen here.
+        C::OpenContainingPowerShell | C::CloneToOtherView => {}
     }
 }
 

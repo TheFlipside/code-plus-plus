@@ -592,13 +592,13 @@ fn apply_pending_jump() {
         }
         let line0 = jump.line_no.saturating_sub(1) as usize;
         // Brings the line into view.
-        st.editor.send(SCI_GOTOLINE, line0, 0);
-        let line_start = st.editor.send(SCI_POSITIONFROMLINE, line0, 0).max(0) as usize;
+        st.editor().send(SCI_GOTOLINE, line0, 0);
+        let line_start = st.editor().send(SCI_POSITIONFROMLINE, line0, 0).max(0) as usize;
         // cols are UTF-8 byte offsets within the line — the same units
         // Scintilla positions use, so no re-encoding.
         let sel_start = line_start + jump.col_start as usize;
         let sel_end = line_start + jump.col_end as usize;
-        st.editor.send(SCI_SETSEL, sel_start, sel_end as isize);
+        st.editor().send(SCI_SETSEL, sel_start, sel_end as isize);
         st.fif_dock.pending_jump = None;
     });
 }

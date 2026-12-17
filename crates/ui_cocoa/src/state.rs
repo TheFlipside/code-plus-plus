@@ -39,7 +39,6 @@ use crate::docmap::DocMapPanel;
 use crate::fif::{FifDock, FifJob};
 use crate::menu::Actions;
 use crate::status::StatusBar;
-use crate::tabs::TabStrip;
 use crate::toolbar::Toolbar;
 use crate::workspace::WorkspacePanel;
 use crate::ScrollFloor;
@@ -60,7 +59,7 @@ pub struct CocoaUiState {
     /// **The keep-alive is the whole of how this backend satisfies that
     /// note.** `EditorHandle` is `Copy` with no lifetime, so the
     /// compiler will not catch a copy outliving the view; the guarantee
-    /// is structural — the view is created once in `run`, never
+    /// is structural — each view is created once, never
     /// destroyed, removed from its superview, or reassigned, and tabs
     /// get their own buffers through `SCI_SETDOCPOINTER` rather than
     /// through their own views. On this backend it is enforced one level
@@ -83,23 +82,26 @@ pub struct CocoaUiState {
     /// therefore a second view.
     #[allow(dead_code)]
     pub sci_ptr: *mut std::ffi::c_void,
-    /// Direct-call handle for the one Scintilla view. m2 is
-    /// single-view: tabs switch documents under it via
-    /// `SCI_SETDOCPOINTER`, exactly as the other two backends do.
-    pub editor: EditorHandle,
-    /// The hidden second view, once a plugin has been loaded: what plugins
-    /// are handed as `NppData._scintillaSecondHandle`
-    /// (`crate::plugin::ensure_second_view`).
+    /// Direct-call handle for the main view. Its tabs switch documents
+    /// under it via `SCI_SETDOCPOINTER`, exactly as the other two backends
+    /// do.
+    pub main_editor: EditorHandle,
+    /// The second view, once a plugin has been loaded or a tab has been
+    /// moved to it (`crate::plugin::ensure_second_view`). Plugins are handed
+    /// it as `NppData._scintillaSecondHandle`. [`Self::editor`] is the one
+    /// of the two in front.
     pub second_view: Option<SecondView>,
+    /// The two views' places in the window, each with its tab strip
+    /// (`crate::panes`).
+    pub columns: crate::panes::Columns,
+    /// The view the keyboard was last given to with the front.
+    pub keyboard_pane: codepp_shell::Pane,
     /// The horizontal floor's memory for [`Self::sci_view`]. Kept with the
     /// view because it is that view's: every view the floor runs on has
     /// its own. See `crate::clamp_scroll_width_to_viewport`.
     pub scroll_floor: ScrollFloor,
     /// The 7-part status bar.
     pub status: StatusBar,
-    /// The tab strip. Purely a selector — the one Scintilla view is its
-    /// sibling, not its child. See [`crate::tabs`].
-    pub tabs: TabStrip,
     /// The toolbar. Held so its three functional toggles can be repainted
     /// when a View setting is changed from the menu instead of from here.
     pub toolbar: Toolbar,
@@ -131,7 +133,7 @@ pub struct CocoaUiState {
     /// The dock area between the toolbar and the status bar — the view
     /// `crate::dock` carves side bands out of. See [`CocoaUi::dock_area`].
     pub dock_area: Retained<crate::dock::DockArea>,
-    /// Tab strip + editor + FIF dock, the one cell the dock area carves
+    /// The editor columns + FIF dock, the one cell the dock area carves
     /// around. See [`CocoaUi::editor_cell`].
     pub editor_cell: Retained<NSView>,
     /// The modeless Find/Replace panel, built on first use and then kept
@@ -144,14 +146,16 @@ pub struct CocoaUiState {
     pub shell: Shell,
 }
 
-/// The hidden second editor view. Made once, then held for the process
-/// like the main one, and for the same reason
+/// The second editor view, hidden while it has no tab. Made once, then held
+/// for the process like the main one, and for the same reason
 /// ([`CocoaUiState::sci_view`]).
 pub struct SecondView {
     /// The view, holding the reference `scintilla_cocoa_new` returned.
     pub second_sci_view: Retained<NSView>,
     /// Its direct-call handle.
     pub editor: EditorHandle,
+    /// Its horizontal floor's memory ([`CocoaUiState::scroll_floor`]).
+    pub scroll_floor: ScrollFloor,
 }
 
 impl SecondView {
@@ -167,23 +171,27 @@ impl SecondView {
 /// is the whole point of [`CocoaUiState::split`].
 pub struct CocoaUi {
     pub window: Retained<NSWindow>,
-    /// The Scintilla view, so [`CocoaUi::relayout_chrome`] can resize it.
+    /// The view the methods that act on "the editor" act on: the one in
+    /// front, until [`codepp_shell::UiPlatform::use_pane`] says otherwise.
+    pub editor: EditorHandle,
+    /// Which of the two [`Self::editor`] is.
+    pub pane: codepp_shell::Pane,
+    pub main_editor: EditorHandle,
+    /// The second view's handle, once it is made
+    /// ([`CocoaUiState::second_view`]).
+    pub second_view: Option<EditorHandle>,
+    /// The two views' columns, so [`CocoaUi::relayout_chrome`] can resize
+    /// them.
     ///
-    /// **Why the view and not just the handle.** Hiding a chrome strip has
-    /// to give the freed band back to the editor, and that is a *frame*
+    /// **Why the views and not just the handles.** Hiding a chrome strip
+    /// has to give the freed band back to the editor, and that is a *frame*
     /// change on the view — `EditorHandle` addresses the Scintilla
-    /// document, not the `NSView`. It has to live here rather than be
+    /// document, not the `NSView`. They have to live here rather than be
     /// fetched through `with_state`, because every trait method runs
     /// *inside* a `with_state` borrow already and a nested one is declined.
-    pub sci_view: Retained<NSView>,
-    pub editor: EditorHandle,
-    /// The hidden second view's handle ([`CocoaUiState::second_view`]):
-    /// styled and set up with the main view, and changed places with it by
-    /// [`codepp_shell::UiPlatform::swap_views`].
-    pub second_view: Option<EditorHandle>,
+    pub columns: crate::panes::Columns,
     pub status: StatusBar,
     pub menu: Retained<NSMenu>,
-    pub tabs: TabStrip,
     pub toolbar: Toolbar,
     /// The results dock, so [`CocoaUi::relayout_chrome`] can give it its
     /// band and take it back when it is closed.
@@ -195,8 +203,8 @@ pub struct CocoaUi {
     /// layout method reaches it through the dock's own thread-local
     /// rather than through this struct.
     pub dock_area: Retained<crate::dock::DockArea>,
-    /// The editor cell the dock places at `DockFrame::editor`; the
-    /// tab strip, editor and FIF dock are laid out inside its bounds.
+    /// The editor cell the dock places at `DockFrame::editor`; the two
+    /// views' columns and the FIF dock are laid out inside its bounds.
     pub editor_cell: Retained<NSView>,
     /// Read-only pointer to `Shell.udl_registry` for the UDL
     /// container-lexer path. `apply_lang` runs inside a `drain` (the
@@ -216,7 +224,7 @@ pub struct CocoaUi {
     /// the new ids, through `with_state` **only** (no `CocoaUi` on the
     /// stack), so this pointer never observes a `&mut UdlRegistry`. Only
     /// then may it split, in a later step, to show the tab in front again
-    /// with `Shell::reapply_active_lang`, and it must deliver the
+    /// with `Shell::reapply_shown_langs`, and it must deliver the
     /// `NPPN_LANGCHANGED` notices the replacement queued once no borrow is
     /// held, as Win32's `refresh_udl_registry` does. All three backends
     /// rely on the same hand-maintained discipline.
@@ -243,12 +251,13 @@ impl CocoaUiState {
         let udl_registry = &raw const self.shell.udl_registry;
         let ui = CocoaUi {
             window: self.window.clone(),
-            sci_view: self.sci_view.clone(),
-            editor: self.editor,
+            editor: self.editor(),
+            pane: self.shell.front_pane(),
+            main_editor: self.main_editor,
             second_view: self.second_view.as_ref().map(|view| view.editor),
+            columns: self.columns.clone(),
             status: self.status.clone(),
             menu: self.menu.clone(),
-            tabs: self.tabs.clone(),
             toolbar: self.toolbar.clone(),
             fif_dock: self.fif_dock.clone(),
             dock_area: self.dock_area.clone(),

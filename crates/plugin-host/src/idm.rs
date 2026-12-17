@@ -3,9 +3,8 @@
 //! `NPPM_MENUCOMMAND` or a `WM_COMMAND`, which `codepp_shell`'s
 //! `host_command` reads for every backend, and can mark with
 //! `NPPM_SETMENUITEMCHECK`; the base the User Defined Language rows
-//! count from (`NPPM_GETNBUSERLANG`), the
-//! auto-completion commands, which Code++ does not map but which its
-//! plugin commands must not be numbered on, and the two that bound
+//! count from (`NPPM_GETNBUSERLANG`), the auto-completion commands,
+//! which Code++ does not map but which its plugin commands must not be numbered on, and the two that bound
 //! where Code++'s own Win32 commands may be numbered: Print Now and
 //! the lowest of the other ids Notepad++ numbers below its menu
 //! sections.
@@ -198,16 +197,17 @@ pub const IDM_VIEW_TAB_COLOUR_5: i32 = IDM_VIEW + 115;
 pub const IDM_VIEW_TAB_START: i32 = IDM_VIEW + 116;
 /// View → Tab → Last Tab.
 pub const IDM_VIEW_TAB_END: i32 = IDM_VIEW + 117;
-/// Move the document to the other view: the lowest of the ids
+/// Move the document to the other view. Also the lowest of the ids
 /// Notepad++ numbers below its menu sections, after
 /// [`IDM_FILE_PRINTNOW`]. Every other is at or above it: five more
 /// View commands up to 10006, its Window menu's from 11001, its tab
 /// drop-down list's from 14001, and the ranges it gives macros, Run
-/// menu commands and plugin commands, from 20000 to 24999. Code++ has no
-/// second view, so it maps no command to this one and the next, and it
+/// menu commands and plugin commands, from 20000 to 24999. Code++
 /// numbers its own Win32 commands below this one and off Print Now, for
 /// the reason given there.
 pub const IDM_VIEW_GOTO_ANOTHER_VIEW: i32 = 10_001;
+/// Go to the other view.
+pub const IDM_VIEW_SWITCHTO_OTHER_VIEW: i32 = IDM_VIEW + 72;
 /// Move the document to a new instance.
 pub const IDM_VIEW_GOTO_NEW_INSTANCE: i32 = 10_003;
 /// Open the document in a new instance as well.
@@ -561,6 +561,11 @@ mod tests {
         ("IDM_VIEW_ZOOMIN", IDM_VIEW_ZOOMIN, 44_023),
         ("IDM_VIEW_ZOOMOUT", IDM_VIEW_ZOOMOUT, 44_024),
         ("IDM_VIEW_ZOOMRESTORE", IDM_VIEW_ZOOMRESTORE, 44_033),
+        (
+            "IDM_VIEW_SWITCHTO_OTHER_VIEW",
+            IDM_VIEW_SWITCHTO_OTHER_VIEW,
+            44_072,
+        ),
         (
             "IDM_VIEW_GOTO_ANOTHER_VIEW",
             IDM_VIEW_GOTO_ANOTHER_VIEW,

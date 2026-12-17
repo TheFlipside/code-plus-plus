@@ -87,7 +87,7 @@ use crate::state::with_state;
 /// anywhere legitimate.
 static VALID_SCI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-/// The hidden second view, for the same check, once
+/// The second view, for the same check, once
 /// [`ensure_second_view`] has made it. Written once, before any plugin is
 /// handed it.
 static SECOND_SCI: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -107,8 +107,7 @@ fn npp_sentinel() -> *mut c_void {
     std::ptr::addr_of!(NPP_SENTINEL).cast_mut().cast::<c_void>()
 }
 
-/// Whether `hwnd` is one of the host's own editor views: the main one, or
-/// the hidden second one.
+/// Whether `hwnd` is one of the host's own two editor views.
 fn is_valid_scintilla(hwnd: *mut c_void) -> bool {
     !hwnd.is_null()
         && [&VALID_SCI, &SECOND_SCI]
@@ -437,7 +436,7 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
             plugin_menu: std::ptr::null_mut(),
             main_menu: std::ptr::null_mut(),
         };
-        let editor = st.editor;
+        let editor = st.editor();
         let dirty_before = editor.send(SCI_GETMODIFY, 0, 0) != 0;
         let cached_before: Vec<bool> = st.shell.tabs.iter().map(|t| t.dirty).collect();
         let pre_active = st.shell.active_tab;
@@ -472,7 +471,7 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     };
     // A dispatch can move `active_tab` without a rebind —
     // `NPPM_SWITCHTOFILE`, `NPPM_ACTIVATEDOC`, an `NPPM_DOOPEN` that
-    // dedupes onto an open tab — leaving the single view on the previous
+    // dedupes onto an open tab — leaving the view on the previous
     // tab's document while `Shell` believes another is active. That is
     // the split DESIGN.md calls the most damaging this crate can
     // produce: a save takes its path from the active tab and its bytes
@@ -1835,7 +1834,7 @@ pub(crate) fn add_toolbar_icon(
 }
 
 /// The `NppData` handed to each plugin's `setInfo`: the npp sentinel and
-/// both editor views, the hidden second one made if need be. Called with
+/// both editor views, the second one made if need be. Called with
 /// no state borrow held.
 fn npp_data() -> NppData {
     let second = ensure_second_view();
@@ -1847,24 +1846,23 @@ fn npp_data() -> NppData {
     }
 }
 
-/// The hidden second view plugins are handed as `_scintillaSecondHandle`,
-/// made now if it has not been: a Scintilla widget beside the main one,
-/// never shown, set up and styled as the main view is, holding the `new 1`
-/// the buffer messages know as `codepp_shell::SECOND_VIEW_BUFFER_ID`.
+/// The second view, with its tab strip, made now if it has not been: a
+/// Scintilla widget beside the main one, set up and styled as that is, and
+/// hidden until a tab is moved to it. Plugins are handed it as
+/// `_scintillaSecondHandle`, and while it is hidden it holds the `new 1` the
+/// buffer messages know as `codepp_shell::SECOND_VIEW_BUFFER_ID`.
 /// `ui_win32::ensure_second_view` says why plugins need it, and what was
 /// measured of Notepad++'s. What it notifies goes to `beNotified`, as the
 /// main view's notifications do, with its own handle.
 ///
-/// Made right before the first plugin is loaded, since only plugins can
-/// reach it, so a session that loads none does without it (DESIGN.md §8).
-/// Null if it cannot be made, logged, and tried again at the next plugin.
-/// Called on the UI thread with no state borrow held.
-fn ensure_second_view() -> *mut c_void {
+/// Made right before the first plugin is loaded, or a tab is moved to it, so
+/// a session that does neither does without it (DESIGN.md §8). Null if it
+/// cannot be made, logged, and tried again the next time. Called on the UI
+/// thread with no state borrow held.
+pub(crate) fn ensure_second_view() -> *mut c_void {
     use glib::translate::FromGlibPtrNone;
-    let Some((made, main)) = with_state(|st| {
-        let made = st.second_view.as_ref().map(crate::state::SecondView::ptr);
-        (made, st.sci_widget.clone())
-    }) else {
+    let Some(made) = with_state(|st| st.second_view.as_ref().map(crate::state::SecondView::ptr))
+    else {
         return std::ptr::null_mut();
     };
     if let Some(ptr) = made {
@@ -1888,44 +1886,46 @@ fn ensure_second_view() -> *mut c_void {
     };
     // Kept before anything else has it, so that a state that cannot be had
     // leaves nothing behind.
+    let strip = crate::tabs::TabStrip::new();
     let kept = crate::state::SecondView {
         second_widget: second_widget.clone(),
         editor,
+        tabs: strip.clone(),
     };
     if with_state(|st| st.second_view = Some(kept)).is_none() {
         return std::ptr::null_mut();
     }
     SECOND_SCI.store(ptr, Ordering::Release);
-    // Beside the main view, hidden, so that the host's checks of what a
-    // plugin hands it know the widget as one in the host's window. With no
-    // borrow held, since adding it to a realized window realizes it.
-    second_widget.set_no_show_all(true);
-    if let Some(cell) = main
-        .parent()
-        .and_then(|pane| pane.parent())
-        .and_then(|cell| cell.downcast::<gtk::Box>().ok())
-    {
-        cell.pack_start(&second_widget, false, false, 0);
-    } else {
-        tracing::warn!("the second view has no place in the window; it is in none");
+    // Beside the main view, hidden. The signal handlers of both its widgets
+    // ask for the state, so the column is built with no borrow held: adding
+    // it to a realized window realizes it.
+    let placed = with_state(|st| {
+        let hidden = !st.tabs.notebook.get_visible();
+        (st.columns.paned.clone(), hidden)
+    });
+    if let Some((paned, strip_hidden)) = placed {
+        let column = crate::panes::second_column(&paned, &strip, &second_widget);
+        strip.notebook.set_visible(!strip_hidden);
+        with_state(|st| st.columns.second = Some(column));
     }
     crate::seed_horizontal_scroll(&editor);
     crate::platform::prepare_new_document(&editor);
     crate::connect_sci_relay(&second_widget);
+    crate::connect_view(&second_widget, editor, &strip, codepp_shell::Pane::Second);
     let styled = with_state(|st| {
-        editor.mirror_view_settings(&st.editor);
+        editor.mirror_view_settings(&st.editor());
         let (shell, mut ui) = st.split();
         // The new view alone: styling the main one again would put its
         // whole document through the lexer.
-        let main = std::mem::replace(&mut ui.editor, editor);
+        let main = std::mem::replace(&mut ui.main_editor, editor);
         ui.second_view = None;
         codepp_shell::UiPlatform::apply_default_style(&mut ui, &shell.styles);
         shell.apply_vertical_edge(&mut ui);
-        ui.editor = main;
+        ui.main_editor = main;
         ui.second_view = Some(editor);
-        shell.reapply_second_view_lang(&mut ui);
+        shell.reapply_other_view_lang(&mut ui);
     });
-    tracing::debug!(styled = styled.is_some(), "made the hidden second view");
+    tracing::debug!(styled = styled.is_some(), "made the second view");
     ptr
 }
 
@@ -1944,7 +1944,7 @@ pub(crate) fn discover() {
     let _ = MAIN_THREAD.set(std::thread::current().id());
     // Cache the host's Scintilla widget pointer for `plugin_dispatch`'s
     // identity check (see [`VALID_SCI`]). Runs once at startup, when the
-    // single view already exists.
+    // main view already exists.
     if let Some(sci) = with_state(|st| st.sci_ptr) {
         VALID_SCI.store(sci, Ordering::Release);
     }
@@ -4886,7 +4886,7 @@ pub(crate) mod host_made_tests {
         );
     }
 
-    /// The hidden second view is routed `SCI_*` as the main one is, and
+    /// The second view is routed `SCI_*` as the main one is, and
     /// like it is neither a dock panel nor a place for a widget.
     fn the_second_view_is_the_hosts() {
         // SAFETY: GTK is initialised, and the floating reference is sunk
@@ -5844,11 +5844,12 @@ mod sci_relay_guards {
         code_only(&fn_body(src, name)).split_whitespace().collect()
     }
 
-    /// The hidden second view is made once, only when there is a plugin to
-    /// load, set up and styled as the main view is, and follows every change
-    /// of a View setting. The twin of `ui_win32`'s guard.
+    /// The second view is made once, by a plugin's load when there is one to
+    /// load, set up and styled as the main view is, and the two follow each
+    /// other in every change of a View setting. The twin of `ui_win32`'s
+    /// guard.
     #[test]
-    fn the_second_view_is_made_for_the_first_plugin_and_follows_the_main_one() {
+    fn the_second_view_is_made_for_the_first_plugin_and_set_up_as_the_main_one() {
         let src = include_str!("plugin.rs");
         let pass = squashed(src, "load_plugins_where");
         let pending = pass
@@ -5873,14 +5874,15 @@ mod sci_relay_guards {
             "HostPlumbing::enter();",
             "ifwith_state(|st|st.second_view=Some(kept)).is_none(){returnstd::ptr::null_mut();}",
             "SECOND_SCI.store(ptr,Ordering::Release);",
-            "second_widget.set_no_show_all(true);",
+            "second_column(&paned,&strip,&second_widget);",
             "seed_horizontal_scroll(&editor);",
             "prepare_new_document(&editor);",
             "connect_sci_relay(&second_widget);",
-            "editor.mirror_view_settings(&st.editor);",
+            "connect_view(&second_widget,editor,&strip,codepp_shell::Pane::Second);",
+            "editor.mirror_view_settings(&st.editor());",
             "apply_default_style(&mutui,&shell.styles);",
             "shell.apply_vertical_edge(&mutui);",
-            "shell.reapply_second_view_lang(&mutui);",
+            "shell.reapply_other_view_lang(&mutui);",
         ] {
             at += made[at..]
                 .find(step)
@@ -5888,10 +5890,11 @@ mod sci_relay_guards {
         }
         assert!(
             squashed(include_str!("menu.rs"), "toggle_view_setting").contains(
-                "apply_view_settings(&st.editor,view);ifletSome(second)=&st.second_view\
-                 {second.editor.mirror_view_settings(&st.editor);}st.shell.set_view_settings(view);"
+                "apply_view_settings(&editor,view);ifletSome(other)=\
+                 st.view(st.shell.front_pane().other()){other.mirror_view_settings(&editor);}\
+                 st.shell.set_view_settings(view);"
             ),
-            "a View setting changes without the second view following"
+            "a View setting changes without the other view following"
         );
     }
 
@@ -5914,11 +5917,7 @@ mod sci_relay_guards {
         let relay = run
             .find("connect_sci_relay(&sci_widget);")
             .expect("`run` no longer connects the relay");
-        for later in [
-            "connect_perf_probes(",
-            "connect_sci_notify(",
-            "connect_file_drop(",
-        ] {
+        for later in ["connect_perf_probes(", "connect_view("] {
             let at = run
                 .find(later)
                 .unwrap_or_else(|| panic!("`run` no longer has `{later}`"));
@@ -5928,8 +5927,11 @@ mod sci_relay_guards {
                  may run ahead of the plugins'"
             );
         }
-        // Every other `sci-notify` handler of the editor is connected in
-        // one of the three functions above.
+        // Every other `sci-notify` handler of an editor is connected in one
+        // of the two, or of the two `connect_view` calls.
+        for called in ["connect_sci_notify(", "connect_file_drop("] {
+            assert!(squashed(lib, "connect_view").contains(called), "{called}");
+        }
         let code = strip_test_modules(&code_only(lib));
         for name in [
             "connect_perf_probes",
@@ -5969,10 +5971,10 @@ mod sci_relay_guards {
         );
         // Nor does it hand the editor's widget to anything that might,
         // out of this guard's sight: before the relay the widget is made
-        // and packed into its pane, and named nowhere else.
+        // and packed into its column, and named nowhere else.
         let before = &run[..relay];
         assert!(before.contains("letsci_widget="));
-        assert!(before.contains("editor_dock_paned.pack1(&sci_widget,true,false);"));
+        assert!(before.contains("panes::Columns::new(&tab_strip,&sci_widget);"));
         assert_eq!(
             before.matches("sci_widget").count(),
             2,

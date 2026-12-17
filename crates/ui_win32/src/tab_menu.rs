@@ -49,7 +49,7 @@ const ID_TAB_COPY_DIR_PATH: u16 = 1073;
 const ID_TAB_MOVE_LEFTMOST: u16 = 1074;
 /// Move the active tab to the end of the strip.
 const ID_TAB_MOVE_RIGHTMOST: u16 = 1075;
-/// Move to Other View. Not implemented: the entry is always greyed.
+/// Move the active tab to the other editor view.
 const ID_TAB_MOVE_OTHER_VIEW: u16 = 1076;
 /// Clone to Other View. Not implemented: the entry is always greyed.
 const ID_TAB_CLONE_OTHER_VIEW: u16 = 1077;
@@ -153,7 +153,7 @@ pub(crate) unsafe fn show(main_hwnd: HWND, idx: usize, screen: POINT) {
         // the shell's record of a restored buffer that is not on disk.
         let dirty = tab.dirty
             || state.shell.is_unsaved_restore(tab.id)
-            || state.editor.send(SCI_GETMODIFY, 0, 0) != 0;
+            || state.editor().send(SCI_GETMODIFY, 0, 0) != 0;
         (tab.id, state.shell.tab_context_menu(idx, dirty))
     };
     let (tab_id, items) = items;
@@ -387,15 +387,12 @@ pub(crate) unsafe fn run_command(hwnd: HWND, id: u16) {
                 return;
             };
             if state.shell.set_tab_color(idx, color) {
-                let tab_hwnd = state.tab_hwnd;
-                unsafe {
-                    let _ =
-                        windows::Win32::Graphics::Gdi::InvalidateRect(Some(tab_hwnd), None, false);
-                }
+                state.invalidate_tab(idx);
             }
         }
-        // Move to Other View and Clone to Other View wait for a second
-        // view; their entries are greyed, so nothing should post them.
+        ID_TAB_MOVE_OTHER_VIEW => unsafe { super::panes::move_to_other_view(hwnd) },
+        // Clone to Other View is not there yet: its entry is greyed, so
+        // nothing should post it.
         _ => {}
     }
 }
@@ -416,7 +413,7 @@ unsafe fn new_instance(hwnd: HWND, close_here: bool) {
         };
         let dirty = tab.dirty
             || state.shell.is_unsaved_restore(tab.id)
-            || state.editor.send(SCI_GETMODIFY, 0, 0) != 0;
+            || state.editor().send(SCI_GETMODIFY, 0, 0) != 0;
         let id = tab.id;
         state
             .shell

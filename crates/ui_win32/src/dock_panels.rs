@@ -2967,7 +2967,7 @@ extern "system" fn dock_side_splitter_wnd_proc(
                         return None;
                     }
                     state.dock_layout.set_side_size(drag.side, rendered);
-                    Some(state.scintilla_hwnd)
+                    Some(state.editor_hwnd())
                 });
                 if let Some(scintilla) = apply {
                     {

@@ -106,7 +106,7 @@ pub(crate) fn print_now() {
 fn run_operation(action: PrintOperationAction, error_title: &str, no_dialog: bool) {
     // Capture everything the operation needs up front, under one short
     // borrow that is dropped before `run` spins its nested main loop.
-    // `EditorHandle` is `Copy` and outlives the process (the single view is
+    // `EditorHandle` is `Copy` and outlives the process (an editor view is
     // never destroyed), so it can move into the `'static` signal closures
     // without a `with_state` hop on the hot path — which also means the
     // closures never re-enter `with_state` and cannot be declined.
@@ -115,7 +115,7 @@ fn run_operation(action: PrintOperationAction, error_title: &str, no_dialog: boo
             .shell
             .active()
             .map_or_else(|| "Untitled".to_owned(), codepp_shell::tab_display_name);
-        (st.editor, name, st.window.clone())
+        (st.editor(), name, st.window.clone())
     }) else {
         return;
     };
@@ -130,7 +130,7 @@ fn run_operation(action: PrintOperationAction, error_title: &str, no_dialog: boo
 
     // Freeze background drains for the span of `run`: it spins a nested main
     // loop (dialog + the print callbacks), during which a worker wake could
-    // otherwise `drain_shell` and rebind the single view to a different
+    // otherwise `drain_shell` and rebind the view to a different
     // document mid-print — sliding the wrong buffer under `SCI_FORMATRANGEFULL`
     // between pages. The same guard the close-confirm modal uses; deferred
     // wakes flush once the freeze lifts. (A *synchronous* GTK signal reaching

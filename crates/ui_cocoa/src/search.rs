@@ -205,7 +205,7 @@ fn open_panel(page: isize) {
         };
         with_state(|st| st.find_replace = Some(dialog));
     }
-    let selection = with_state(|st| read_selection(&st.editor)).unwrap_or_default();
+    let selection = with_state(|st| read_selection(&st.editor())).unwrap_or_default();
     // Seed the Find-in-Files directory with the active file's folder on
     // first open, matching Notepad++ — only when the field is empty, so a
     // user's own entry is never clobbered.
@@ -494,7 +494,7 @@ pub(crate) fn show_goto() {
         return;
     };
     with_state(|st| {
-        st.editor
+        st.editor()
             .send(codepp_scintilla_sys::SCI_GOTOLINE, zero_based, 0);
     });
 }

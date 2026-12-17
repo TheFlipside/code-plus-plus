@@ -3,12 +3,13 @@
 //! Scintilla notifies its parent of everything that happens to a view,
 //! whoever caused it, and the host passes those notifications on to
 //! plugins (DESIGN.md §7.4, the entry on relaying `SCN_*`). Some of what
-//! the host does to the one view is not an edit anybody made: it puts a
+//! the host does to a view is not an edit anybody made: it puts a
 //! file's text in after a load, or shows another tab's document for a
 //! moment to read or write it. Notepad++ does that work on a view of its
 //! own, or with the view's modification events masked off, so its plugins
-//! never hear of it. Code++ has one view, so it marks that work instead,
-//! and nothing Scintilla notifies while the mark is up is passed on.
+//! never hear of it. Code++ does it in the views it shows, so it marks that
+//! work instead, and nothing Scintilla notifies while the mark is up is
+//! passed on.
 //!
 //! The mark is per thread: Scintilla notifies on the thread that drives
 //! it, which is the UI thread.

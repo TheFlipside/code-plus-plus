@@ -308,10 +308,6 @@ impl Bridge<'_> {
 }
 
 impl HostServices for Bridge<'_> {
-    fn current_scintilla_hwnd(&self) -> Hwnd {
-        self.main_view().0
-    }
-
     fn scintilla_hwnd_for_view(&self, view: i32) -> Hwnd {
         match view {
             0 => self.0.env.sci[0].0,

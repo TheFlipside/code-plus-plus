@@ -168,7 +168,11 @@ pub(crate) fn show(id: i32, event: &NSEvent) {
         Some((
             st.shell.tab_context_menu(idx, dirty),
             st.actions.clone(),
-            st.tabs.container.clone(),
+            st.columns
+                .of(st.shell.front_pane())?
+                .strip
+                .container
+                .clone(),
         ))
     });
     let Some(Some((items, actions, anchor))) = built else {
@@ -380,11 +384,10 @@ pub(crate) fn run(command: TabCommand, id: i32) {
         }
         TabCommand::ApplyColor(color) => set_color(Some(color)),
         TabCommand::RemoveColor => set_color(None),
-        // There is no PowerShell entry on this platform, and the two
-        // other-view entries are always greyed.
-        TabCommand::OpenContainingPowerShell
-        | TabCommand::MoveToOtherView
-        | TabCommand::CloneToOtherView => {}
+        TabCommand::MoveToOtherView => crate::panes::move_to_other_view(),
+        // There is no PowerShell entry on this platform, and cloning is
+        // always greyed.
+        TabCommand::OpenContainingPowerShell | TabCommand::CloneToOtherView => {}
     }
 }
 
@@ -480,14 +483,18 @@ fn set_color(color: Option<TabColor>) {
 /// Cancel; a close that does not happen ends the run. `ui_gtk`'s
 /// `close_multiple_documents`.
 fn close_multiple(kind: CloseMultiKind) {
-    let Some(Some((keeper, count))) =
-        with_state(|st| st.shell.active().map(|t| (t.id, st.shell.tabs.len())))
-    else {
+    // The view it starts in too, which closing a tab of the other one would
+    // change.
+    let Some(Some((keeper, pane, count))) = with_state(|st| {
+        st.shell
+            .active()
+            .map(|t| (t.id, t.pane, st.shell.tabs.len()))
+    }) else {
         return;
     };
     for _ in 0..count {
         let target = with_state(|st| {
-            codepp_shell::pick_next_close_target(&st.shell.tabs, kind, keeper)
+            codepp_shell::pick_next_close_target(&st.shell.tabs, kind, keeper, pane)
                 .and_then(|idx| st.shell.tabs.get(idx).map(|t| t.id))
         })
         .flatten();
@@ -668,10 +675,11 @@ fn move_to_trash(id: i32) {
     let marked = with_state(|st| {
         let tab = st.shell.active().filter(|t| t.id == id)?;
         let bound = st
-            .editor
+            .editor()
             .send(codepp_scintilla_sys::SCI_GETDOCPOINTER, 0, 0);
         (tab.scintilla_doc != 0 && bound == tab.scintilla_doc).then(|| {
-            st.editor.send(codepp_scintilla_sys::SCI_SETSAVEPOINT, 0, 0);
+            st.editor()
+                .send(codepp_scintilla_sys::SCI_SETSAVEPOINT, 0, 0);
         })
     });
     if !matches!(marked, Some(Some(()))) {

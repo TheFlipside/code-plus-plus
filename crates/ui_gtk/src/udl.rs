@@ -117,7 +117,8 @@ pub(crate) fn language_rows() -> Option<Vec<(i32, String)>> {
     })
 }
 
-/// Handle an `SCN_STYLENEEDED` for the active buffer if it is a UDL.
+/// Handle an `SCN_STYLENEEDED` of `pane`'s editor for the tab it shows, if
+/// that is in a UDL.
 /// `target` is the notification's `position` — the byte offset up to which
 /// Scintilla wants styling. Called from the dedicated `sci-notify` handler
 /// in `lib.rs`.
@@ -127,15 +128,15 @@ pub(crate) fn language_rows() -> Option<Vec<(i32, String)>> {
 /// `SCI_SETSTYLING` fires a reentrant `SCN_MODIFIED` that re-enters the
 /// `sci-notify` handlers, and a still-held `with_state` borrow would make
 /// them silently no-op. The GTK analogue of the Win32 borrow-drop.
-pub(crate) fn on_style_needed(target: usize) {
+pub(crate) fn on_style_needed(pane: codepp_shell::Pane, target: usize) {
     let captured = with_state(|st| {
-        let tab = st.shell.active()?;
+        let tab = &st.shell.tabs[st.shell.front_of(pane)?];
         let lang_id = tab.lang.as_npp_id();
         if !codepp_udl::is_udl_lang_id(lang_id) {
             return None;
         }
         let entry = st.shell.udl_registry.find_by_lang_type_id(lang_id)?;
-        Some((st.editor, std::sync::Arc::clone(&entry.compiled)))
+        Some((st.view(pane)?, std::sync::Arc::clone(&entry.compiled)))
     });
     // Outer `None`: re-entrant or uninstalled state. Inner `None`: the
     // active buffer isn't a UDL, or its registry entry vanished. Either

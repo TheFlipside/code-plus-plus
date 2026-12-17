@@ -44,6 +44,7 @@ mod fif;
 mod input_gate;
 mod instance;
 mod menu;
+mod panes;
 mod platform;
 mod plugin;
 mod preferences;
@@ -74,7 +75,7 @@ use codepp_core::perf::Perf;
 use codepp_editor::EditorHandle;
 use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_scintilla_sys::scintilla_new;
-use codepp_shell::{PendingDialog, SessionRestoreEntry, Shell};
+use codepp_shell::{Pane, PendingDialog, SessionRestoreEntry, Shell};
 
 use state::with_state;
 use state::GtkUiState;
@@ -225,11 +226,11 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     let toolbar = toolbar::build_toolbar(window.scale_factor());
     layout.pack_start(&toolbar, false, false, 0);
 
-    // Tab strip: a sibling above the editor, not a parent; its empty pages
-    // collapse to zero height. See `tabs`. Packed into the editor cell
-    // below rather than into `layout` directly, so a panel docked to the
+    // The main view's tab strip: a sibling above the editor, not a parent;
+    // its empty pages collapse to zero height. See `tabs`. In the editor
+    // cell below rather than in `layout` directly, so a panel docked to the
     // Top side sits above the strip — the cell the dock area carves
-    // around is tab strip + editor + FIF dock, as on Win32.
+    // around is the views with their strips + FIF dock, as on Win32.
     let tab_strip = tabs::TabStrip::new();
 
     // SAFETY: `gtk::init` succeeded above, which is `scintilla_new`'s
@@ -264,14 +265,14 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     // while the dock keeps its dragged height — the GTK analogue of
     // Win32's dock splitter.
     let editor_dock_paned = gtk::Paned::new(gtk::Orientation::Vertical);
-    editor_dock_paned.pack1(&sci_widget, true, false);
+    let columns = panes::Columns::new(&tab_strip, &sci_widget);
+    editor_dock_paned.pack1(&columns.paned, true, false);
     let fif_dock = fif::build_dock(&editor_dock_paned);
 
-    // The editor cell: tab strip over the editor/FIF column. This is the
-    // one widget the dock area carves the side bands around, placed at
+    // The editor cell: the two views' columns over the FIF dock. This is
+    // the one widget the dock area carves the side bands around, placed at
     // `DockFrame::editor` on every layout pass and never reparented.
     let editor_cell = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    editor_cell.pack_start(&tab_strip.notebook, false, false, 0);
     editor_cell.pack_start(&editor_dock_paned, true, true, 0);
 
     // The two dockable panels' content — built once here, hosted by the
@@ -327,8 +328,9 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
         window: window.clone(),
         sci_widget: sci_widget.clone(),
         sci_ptr,
-        editor,
+        main_editor: editor,
         second_view: None,
+        columns,
         docmap_sci: docmap_widget.clone(),
         docmap_editor,
         status,
@@ -345,11 +347,8 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     }));
     state::install(&st);
 
-    connect_sci_notify(&sci_widget, editor);
-
-    connect_file_drop(&window, &sci_widget);
-
-    connect_tab_strip_signals(&tab_strip);
+    connect_view(&sci_widget, editor, &tab_strip, Pane::Main);
+    connect_window_drop(&window);
 
     // --- Startup work ---------------------------------------------
     // The scheme first: the startup styling below is in its colours.
@@ -535,20 +534,35 @@ fn connect_sci_relay(sci_widget: &gtk::Widget) {
     });
 }
 
-/// Wire the three `sci-notify` handlers. Split out of `run` for length.
+/// Wire an editor view and its tab strip: everything but the relay to the
+/// plugins ([`connect_sci_relay`]), which has to come first.
+pub(crate) fn connect_view(
+    sci_widget: &gtk::Widget,
+    editor: EditorHandle,
+    strip: &tabs::TabStrip,
+    pane: Pane,
+) {
+    connect_sci_notify(sci_widget, editor, pane);
+    connect_file_drop(sci_widget);
+    connect_tab_strip_signals(strip, pane);
+}
+
+/// Wire the `sci-notify` handlers of `pane`'s editor. Split out of `run`
+/// for length.
 ///
 /// Scintilla reports caret moves, edits and save-point transitions through
 /// its own `sci-notify` `GObject` signal (declared in `ScintillaWidget.h`
 /// as `SCINTILLA_NOTIFY`), the GTK analogue of Win32's `WM_NOTIFY`.
 ///
-/// Three handlers, deliberately separate:
+/// Four handlers, deliberately separate:
 ///   1. Chrome resync — ignores the payload; refreshing unconditionally is
 ///      cheaper than unpacking `SCNotification`, and the work (a few
 ///      direct-calls + label writes GTK elides when unchanged, plus a
 ///      docmap repaint that no-ops when hidden) stays inside the §8 budget.
 ///      Also re-seeds the horizontal scroll width on text inserts/deletes
 ///      (the one case it *does* peek at the payload) so tracking-mode
-///      `scrollWidth` shrinks back after a long line is removed.
+///      `scrollWidth` shrinks back after a long line is removed. The status
+///      bar and the Document Map follow the view in front only.
 ///   2. UDL container styling — unpacks the payload and, only on
 ///      `SCN_STYLENEEDED`, drives the host-side tokeniser (`crate::udl`).
 ///      Kept apart so the hot styling path unpacks the payload only when it
@@ -561,8 +575,10 @@ fn connect_sci_relay(sci_widget: &gtk::Widget) {
 ///      made inside a borrow and leave the top unsettled. The same handler
 ///      fits the line-number margin to the numbers on screen
 ///      (`EditorHandle::fit_line_number_width`).
-fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle) {
-    sci_widget.connect_local("sci-notify", false, |values| {
+///   4. The keyboard coming to the view, which brings it to the front
+///      (`panes::view_focused`).
+fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle, pane: Pane) {
+    sci_widget.connect_local("sci-notify", false, move |values| {
         crate::at_callback_boundary("lib:sci_notify:chrome", None, || {
             // A UDL container-lexer paint fires an `SCN_MODIFIED(ChangeStyle)`
             // per `SCI_SETSTYLING`; skip those so one capped paint doesn't
@@ -577,10 +593,14 @@ fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle) {
             // empty space — independent of `scrollWidth`, which only bounds
             // the scrollbar thumb. Re-clamp it here on every `SCN_UPDATEUI`.
             if notification_code(values) == Some(codepp_scintilla_sys::SCN_UPDATEUI) {
-                with_state(|st| clamp_horizontal_overscroll(st));
+                with_state(|st| {
+                    if let Some(widget) = st.view_widget(pane) {
+                        clamp_horizontal_overscroll_of(editor, widget);
+                    }
+                });
             }
             let text_modified = is_text_modification(values);
-            with_state(|st| {
+            let in_front = with_state(|st| {
                 if text_modified {
                     // Tracking-mode scrollWidth is a high-water mark — it grows
                     // for a wider line but never shrinks when long lines are
@@ -588,31 +608,36 @@ fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle) {
                     // line is gone. Reset to 1 px on every text insert/delete;
                     // the next paint recomputes from visible content. Mirrors
                     // Win32's SCN_MODIFIED handler.
-                    st.editor
-                        .send(codepp_scintilla_sys::SCI_SETSCROLLWIDTH, 1, 0);
+                    editor.send(codepp_scintilla_sys::SCI_SETSCROLLWIDTH, 1, 0);
                 }
-                let (_, ui) = st.split();
-                ui.refresh_dynamic_status();
+                let in_front = pane == st.shell.front_pane();
+                if in_front {
+                    let (_, ui) = st.split();
+                    ui.refresh_dynamic_status();
+                }
+                in_front
             });
             // Resync the strip only when the dirty marker actually flips —
             // twice per edit session (first keystroke after a save, and the
             // save itself), not on every caret move. `sync` rebuilds each tab's
             // label widget, far too much to do per notification.
-            if refresh_active_dirty() == DirtyPoll::Changed {
+            if refresh_shown_dirty() == DirtyPoll::Changed {
                 sync_tab_strip();
             }
-            // Track the main editor's viewport in the Document Map. A no-op when
+            // Track the viewport in front in the Document Map. A no-op when
             // the map is hidden; when shown it re-centres the miniature and
             // repaints the orange box for the current visible range.
-            docmap::refresh();
+            if in_front == Some(true) {
+                docmap::refresh();
+            }
             None
         })
     });
 
-    sci_widget.connect_local("sci-notify", false, |values| {
+    sci_widget.connect_local("sci-notify", false, move |values| {
         crate::at_callback_boundary("lib:sci_notify:udl", None, || {
             if let Some(position) = style_needed_position(values) {
-                udl::on_style_needed(position);
+                udl::on_style_needed(pane, position);
             }
             None
         })
@@ -627,6 +652,15 @@ fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle) {
                 // can change them, and each ends in a paint. Five direct
                 // calls when nothing changed.
                 editor.fit_line_number_width(platform::LINE_NUMBER_MARGIN);
+            }
+            None
+        })
+    });
+
+    sci_widget.connect_local("sci-notify", false, move |values| {
+        crate::at_callback_boundary("lib:sci_notify:focus", None, || {
+            if notification_code(values) == Some(codepp_scintilla_sys::SCN_FOCUSIN) {
+                panes::view_focused(pane);
             }
             None
         })
@@ -656,13 +690,9 @@ fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle) {
 /// Runs on every `SCN_UPDATEUI`, but does real work only while
 /// `xOffset > 0`; once snapped to a fitting view it early-returns on the
 /// `xOffset <= 0` guard, so the steady-state cost is one direct call.
-fn clamp_horizontal_overscroll(st: &GtkUiState) {
-    clamp_horizontal_overscroll_of(st.editor, &st.sci_widget);
-}
-
-/// [`clamp_horizontal_overscroll`] for any Scintilla widget the host made:
-/// `editor` is its direct-call handle and `widget` the widget, whose
-/// allocation is the page. Also what a Scintilla widget made for a plugin
+///
+/// For any Scintilla widget the host made: `editor` is its direct-call
+/// handle and `widget` the widget, whose allocation is the page. Also what a Scintilla widget made for a plugin
 /// gets on each of its `SCN_UPDATEUI` (`crate::plugin`), since the wheel
 /// path is Scintilla's own and runs past its content in any view.
 ///
@@ -743,38 +773,36 @@ pub(crate) fn seed_horizontal_scroll(editor: &codepp_editor::EditorHandle) {
     editor.send(codepp_scintilla_sys::SCI_SETSCROLLWIDTHTRACKING, 1, 0);
 }
 
-/// Wire the tab strip's two signals to `Shell`.
+/// Wire the two signals of `pane`'s tab strip to `Shell`.
 ///
 /// Split out of `run` for length, but they belong together anyway:
 /// both are guarded by `tabs::is_suppressed`, and the reason is the
 /// same for both — see the `tabs` module docs for the GTK 3.24
 /// measurements behind that guard.
-fn connect_tab_strip_signals(tab_strip: &tabs::TabStrip) {
-    //
+fn connect_tab_strip_signals(tab_strip: &tabs::TabStrip, pane: Pane) {
     // Both handlers bail on `is_suppressed`, because `TabStrip::sync`
     // provokes both of these signals itself while rewriting the
     // notebook — see the `tabs` module docs for the measurements.
-    tab_strip.notebook.connect_switch_page(|_, _, num| {
+    tab_strip.notebook.connect_switch_page(move |_, _, num| {
         crate::at_callback_boundary("lib:notebook:switch_page", (), || {
             if tabs::is_suppressed() {
                 return;
             }
-            let idx = num as usize;
-            let known = with_state(|st| {
-                let known = idx < st.shell.tabs.len();
-                if !known {
-                    // The control and the model disagree. Defensive only —
-                    // `sync` keeps them in lockstep — but silently doing
-                    // nothing beats binding the view to a tab that is not
-                    // there.
-                    tracing::warn!(idx, "switch-page for an index Shell does not have");
-                }
-                known
-            });
+            // The page's place in this strip, as an index of the one list
+            // the shell keeps for both.
+            let idx = with_state(|st| st.tab_at(pane, num as usize)).flatten();
+            let Some(idx) = idx else {
+                // The control and the model disagree. Defensive only —
+                // `sync` keeps them in lockstep — but silently doing
+                // nothing beats binding the view to a tab that is not
+                // there.
+                tracing::warn!(num, "switch-page for a page Shell does not have");
+                return;
+            };
             // A switch like any other, announced by the shell's rule —
             // but delivered once GTK has finished switching the page,
             // not from inside this emission. See `deliver_after_signal`.
-            if known == Some(true) && switch_to(idx) {
+            if switch_to(idx) {
                 deliver_after_signal();
             }
         });
@@ -797,7 +825,11 @@ fn connect_tab_strip_signals(tab_strip: &tabs::TabStrip) {
                 // is resynced below: on success it reflects the new order, and
                 // on rejection the relabel-by-index puts the visible order
                 // back where the model says it should be.
-                let moved = with_state(|st| st.shell.move_tab(from, num as usize)) == Some(true);
+                let moved = with_state(|st| {
+                    let (from, to) = (st.tab_at(pane, from), st.tab_at(pane, num as usize));
+                    from.zip(to)
+                        .is_some_and(|(from, to)| st.shell.move_tab(from, to))
+                }) == Some(true);
                 refresh_tab_chrome();
                 // The reorder's `NPPN_DOCORDERCHANGED`, delivered once GTK's
                 // own drag handling is done — see `deliver_after_signal`.
@@ -837,7 +869,7 @@ thread_local! {
 /// what a click on the strip costs, and the cost grows with the number of
 /// tabs: the security audit measured 85 ms of CPU per switch with 150 tabs
 /// open against 51 ms before, and this way it is back to 48.
-fn deliver_after_signal() {
+pub(crate) fn deliver_after_signal() {
     if DELIVERY_AFTER_SIGNAL_QUEUED.with(|queued| queued.replace(true)) {
         return;
     }
@@ -1108,7 +1140,7 @@ fn dropped_uri_list(values: &[glib::Value]) -> Option<String> {
 ///
 /// Both funnel into the shared [`menu::open_paths`]; the two regions never
 /// overlap, so a drop is handled exactly once.
-fn connect_file_drop(window: &gtk::Window, sci_widget: &gtk::Widget) {
+fn connect_file_drop(sci_widget: &gtk::Widget) {
     sci_widget.connect_local("sci-notify", false, |values| {
         crate::at_callback_boundary("lib:sci_notify:drop", None, || {
             if let Some(list) = dropped_uri_list(values) {
@@ -1121,7 +1153,10 @@ fn connect_file_drop(window: &gtk::Window, sci_widget: &gtk::Widget) {
             None
         })
     });
+}
 
+/// The chrome's half of [`connect_file_drop`].
+fn connect_window_drop(window: &gtk::Window) {
     let uri_targets = [gtk::TargetEntry::new(
         "text/uri-list",
         gtk::TargetFlags::empty(),
@@ -2168,7 +2203,7 @@ mod gesture_delivery_guard {
         let save = squash(&block_after(&body, "gtk::ResponseType::Yes => {"));
         assert!(
             save.ends_with(
-                "matches!(with_state(|st|{st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY,\
+                "matches!(with_state(|st|{st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY,\
                  0,0)!=0||st.shell.is_unsaved_restore(prompted)}),Some(false))}"
             ),
             "the close prompt's Save goes on without asking whether the buffer still holds \
@@ -2319,7 +2354,7 @@ mod gesture_delivery_guard {
         assert!(
             squashed.contains("letunsaved=crate::active_holds_unsaved(st);")
                 && rule.contains(
-                    "letlive=st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY,0,0)!=0;"
+                    "letlive=st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY,0,0)!=0;"
                 )
                 && rule.contains("live||t.dirty||st.shell.is_unsaved_restore(t.id)"),
             "File → Reload no longer counts every kind of unsaved work as unsaved"
@@ -3019,6 +3054,25 @@ pub(crate) fn rebind_active_view() {
         let (shell, mut ui) = st.split();
         shell.bind_active_view(&mut ui);
     });
+    // The view now holds a different document. Reset the
+    // tracking-mode horizontal scroll high-water mark
+    // (`view.lineWidthMaxSeen`, shared across every tab bound to this one
+    // view and never self-shrinking) so the newly-active tab recomputes
+    // its own width on the next paint instead of inheriting the widest
+    // line ever seen in a previously-active tab — otherwise switching from
+    // a long-line file to a short one leaves a phantom horizontal scroll.
+    // See `menu::apply_view_settings` / the setup in `run`.
+    with_state(|st| {
+        st.editor()
+            .send(codepp_scintilla_sys::SCI_SETSCROLLWIDTH, 1, 0);
+    });
+    after_front_moved();
+}
+
+/// What follows the tab in front beside its text, once another is: after a
+/// switch of tabs, and after the front goes from one view to the other,
+/// which binds nothing.
+pub(crate) fn after_front_moved() {
     // Begin/End Select is anchored to a byte position inside the buffer
     // that was active when "Begin" fired; another buffer's bytes are a
     // different sequence entirely, so switching tabs invalidates the
@@ -3028,18 +3082,6 @@ pub(crate) fn rebind_active_view() {
         st.select_mark = crate::menu::SelectMarkMode::None;
     });
     crate::menu::refresh_edit_menu();
-    // The single view now holds a different document. Reset the
-    // tracking-mode horizontal scroll high-water mark
-    // (`view.lineWidthMaxSeen`, shared across every tab bound to this one
-    // view and never self-shrinking) so the newly-active tab recomputes
-    // its own width on the next paint instead of inheriting the widest
-    // line ever seen in a previously-active tab — otherwise switching from
-    // a long-line file to a short one leaves a phantom horizontal scroll.
-    // See `menu::apply_view_settings` / the setup in `run`.
-    with_state(|st| {
-        st.editor
-            .send(codepp_scintilla_sys::SCI_SETSCROLLWIDTH, 1, 0);
-    });
     refresh_tab_chrome();
     // Point the Document Map's miniature at whatever buffer ended up
     // active. A no-op when the map is hidden; a fresh `with_state` borrow,
@@ -3071,8 +3113,9 @@ fn confirm_discard_active() -> bool {
             let name = codepp_shell::tab_display_name(tab);
             let has_path = tab.path.is_some();
             let has_pending_load = tab.pending_load.is_some();
-            let dirty = st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0 || tab.dirty;
-            let length = st.editor.send(codepp_scintilla_sys::SCI_GETLENGTH, 0, 0);
+            let editor = st.editor();
+            let dirty = editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0 || tab.dirty;
+            let length = editor.send(codepp_scintilla_sys::SCI_GETLENGTH, 0, 0);
             (tab.id, name, has_path, has_pending_load, dirty, length)
         })
     });
@@ -3144,7 +3187,7 @@ fn confirm_discard_active() -> bool {
             // (`active_dirty`).
             matches!(
                 with_state(|st| {
-                    st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0
+                    st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0
                         || st.shell.is_unsaved_restore(prompted)
                 }),
                 Some(false)
@@ -3250,7 +3293,7 @@ pub(crate) fn close_active_tab() -> bool {
                 closed = true;
                 if doc != 0 {
                     with_state(|st| {
-                        st.editor
+                        st.editor()
                             .send(codepp_scintilla_sys::SCI_RELEASEDOCUMENT, 0, doc);
                     });
                 }
@@ -4349,10 +4392,10 @@ mod quit_request_tests {
 /// and one extra direct call sits inside a handler that already makes
 /// several.
 ///
-/// Only the *active* tab is updated: it is the only one whose document
-/// is bound to the view. Inactive tabs keep the value captured when
-/// they were last active, which is what `capture_active_dirty` on the
-/// way out of a tab switch is for.
+/// Only the tab each view shows is updated: those are the ones whose
+/// documents are bound. Every other tab keeps the value captured when
+/// it was last shown, which is what `capture_active_dirty` on the way
+/// out of a tab switch is for.
 ///
 /// Returns `Unavailable` rather than `Unchanged` when it could not
 /// look, and the distinction is load-bearing. Scintilla's GTK backend
@@ -4364,29 +4407,25 @@ mod quit_request_tests {
 /// `Unchanged` told the caller the dirty bit had not moved when in fact
 /// it had just been cleared by the very save in progress, leaving the
 /// tab showing an unsaved-changes marker for a file that was on disk.
-fn refresh_active_dirty() -> DirtyPoll {
+fn refresh_shown_dirty() -> DirtyPoll {
     with_state(|st| {
-        let modified = st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
-        let Some(idx) = st.shell.active_tab else {
-            return DirtyPoll::Unchanged;
-        };
-        // Read the id before the mutable borrow below so the
-        // `is_unsaved_restore` check (an `&self` method) can run first.
-        let Some(id) = st.shell.tabs.get(idx).map(|t| t.id) else {
-            return DirtyPoll::Unchanged;
-        };
-        // A buffer restored from a recovery backup is unsaved even though
-        // its document reads clean, so it stays dirty until saved to a
-        // real path — otherwise this poll would clear the marker to blue.
-        let dirty = modified || st.shell.is_unsaved_restore(id);
-        let Some(tab) = st.shell.tabs.get_mut(idx) else {
-            return DirtyPoll::Unchanged;
-        };
-        if tab.dirty == dirty {
-            return DirtyPoll::Unchanged;
+        let mut poll = DirtyPoll::Unchanged;
+        for pane in Pane::BOTH {
+            let (Some(view), Some(idx)) = (st.view(pane), st.shell.front_of(pane)) else {
+                continue;
+            };
+            let modified = view.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
+            // A buffer restored from a recovery backup is unsaved even though
+            // its document reads clean, so it stays dirty until saved to a
+            // real path — otherwise this poll would clear the marker to blue.
+            let dirty = modified || st.shell.is_unsaved_restore(st.shell.tabs[idx].id);
+            let tab = &mut st.shell.tabs[idx];
+            if tab.dirty != dirty {
+                tab.dirty = dirty;
+                poll = DirtyPoll::Changed;
+            }
         }
-        tab.dirty = dirty;
-        DirtyPoll::Changed
+        poll
     })
     .unwrap_or(DirtyPoll::Unavailable)
 }
@@ -4395,17 +4434,17 @@ fn refresh_active_dirty() -> DirtyPoll {
 /// bound document, the cached `Tab.dirty`, and the shell's record of a
 /// restored buffer that is not on disk. The rule File → Reload asks by,
 /// and the tab context menu greys Save and the New Instance entries by.
-/// [`refresh_active_dirty`] computes the cached flag itself, so it reads
+/// [`refresh_shown_dirty`] computes the cached flag itself, so it reads
 /// the live bit and the record but not the flag; the close prompt reads
 /// the live bit and the flag, and the record after its save.
 pub(crate) fn active_holds_unsaved(st: &state::GtkUiState) -> bool {
-    let live = st.editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
+    let live = st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
     st.shell
         .active()
         .is_some_and(|t| live || t.dirty || st.shell.is_unsaved_restore(t.id))
 }
 
-/// Outcome of [`refresh_active_dirty`]. See its docs for why
+/// Outcome of [`refresh_shown_dirty`]. See its docs for why
 /// "could not look" must not be conflated with "nothing moved".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DirtyPoll {
@@ -4425,8 +4464,8 @@ enum DirtyPoll {
 /// whatever document is currently bound, and attributes it to whatever
 /// tab is currently active. Reversing the order records the outgoing
 /// buffer's dirtiness against the incoming tab.
-fn capture_active_dirty() {
-    let _ = refresh_active_dirty();
+pub(crate) fn capture_active_dirty() {
+    let _ = refresh_shown_dirty();
 }
 
 /// Make tab `idx` the active one on the user's behalf and bind the view
@@ -4520,15 +4559,20 @@ pub(crate) fn select_tab_by_id(id: i32) {
 /// restored for free — `close_active_tab` recreates a "new 1" when it drains
 /// the last tab, and the count bound stops the loop re-closing that.
 pub(crate) fn close_multiple_documents(kind: codepp_shell::CloseMultiKind) {
-    let Some((keeper_id, initial_count)) =
-        with_state(|st| st.shell.active().map(|t| (t.id, st.shell.tabs.len()))).flatten()
-    else {
+    // The view it starts in too, which closing a tab of the other one would
+    // change.
+    let Some((keeper_id, pane, initial_count)) = with_state(|st| {
+        st.shell
+            .active()
+            .map(|t| (t.id, t.pane, st.shell.tabs.len()))
+    })
+    .flatten() else {
         return;
     };
     for _ in 0..initial_count {
         // Resolve the next target's stable id under a fresh borrow.
         let target_id = with_state(|st| {
-            codepp_shell::pick_next_close_target(&st.shell.tabs, kind, keeper_id)
+            codepp_shell::pick_next_close_target(&st.shell.tabs, kind, keeper_id, pane)
                 .and_then(|idx| st.shell.tabs.get(idx).map(|t| t.id))
         })
         .flatten();
@@ -4567,12 +4611,24 @@ pub(crate) fn toggle_pin_by_id(id: i32) {
     drain_shell();
 }
 
-/// Make the tab strip match `Shell`. Safe and cheap to call often.
+/// Make each view's tab strip match `Shell`, and the window show the views
+/// that have tabs. Safe and cheap to call often.
 pub(crate) fn sync_tab_strip() {
     with_state(|st| {
-        let strip = st.tabs.clone();
-        strip.sync(&st.shell.tabs, st.shell.active_tab);
+        let front = st.shell.front_pane();
+        for pane in Pane::BOTH {
+            let Some(strip) = st.strip(pane).cloned() else {
+                continue;
+            };
+            let shown = st.shell.front_of(pane);
+            strip.sync(
+                &st.shell.tabs[st.shell.pane_tabs(pane)],
+                shown.map(|idx| st.shell.place_in_pane(idx)),
+                pane == front,
+            );
+        }
     });
+    panes::sync_views();
 }
 
 /// Resync the window title and the tab strip from `Shell`.
@@ -4622,7 +4678,7 @@ pub(crate) fn refresh_tab_chrome() {
     // inside the save's own borrow (`finish_save`) was skipped, so without
     // this the strip would repaint from a `Tab.dirty` that still said
     // "modified".
-    let _ = refresh_active_dirty();
+    let _ = refresh_shown_dirty();
     sync_tab_strip();
 }
 
@@ -4927,7 +4983,7 @@ mod line_number_margin_guard {
 ///
 /// There are exactly **three** such permanent views, and the safety
 /// argument is the same for each: the main editor (`sci_widget`), the
-/// Document Map's miniature (`docmap_widget`) and the hidden second view
+/// Document Map's miniature (`docmap_widget`) and the second view
 /// (`second_widget`). Another *permanent* view does not reintroduce the
 /// hazard — that hazard is a view created *per tab* and destroyed when
 /// the tab closes, which would dangle every `EditorHandle` copy. None
@@ -5004,7 +5060,7 @@ let msg = \"found scintilla_new() calls\";
         assert_eq!(
             calls, 4,
             "this backend makes Scintilla widgets in exactly four places — the main \
-             editor, the Document Map miniature and the hidden second view, once each, \
+             editor, the Document Map miniature and the second view, once each, \
              and the widgets made for plugins — found {calls}. The first two share tab \
              documents via SCI_SETDOCPOINTER; a *per-tab* view would leave every copied `EditorHandle` \
              dangling when a tab closes, which is the hazard this count guards. Adding \
@@ -5065,7 +5121,7 @@ let msg = \"found scintilla_new() calls\";
     fn the_views_are_never_destroyed_or_reassigned() {
         let src = production_code();
         // The permanent views, by every name they are bound under: the
-        // hidden second one (`second_widget`), the main
+        // second one (`second_widget`), the main
         // editor (`sci_widget`, also its state-field name), and the
         // docmap miniature (`docmap_widget` local, `docmap_sci` field).
         // The reassignment scan below flags any `<name> =` not preceded by
@@ -5817,6 +5873,7 @@ mod display_tests {
         crate::tabs::icon_display_tests::tab_icons_keep_their_square();
         crate::tab_menu::display_tests::the_menu_is_the_shells_tree();
         crate::scheme::display_tests::the_scheme_follows_the_theme();
+        crate::panes::display_tests::tabs_move_between_two_views_on_screen();
         // Last: it has a stand-in plugin told of notifications from here on.
         crate::input_gate::display_tests::input_waits_out_the_documents_notification();
     }

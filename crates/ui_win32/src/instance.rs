@@ -1244,7 +1244,7 @@ pub(crate) unsafe fn on_forwarded(hwnd: HWND) {
     unsafe {
         super::refresh_tab_chrome(hwnd);
         if switched {
-            super::handle_tab_selchange(hwnd);
+            super::show_active_tab(hwnd);
         }
         super::fire_queued_notifications(hwnd);
     }

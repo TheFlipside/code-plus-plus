@@ -367,7 +367,7 @@ fn visible_doc_range(main: EditorHandle) -> Option<(isize, isize)> {
 /// `update_docmap_viewport_indicator`. Cheap: a handful of direct-calls
 /// plus one deferred redraw, well inside the §8 budget.
 fn update_indicator(st: &crate::state::GtkUiState) {
-    let (main, dm) = (st.editor, st.docmap_editor);
+    let (main, dm) = (st.editor(), st.docmap_editor);
     let Some((first_doc, last_doc)) = visible_doc_range(main) else {
         // Empty buffer: clear any leftover box from a previous tab.
         st.docmap.overlay_area.queue_draw();
@@ -391,7 +391,7 @@ fn update_indicator(st: &crate::state::GtkUiState) {
 /// nothing on an empty buffer or degenerate coordinates.
 fn draw_overlay(area: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
     with_state(|st| {
-        let (main, dm) = (st.editor, st.docmap_editor);
+        let (main, dm) = (st.editor(), st.docmap_editor);
         let Some((first_doc, last_doc)) = visible_doc_range(main) else {
             return;
         };
@@ -444,7 +444,7 @@ fn draw_overlay(area: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
 /// driven from `docmap_scintilla_subclass_proc`.
 fn scroll_to_event_y(y: f64) {
     with_state(|st| {
-        let (main, dm) = (st.editor, st.docmap_editor);
+        let (main, dm) = (st.editor(), st.docmap_editor);
         // Map the click y to a miniature visible line via the row height,
         // then to a document line. Computing from y/height (rather than a
         // hit-test message) clamps naturally for a click below the last
@@ -491,7 +491,7 @@ fn scroll_main_by_wheel(ev: &gtk::gdk::EventScroll) {
         return;
     }
     with_state(|st| {
-        st.editor.send(SCI_LINESCROLL, 0, lines);
+        st.editor().send(SCI_LINESCROLL, 0, lines);
         update_indicator(st);
     });
 }
