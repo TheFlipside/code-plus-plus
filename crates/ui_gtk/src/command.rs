@@ -275,8 +275,12 @@ fn set_user_language(index: usize) {
 
 /// Run `command` on the tab in front, as its context menu does.
 fn tab_command(command: codepp_shell::TabCommand) {
-    if let Some(id) = with_state(|st| st.shell.active().map(|t| t.id)).flatten() {
-        crate::tab_menu::run(id, command);
+    let front = with_state(|st| {
+        let id = st.shell.active()?.id;
+        Some((st.shell.front_pane(), id))
+    });
+    if let Some((pane, id)) = front.flatten() {
+        crate::tab_menu::run(pane, id, command);
     }
 }
 

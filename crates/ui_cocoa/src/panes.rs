@@ -13,7 +13,7 @@ use std::cell::Cell;
 
 use block2::RcBlock;
 use codepp_editor::EditorHandle;
-use codepp_shell::Pane;
+use codepp_shell::{Pane, Shell};
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, MainThreadOnly};
 use objc2_app_kit::{
@@ -24,7 +24,7 @@ use objc2_foundation::{
     NSSize, NSString,
 };
 
-use crate::state::{state_is_free, with_state, CocoaUiState};
+use crate::state::{state_is_free, with_state, CocoaUi, CocoaUiState};
 use crate::tabs::{TabStrip, TAB_STRIP_HEIGHT};
 
 /// The narrowest the splitter makes a view, while the cell has room for
@@ -470,13 +470,42 @@ pub(crate) fn focus_other_view() {
 /// Move the tab in front to the other view (`Shell::move_to_other_pane`),
 /// making that view first if need be, and tell the plugins.
 pub(crate) fn move_to_other_view() {
-    // Not from inside a notification of a document's own: the move takes
-    // documents off the views.
+    put_in_other_view(Shell::can_move_to_other_pane, |shell, ui| {
+        shell.move_to_other_pane(ui)
+    });
+}
+
+/// Show the tab in front in the other view too
+/// (`Shell::clone_to_other_pane`), making that view first if need be, and
+/// tell the plugins.
+pub(crate) fn clone_to_other_view() {
+    put_in_other_view(Shell::can_clone_to_other_pane, |shell, ui| {
+        shell.clone_to_other_pane(ui)
+    });
+}
+
+/// Leave the tab in front in this view alone, before it is closed for good.
+pub(crate) fn leave_one_view() {
+    let _plumbing = codepp_editor::HostPlumbing::enter();
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        if let Some(idx) = shell.active_tab {
+            shell.leave_one_view(&mut ui, idx);
+        }
+    });
+    // The close that follows may not happen: the strips show what is.
+    crate::refresh_tab_chrome();
+}
+
+/// `put` the tab in front in the other view, if it `can` go there.
+fn put_in_other_view(can: fn(&Shell) -> bool, put: fn(&mut Shell, &mut CocoaUi) -> bool) {
+    // Not from inside a notification of a document's own: this takes
+    // documents on and off the views.
     if codepp_plugin_host::sci_relay::document_is_notifying() {
         return;
     }
     crate::capture_active_dirty();
-    let can = with_state(|st| st.shell.can_move_to_other_pane()).unwrap_or(false);
+    let can = with_state(|st| can(&st.shell)).unwrap_or(false);
     if !can || crate::plugin::ensure_second_view().is_null() {
         return;
     }
@@ -485,7 +514,7 @@ pub(crate) fn move_to_other_view() {
     let plumbing = codepp_editor::HostPlumbing::enter();
     let moved = with_state(|st| {
         let (shell, mut ui) = st.split();
-        shell.move_to_other_pane(&mut ui)
+        put(shell, &mut ui)
     })
     .unwrap_or(false);
     drop(plumbing);

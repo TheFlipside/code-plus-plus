@@ -1565,12 +1565,13 @@ pub trait HostServices {
     /// behave the same as in N++.
     fn windows_version(&self) -> i32;
 
-    /// Tab-strip position of the buffer with id `id`. Returns
+    /// Tab-strip position of the buffer with id `id`, in `view` if it is
+    /// there and in the other view otherwise. Returns
     /// `Some((view, idx))` when the buffer exists, `None`
     /// otherwise. Drives [`NPPM_GETPOSFROMBUFFERID`]; the
     /// dispatcher is responsible for the `(idx | view_bit)`
     /// encoding the N++ ABI documents.
-    fn buffer_position(&self, id: isize) -> Option<(i32, i32)>;
+    fn buffer_position(&self, id: isize, view: i32) -> Option<(i32, i32)>;
 
     /// Buffer id of the buffer at index `pos` in `view`, as
     /// [`Self::view_buffer_ids`] lists them. Returns 0 for an
@@ -2456,7 +2457,12 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             let Some(name) = (unsafe { decode_whole_wide_ptr(lparam as *const u16) }) else {
                 return Some(0);
             };
-            if let Some((view, pos, _)) = buffer_named(services, &name) {
+            if let Some((view, pos, id)) = buffer_named(services, &name) {
+                // One that is in both views is gone to in the view in
+                // front, as in Notepad++ (measured, 8.9.9.1).
+                let (view, pos) = services
+                    .buffer_position(id, services.current_view())
+                    .unwrap_or((view, pos));
                 isize::from(services.activate_doc(view, pos))
             } else {
                 tracing::debug!("NPPM_SWITCHTOFILE: no shown buffer has that name");
@@ -2479,15 +2485,14 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
 
         NPPM_GETPOSFROMBUFFERID => {
             // wparam: buffer id. lparam: priority view selector
-            // (0 = main, 1 = sub), which view Notepad++ searches first
-            // (read from its source). A buffer is in one view only, so it
-            // changes nothing.
+            // (0 = main, 1 = sub): the view whose position is answered for
+            // a buffer that is in both, as in Notepad++ (measured, 8.9.9.1).
             // Returns the tab index, with the 0x40000000 bit set if the
             // buffer lives in the second view, whose own buffer while
             // it is hidden answers 0x40000000. Returns -1 if the
             // buffer doesn't exist anywhere.
             let id = wparam as isize;
-            match services.buffer_position(id) {
+            match services.buffer_position(id, lparam as i32) {
                 Some((view, idx)) => {
                     // N++'s ABI: bit 0x40000000 means "secondary
                     // view"; lower bits are the tab index. Plugins
@@ -5120,22 +5125,23 @@ mod tests {
         fn windows_version(&self) -> i32 {
             self.windows_version
         }
-        fn buffer_position(&self, id: isize) -> Option<(i32, i32)> {
+        fn buffer_position(&self, id: isize, view: i32) -> Option<(i32, i32)> {
             // The second view's buffers by their place in `view_ids[1]`.
-            if let Some(idx) = self.view_ids[1].iter().position(|&i| i == id) {
-                return Some((1, idx as i32));
-            }
+            let second = self.view_ids[1].iter().position(|&i| i == id);
             // The main view's: the index in `open_files_primary` of the
             // path bound to `id` via `buffer_paths`.
-            let path = self
-                .buffer_paths
-                .iter()
-                .find(|(i, _)| *i == id)
-                .map(|(_, p)| p.clone())?;
-            self.open_files_primary
-                .iter()
-                .position(|p| p == &path)
-                .map(|idx| (0, idx as i32))
+            let path = self.buffer_paths.iter().find(|(i, _)| *i == id);
+            let main =
+                path.and_then(|(_, path)| self.open_files_primary.iter().position(|p| p == path));
+            let (main, second) = (
+                main.map(|idx| (0, idx as i32)),
+                second.map(|idx| (1, idx as i32)),
+            );
+            if view == SUB_VIEW {
+                second.or(main)
+            } else {
+                main.or(second)
+            }
         }
         fn buffer_id_at(&self, view: i32, pos: i32) -> isize {
             // Out-of-range index returns 0 (N++'s "no buffer"
@@ -8136,6 +8142,23 @@ mod tests {
         for priority in [MAIN_VIEW, SUB_VIEW] {
             let r = unsafe { dispatch_nppm(&mut s, NPPM_GETPOSFROMBUFFERID, 9, priority as isize) };
             assert_eq!(r, Some(0x4000_0000), "priority view {priority}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_in_both_views_is_found_in_the_one_asked_for() {
+        let mut s = MockServices {
+            buffer_paths: vec![
+                (7, PathBuf::from("D:/a.txt")),
+                (8, PathBuf::from("D:/b.txt")),
+            ],
+            open_files_primary: vec![PathBuf::from("D:/a.txt"), PathBuf::from("D:/b.txt")],
+            view_ids: [vec![], vec![8]],
+            ..Default::default()
+        };
+        for (priority, at) in [(MAIN_VIEW, 1), (SUB_VIEW, 0x4000_0000)] {
+            let r = unsafe { dispatch_nppm(&mut s, NPPM_GETPOSFROMBUFFERID, 8, priority as isize) };
+            assert_eq!(r, Some(at), "priority view {priority}");
         }
     }
 

@@ -206,6 +206,8 @@ pub const IDM_VIEW_TAB_END: i32 = IDM_VIEW + 117;
 /// numbers its own Win32 commands below this one and off Print Now, for
 /// the reason given there.
 pub const IDM_VIEW_GOTO_ANOTHER_VIEW: i32 = 10_001;
+/// Show the document in the other view as well.
+pub const IDM_VIEW_CLONE_TO_ANOTHER_VIEW: i32 = 10_002;
 /// Go to the other view.
 pub const IDM_VIEW_SWITCHTO_OTHER_VIEW: i32 = IDM_VIEW + 72;
 /// Move the document to a new instance.
@@ -570,6 +572,11 @@ mod tests {
             "IDM_VIEW_GOTO_ANOTHER_VIEW",
             IDM_VIEW_GOTO_ANOTHER_VIEW,
             10_001,
+        ),
+        (
+            "IDM_VIEW_CLONE_TO_ANOTHER_VIEW",
+            IDM_VIEW_CLONE_TO_ANOTHER_VIEW,
+            10_002,
         ),
         ("IDM_FORMAT", IDM_FORMAT, 45_000),
         ("IDM_FORMAT_TODOS", IDM_FORMAT_TODOS, 45_001),

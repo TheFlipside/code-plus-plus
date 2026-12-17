@@ -12,11 +12,11 @@
 //! Each backend renders the [`TabMenuItem`] tree with its own menu
 //! primitive and maps each [`TabCommand`] to its own handler.
 
+use std::borrow::Borrow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::panes::pane_range;
-use crate::{close_multi_enabled, slot_behind_pinned_tabs, untitled_name, CloseMultiKind, Shell};
+use crate::{slot_behind_pinned_tabs, untitled_name, CloseMultiKind, Shell, Tab};
 
 /// One of the five colors a tab can be given from its context menu. The
 /// number is the one the menu and `session.xml` (`@color`) use.
@@ -178,7 +178,8 @@ pub enum TabCommand {
     /// Move the tab to the other editor view, which is shown for it
     /// ([`Shell::move_to_other_pane`]).
     MoveToOtherView,
-    /// Not implemented yet: always greyed.
+    /// Show the tab in the other editor view too
+    /// ([`Shell::clone_to_other_pane`]).
     CloneToOtherView,
     /// Open the file in a new guest instance and close it here.
     MoveToNewInstance,
@@ -322,18 +323,17 @@ pub fn spawn_new_instance(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Where the tab at `idx` goes for Move to Start (`end` false) or Move to
-/// End, as an index in the list with the tab taken out: in its own view's
-/// strip, the edge of the pinned tabs for a pinned tab, and of the unpinned
-/// ones for the others, so the pinned-before-unpinned rule holds.
-pub(crate) fn edge_slot(tabs: &[crate::Tab], idx: usize, end: bool) -> usize {
-    let strip = pane_range(tabs, tabs[idx].pane);
-    match (tabs[idx].pinned, end) {
-        (true, false) => strip.start,
-        (false, true) => strip.end - 1,
+/// Where the tab at `place` of `strip` goes for Move to Start (`end` false)
+/// or Move to End, counted with the tab taken out: the edge of the pinned
+/// tabs for a pinned tab, and of the unpinned ones for the others, so the
+/// pinned-before-unpinned rule holds.
+pub(crate) fn edge_slot<T: Borrow<Tab>>(strip: &[T], place: usize, end: bool) -> usize {
+    match (strip[place].borrow().pinned, end) {
+        (true, false) => 0,
+        (false, true) => strip.len() - 1,
         // The last pinned tab's far side: where a pinned tab ends up at the
         // end of its block, and an unpinned one at the start of its own.
-        (true, true) | (false, false) => slot_behind_pinned_tabs(tabs, idx),
+        (true, true) | (false, false) => slot_behind_pinned_tabs(strip, place),
     }
 }
 
@@ -402,16 +402,19 @@ impl Shell {
             cmd("Copy Filename", C::CopyFileName, true),
             cmd("Copy Current Dir. Path", C::CopyDirPath, on_disk),
         ];
+        let pane = self.pane_for(idx);
+        let strip = self.strip_tabs(pane);
+        let place = self.place_in(pane, idx).unwrap_or(0);
         let move_doc = vec![
             cmd(
                 "Move to Start",
                 C::MoveToStart,
-                edge_slot(&self.tabs, idx, false) != idx,
+                edge_slot(&strip, place, false) != place,
             ),
             cmd(
                 "Move to End",
                 C::MoveToEnd,
-                edge_slot(&self.tabs, idx, true) != idx,
+                edge_slot(&strip, place, true) != place,
             ),
         ];
         let pin_label = if tab.pinned { "Unpin Tab" } else { "Pin Tab" };
@@ -453,7 +456,11 @@ impl Shell {
                 C::MoveToOtherView,
                 self.can_move_to_other_pane(),
             ),
-            cmd("Clone to Other View", C::CloneToOtherView, false),
+            cmd(
+                "Clone to Other View",
+                C::CloneToOtherView,
+                self.can_clone_to_other_pane(),
+            ),
             cmd("Move to New Instance", C::MoveToNewInstance, new_instance),
             cmd("Open in New Instance", C::OpenInNewInstance, new_instance),
             TabMenuItem::Submenu {
@@ -465,7 +472,7 @@ impl Shell {
     }
 
     /// The Close Multiple Tabs entries, each enabled when it would close a
-    /// tab, as the File menu's are ([`close_multi_enabled`]).
+    /// tab, as the File menu's are ([`Shell::can_close_multiple`]).
     fn close_multiple_items(&self) -> Vec<TabMenuItem> {
         [
             ("Close All BUT This", CloseMultiKind::AllButActive),
@@ -479,7 +486,7 @@ impl Shell {
             cmd(
                 label,
                 TabCommand::CloseMultiple(kind),
-                close_multi_enabled(&self.tabs, self.active_tab, kind),
+                self.can_close_multiple(kind),
             )
         })
         .collect()
@@ -510,23 +517,16 @@ impl Shell {
         if idx >= self.tabs.len() {
             return false;
         }
-        let to = edge_slot(&self.tabs, idx, end);
-        if to == idx {
+        let pane = self.pane_for(idx);
+        let Some(place) = self.place_in(pane, idx) else {
+            return false;
+        };
+        let to = edge_slot(&self.strip_tabs(pane), place, end);
+        if to == place {
             return false;
         }
-        let tab = self.tabs.remove(idx);
-        self.tabs.insert(to, tab);
-        if let Some(active) = self.active_tab.as_mut() {
-            if *active == idx {
-                *active = to;
-            } else if idx < *active && *active <= to {
-                *active -= 1;
-            } else if to <= *active && *active < idx {
-                *active += 1;
-            }
-        }
-        self.session.active = self.active_tab;
-        self.order_changed(to);
+        self.move_place(pane, place, to);
+        self.order_changed(pane, to);
         true
     }
 
@@ -758,7 +758,6 @@ mod tests {
             TabCommand::MoveToNewInstance,
             TabCommand::OpenInNewInstance,
             TabCommand::MoveToOtherView,
-            TabCommand::CloneToOtherView,
         ] {
             assert_eq!(find(&menu, c), Some(false), "{c:?}");
         }

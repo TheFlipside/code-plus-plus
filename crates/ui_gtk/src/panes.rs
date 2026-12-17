@@ -9,11 +9,11 @@
 //! makes none of it.
 
 use codepp_editor::EditorHandle;
-use codepp_shell::Pane;
+use codepp_shell::{Pane, Shell};
 use gtk::glib;
 use gtk::prelude::*;
 
-use crate::state::{state_is_free, with_state, GtkUiState};
+use crate::state::{state_is_free, with_state, GtkUi, GtkUiState};
 use crate::tabs::TabStrip;
 
 /// The narrowest the splitter makes a view.
@@ -125,9 +125,7 @@ impl GtkUiState {
 
     /// The tab at `place` in `pane`'s strip, as an index of `Shell::tabs`.
     pub fn tab_at(&self, pane: Pane, place: usize) -> Option<usize> {
-        let tabs = self.shell.pane_tabs(pane);
-        let idx = tabs.start + place;
-        tabs.contains(&idx).then_some(idx)
+        self.shell.strip(pane).get(place).copied()
     }
 }
 
@@ -239,22 +237,21 @@ pub(crate) fn go_to_pane(pane: Pane) -> bool {
     moved
 }
 
-/// The tab `id` was pressed, which its view shows already: go to that view.
+/// `pane`'s tab `id` was pressed, which it shows already: go to that view.
 /// The strip itself tells nobody, since its page does not change. From an
 /// idle, because going there builds the strip's labels anew, the pressed
 /// one among them.
-pub(crate) fn tab_pressed(id: i32) {
+pub(crate) fn tab_pressed(pane: Pane, id: i32) {
     glib::idle_add_local_full(glib::Priority::HIGH, move || {
         crate::at_callback_boundary("panes:tab_pressed", glib::ControlFlow::Break, || {
             if crate::drains_are_held() {
                 return glib::ControlFlow::Break;
             }
-            let pane = with_state(|st| {
-                let tab = st.shell.tabs.iter().position(|t| t.id == id)?;
-                st.shell.is_front_tab(tab).then(|| st.shell.tabs[tab].pane)
-            })
-            .flatten();
-            if pane.is_some_and(go_to_pane) {
+            let shows_it = with_state(|st| {
+                let front = st.shell.front_of(pane);
+                front.is_some_and(|idx| st.shell.tabs[idx].id == id)
+            });
+            if shows_it == Some(true) && go_to_pane(pane) {
                 crate::deliver_queued();
             }
             glib::ControlFlow::Break
@@ -273,13 +270,42 @@ pub(crate) fn focus_other_view() {
 /// Move the tab in front to the other view (`Shell::move_to_other_pane`),
 /// making that view first if need be, and tell the plugins.
 pub(crate) fn move_to_other_view() {
-    // Not from inside a notification of a document's own: the move takes
-    // documents off the views.
+    put_in_other_view(Shell::can_move_to_other_pane, |shell, ui| {
+        shell.move_to_other_pane(ui)
+    });
+}
+
+/// Show the tab in front in the other view too
+/// (`Shell::clone_to_other_pane`), making that view first if need be, and
+/// tell the plugins.
+pub(crate) fn clone_to_other_view() {
+    put_in_other_view(Shell::can_clone_to_other_pane, |shell, ui| {
+        shell.clone_to_other_pane(ui)
+    });
+}
+
+/// Leave the tab in front in this view alone, before it is closed for good.
+pub(crate) fn leave_one_view() {
+    let _plumbing = codepp_editor::HostPlumbing::enter();
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        if let Some(idx) = shell.active_tab {
+            shell.leave_one_view(&mut ui, idx);
+        }
+    });
+    // The close that follows may not happen: the strips show what is.
+    crate::refresh_tab_chrome();
+}
+
+/// `put` the tab in front in the other view, if it `can` go there.
+fn put_in_other_view(can: fn(&Shell) -> bool, put: fn(&mut Shell, &mut GtkUi) -> bool) {
+    // Not from inside a notification of a document's own: this takes
+    // documents on and off the views.
     if codepp_plugin_host::sci_relay::document_is_notifying() {
         return;
     }
     crate::capture_active_dirty();
-    let can = with_state(|st| st.shell.can_move_to_other_pane()).unwrap_or(false);
+    let can = with_state(|st| can(&st.shell)).unwrap_or(false);
     if !can || crate::plugin::ensure_second_view().is_null() {
         return;
     }
@@ -288,7 +314,7 @@ pub(crate) fn move_to_other_view() {
     let plumbing = codepp_editor::HostPlumbing::enter();
     let moved = with_state(|st| {
         let (shell, mut ui) = st.split();
-        shell.move_to_other_pane(&mut ui)
+        put(shell, &mut ui)
     })
     .unwrap_or(false);
     drop(plumbing);
@@ -330,18 +356,55 @@ mod source_guards {
     #[test]
     fn the_views_follow_the_shell() {
         in_order(
-            &body("move_to_other_view"),
+            &body("put_in_other_view"),
             &[
                 "ifcodepp_plugin_host::sci_relay::document_is_notifying(){return;}",
                 "crate::capture_active_dirty();",
-                "st.shell.can_move_to_other_pane()",
+                "can(&st.shell)",
                 "if!can||crate::plugin::ensure_second_view().is_null(){return;}",
                 "letplumbing=codepp_editor::HostPlumbing::enter();",
-                "shell.move_to_other_pane(&mutui)",
+                "put(shell,&mutui)",
                 "drop(plumbing);",
                 "ifmoved{crate::after_front_moved();crate::drain_shell();}",
             ],
         );
+        for (name, calls) in [
+            (
+                "move_to_other_view",
+                "Shell::can_move_to_other_pane,|shell,ui|{shell.move_to_other_pane(ui)}",
+            ),
+            (
+                "clone_to_other_view",
+                "Shell::can_clone_to_other_pane,|shell,ui|{shell.clone_to_other_pane(ui)}",
+            ),
+        ] {
+            assert!(body(name).contains(calls), "{name}");
+        }
+        // A tab in both strips is told apart by the strip pressed, and is
+        // dragged in it; what closes it for good takes it out of both.
+        assert!(body("tab_pressed").contains("ifshows_it==Some(true)&&go_to_pane(pane){"));
+        let (tabs, lib) = (include_str!("tabs.rs"), include_str!("lib.rs"));
+        let (menu, plugin) = (include_str!("tab_menu.rs"), include_str!("plugin.rs"));
+        for (src, what) in [
+            (tabs, "crate::panes::tab_pressed(pane,id);"),
+            (
+                lib,
+                "with_state(|st|st.shell.move_in_strip(pane,from,numasusize))",
+            ),
+            (lib, "pane,&st.shell.strip_tabs(pane),"),
+            (
+                menu,
+                "C::CloneToOtherView=>crate::panes::clone_to_other_view(),",
+            ),
+            (
+                menu,
+                "crate::panes::leave_one_view();crate::close_active_tab();",
+            ),
+            (plugin, "letneeds_rebind=shell.front()!=pre_front&&"),
+        ] {
+            let squashed: String = src.split_whitespace().collect();
+            assert!(squashed.contains(what), "`{what}` is gone");
+        }
         in_order(
             &body("view_focused"),
             &[
@@ -371,7 +434,7 @@ mod source_guards {
                 "ifrefocus{front.grab_focus();}",
             ],
         );
-        assert!(body("tab_at").contains("letidx=tabs.start+place;"));
+        assert!(body("tab_at").contains("self.shell.strip(pane).get(place).copied()"));
     }
 }
 
@@ -386,7 +449,7 @@ pub(crate) mod display_tests {
     use codepp_scintilla_sys::{
         scintilla_new, SCI_GETLENGTH, SCI_GETWRAPMODE, SCI_INSERTTEXT, SCI_SETSAVEPOINT,
     };
-    use codepp_shell::{Shell, UiPlatform};
+    use codepp_shell::UiPlatform;
     use gtk::glib::translate::FromGlibPtrNone;
 
     use super::*;
@@ -548,7 +611,7 @@ pub(crate) mod display_tests {
         assert_eq!(seen(), ([Some(1), Some(1)], Pane::Main, MAIN));
         view_focused(Pane::Main);
         assert_eq!(seen().1, Pane::Main);
-        tab_pressed(second);
+        tab_pressed(Pane::Second, second);
         pump();
         assert_eq!(seen(), ([Some(1), Some(1)], Pane::Second, SECOND));
         focus_other_view();
@@ -593,6 +656,56 @@ pub(crate) mod display_tests {
             assert_eq!(seen().1, Pane::Main);
         }
         assert_eq!(seen(), ([Some(3), None], Pane::Main, MAIN));
+        clones_on_screen();
         crate::state::uninstall();
+    }
+
+    /// The tab in front shown in both views: what is typed into one is in
+    /// the other, a press on either strip goes to that view's, and a close
+    /// asks nothing and leaves the other.
+    fn clones_on_screen() {
+        let id = with_state(|st| st.shell.active().map(|t| t.id)).flatten();
+        let id = id.expect("a tab");
+        clone_to_other_view();
+        pump();
+        assert_eq!(
+            seen(),
+            ([Some(3), Some(1)], Pane::Second, Some(Pane::Second))
+        );
+        let docs = || {
+            with_state(|st| {
+                Pane::BOTH.map(|p| {
+                    let view = st.view(p).expect("a view");
+                    let doc = view.send(codepp_scintilla_sys::SCI_GETDOCPOINTER, 0, 0);
+                    (doc, view.send(SCI_GETLENGTH, 0, 0))
+                })
+            })
+            .expect("the state")
+        };
+        let before = docs()[0].1;
+        type_text(Pane::Second, "typed");
+        let now = docs();
+        assert_eq!(now[0], now[1], "one document");
+        assert_eq!(now[0].1, before + 5);
+        assert!(dirty(id));
+        tab_pressed(Pane::Main, id);
+        pump();
+        assert_eq!(seen().1, Pane::Main);
+        crate::select_tab_in(Pane::Second, id);
+        assert_eq!(seen().1, Pane::Second);
+        // Unsaved, and still nothing to ask: the prompt would hang this.
+        assert!(crate::close_tab_in(Pane::Main, id));
+        pump();
+        assert_eq!(seen().0, [Some(2), Some(1)]);
+        assert!(dirty(id));
+        // On its own again, it goes back.
+        crate::select_tab_in(Pane::Second, id);
+        move_to_other_view();
+        pump();
+        assert_eq!(seen().0, [Some(3), None]);
+        clone_to_other_view();
+        leave_one_view();
+        pump();
+        assert_eq!(seen().0, [Some(2), Some(1)]);
     }
 }

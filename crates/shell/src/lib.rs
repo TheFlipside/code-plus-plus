@@ -67,6 +67,7 @@
     clippy::missing_errors_doc
 )]
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -102,7 +103,7 @@ pub use fif::{FifError, FifEvent, FifJobId, FifRequest, FifStats, OpenBufferOutc
 pub use host_command::{
     host_command, CommandUnderWay, HostCommand, TabTarget, ViewToggle, MAX_NESTED_COMMANDS,
 };
-pub use panes::Pane;
+pub use panes::{Pane, Twin};
 pub use tab_menu::{
     is_guest_instance, set_guest_instance, spawn_new_instance, tab_bar_rgb, ClipboardPart,
     TabColor, TabCommand, TabMenuItem, DEFAULT_TAB_BAR_RGB, NEW_INSTANCE_FLAG,
@@ -1436,6 +1437,8 @@ pub struct Tab {
     /// The editor view the tab is in. [`Shell::tabs`] keeps the main
     /// view's tabs before the second's.
     pub pane: Pane,
+    /// The tab's place in the other view too, if it was cloned there.
+    pub twin: Option<Twin>,
     /// Where the view stood in this tab's document when it last left it,
     /// or where a first load or a restore puts the caret: what the view is
     /// put back at when the tab's document is bound again, and what a
@@ -1531,6 +1534,7 @@ impl Default for Tab {
             color: None,
             color_requested_during_load: None,
             pane: Pane::Main,
+            twin: None,
             view: ViewPosition::at(0),
             folds: Vec::new(),
             view_owed: false,
@@ -1588,6 +1592,7 @@ fn is_untouched_scratch(t: &Tab) -> bool {
         && t.pending_load.is_none()
         && t.custom_name.is_none()
         && !t.pinned
+        && !t.is_cloned()
         && !t.doc_needs_text
 }
 
@@ -1958,15 +1963,17 @@ pub enum CloseMultiKind {
     AllUnchanged,
 }
 
-/// Pick the vector index of the next tab to close for `kind`, or `None` if no
-/// candidate remains. `keeper_id` is the tab id that must survive for the
-/// "All but Active" / "All to the Left" / "All to the Right" variants —
-/// captured once at the loop's start so mid-loop activations don't shift the
-/// reference point. A pure inspector: no mutation, no I/O.
+/// Pick the next tab to close for `kind`, as the view to close it in and its
+/// index in `tabs`, or `None` if no candidate remains. `keeper_id` is the tab
+/// id that must survive for the "All but Active" / "All to the Left" /
+/// "All to the Right" variants — captured once at the loop's start so
+/// mid-loop activations don't shift the reference point. A pure inspector:
+/// no mutation, no I/O.
 ///
 /// `pane` is the view that was in front when the loop started. As in
 /// Notepad++ (read from its `NppIO.cpp`), "All but Active" closes in both
-/// views and every other kind in that one only.
+/// views and every other kind in that one only. For a keeper that is in both
+/// views the other view's is closed too (measured): what stays is one tab.
 ///
 /// **Data-loss safeguard.** A tab whose async load is still in flight
 /// (`pending_load.is_some()`) is never chosen: activating it to close it would
@@ -1981,20 +1988,24 @@ pub fn pick_next_close_target(
     kind: CloseMultiKind,
     keeper_id: i32,
     pane: Pane,
-) -> Option<usize> {
-    let in_view = panes::pane_range(tabs, pane);
-    let keeper = || tabs.iter().position(|t| t.id == keeper_id);
-    let mut candidates = match kind {
-        CloseMultiKind::AllButActive => 0..tabs.len(),
-        CloseMultiKind::AllButPinned | CloseMultiKind::AllUnchanged => in_view,
-        CloseMultiKind::AllToLeft => in_view.start..keeper()?,
-        CloseMultiKind::AllToRight => keeper()? + 1..in_view.end,
+) -> Option<(Pane, usize)> {
+    let own = panes::strip_of(tabs, pane);
+    let keeper = || own.iter().position(|&i| tabs[i].id == keeper_id);
+    let here = |places: &[usize]| places.iter().map(|&i| (pane, i)).collect::<Vec<_>>();
+    let candidates = match kind {
+        CloseMultiKind::AllButActive => Pane::BOTH
+            .into_iter()
+            .flat_map(|p| panes::strip_of(tabs, p).into_iter().map(move |i| (p, i)))
+            .collect(),
+        CloseMultiKind::AllButPinned | CloseMultiKind::AllUnchanged => here(&own),
+        CloseMultiKind::AllToLeft => here(&own[..keeper()?]),
+        CloseMultiKind::AllToRight => here(&own[keeper()? + 1..]),
     };
-    candidates.find(|&i| {
+    candidates.into_iter().find(|&(p, i)| {
         let t = &tabs[i];
         t.pending_load.is_none()
             && match kind {
-                CloseMultiKind::AllButActive => t.id != keeper_id,
+                CloseMultiKind::AllButActive => t.id != keeper_id || p != pane,
                 CloseMultiKind::AllButPinned => !t.pinned,
                 CloseMultiKind::AllUnchanged => !t.dirty,
                 CloseMultiKind::AllToLeft | CloseMultiKind::AllToRight => true,
@@ -2014,10 +2025,10 @@ fn pin_is_settled(tab: &Tab) -> bool {
     tab.pending_load.is_none() || tab.path.is_some()
 }
 
-/// Where a just-pinned tab at `idx` must move so the pinned-before-unpinned
-/// invariant holds, or `None` if it is already correctly placed. Used to
-/// repair the placement after a load restores a pin (see
-/// [`Shell::apply_load_result`]).
+/// Where a just-pinned tab at `idx` of `strip` must move so the
+/// pinned-before-unpinned invariant holds, or `None` if it is already
+/// correctly placed. Used to repair the placement after a load restores a
+/// pin (see [`Shell::apply_load_result`]).
 ///
 /// Only *settled* unpinned tabs ([`pin_is_settled`]) count as blockers.
 /// This is the crux: during a full session restore the pinned
@@ -2029,20 +2040,19 @@ fn pin_is_settled(tab: &Tab) -> bool {
 /// a genuinely-settled unpinned tab sits before `idx`, i.e. a single
 /// mid-session open of a pinned file whose tab was pushed at the end.
 #[must_use]
-fn pinned_restore_target(tabs: &[Tab], idx: usize) -> Option<usize> {
-    // Each view's strip has a pinned block of its own.
-    let pane = tabs.get(idx)?.pane;
-    let first_settled_unpinned = tabs
+fn pinned_restore_target<T: Borrow<Tab>>(strip: &[T], idx: usize) -> Option<usize> {
+    let first_settled_unpinned = strip
         .iter()
-        .position(|t| t.pane == pane && !t.pinned && pin_is_settled(t))?;
+        .map(Borrow::borrow)
+        .position(|t| !t.pinned && pin_is_settled(t))?;
     (first_settled_unpinned < idx).then_some(first_settled_unpinned)
 }
 
-/// The slot just behind the last pinned tab other than the one at `idx`,
-/// counted in the list with that tab taken out, or the first slot of its
-/// view when no other tab there is pinned: each view's strip has a pinned
-/// block of its own. [`Shell::set_pinned`] puts a tab there, and it is as far
-/// forward as [`Shell::move_tab`] lets a tab go.
+/// The slot of `strip` just behind its last pinned tab other than the one at
+/// `idx`, counted with that tab taken out, or the first slot when no other is
+/// pinned. Each view's strip has a pinned block of its own.
+/// [`Shell::set_pinned`] puts a tab there, and it is as far forward as
+/// [`Shell::move_tab`] lets a tab go.
 ///
 /// Counting pinned tabs gives the same slot only while they form a
 /// prefix, and during a session restore they need not. A tab restored
@@ -2050,20 +2060,16 @@ fn pinned_restore_target(tabs: &[Tab], idx: usize) -> Option<usize> {
 /// unpinned until its first load lands, so a file still loading can sit
 /// in front of pinned tabs. Counted, the slot would land inside them.
 #[must_use]
-fn slot_behind_pinned_tabs(tabs: &[Tab], idx: usize) -> usize {
-    tabs.iter()
+fn slot_behind_pinned_tabs<T: Borrow<Tab>>(strip: &[T], idx: usize) -> usize {
+    strip
+        .iter()
+        .map(Borrow::borrow)
         .enumerate()
         .rev()
-        .find(|&(i, t)| i != idx && t.pinned && t.pane == tabs[idx].pane)
+        .find(|&(i, t)| i != idx && t.pinned)
         // Behind it once the tab at `idx` is out: a tab after `idx` moves
         // up one, so its own index is the slot behind it.
-        .map_or(panes::pane_range(tabs, tabs[idx].pane).start, |(i, _)| {
-            if i > idx {
-                i
-            } else {
-                i + 1
-            }
-        })
+        .map_or(0, |(i, _)| if i > idx { i } else { i + 1 })
 }
 
 /// The mirror of [`pinned_restore_target`]: where a tab at `idx` that a
@@ -2082,11 +2088,11 @@ fn slot_behind_pinned_tabs(tabs: &[Tab], idx: usize) -> usize {
 /// unpinned in front of them. So each repair has to cover the direction
 /// the tab it repairs can be wrong in.
 #[must_use]
-fn unpinned_restore_target(tabs: &[Tab], idx: usize) -> Option<usize> {
-    let pane = tabs.get(idx)?.pane;
-    let last_settled_pinned = tabs
+fn unpinned_restore_target<T: Borrow<Tab>>(strip: &[T], idx: usize) -> Option<usize> {
+    let last_settled_pinned = strip
         .iter()
-        .rposition(|t| t.pane == pane && t.pinned && pin_is_settled(t))?;
+        .map(Borrow::borrow)
+        .rposition(|t| t.pinned && pin_is_settled(t))?;
     (last_settled_pinned > idx).then_some(last_settled_pinned)
 }
 
@@ -2098,17 +2104,24 @@ fn unpinned_restore_target(tabs: &[Tab], idx: usize) -> Option<usize> {
 /// item does, including the `pending_load` skip: an item whose only candidates
 /// are still-loading tabs is correctly greyed rather than enabled-but-no-op.
 ///
-/// Baseline is at least two tabs, and — like the loop — a keeper (active tab)
-/// must exist; with none, no variant can close anything.
-#[must_use]
-pub fn close_multi_enabled(tabs: &[Tab], active_idx: Option<usize>, kind: CloseMultiKind) -> bool {
-    if tabs.len() < 2 {
+/// Baseline is at least two tabs in the strips, a cloned one counted in each,
+/// and — like the loop — a keeper (active tab) must exist; with none, no
+/// variant can close anything. `pane` is the view in front.
+/// [`Shell::can_close_multiple`] asks it of the shell.
+fn close_multi_enabled(
+    tabs: &[Tab],
+    active_idx: Option<usize>,
+    pane: Pane,
+    kind: CloseMultiKind,
+) -> bool {
+    let places = tabs.len() + tabs.iter().filter(|t| t.is_cloned()).count();
+    if places < 2 {
         return false;
     }
     let Some(keeper) = active_idx.and_then(|i| tabs.get(i)) else {
         return false;
     };
-    pick_next_close_target(tabs, kind, keeper.id, keeper.pane).is_some()
+    pick_next_close_target(tabs, kind, keeper.id, pane).is_some()
 }
 
 /// Snapshot returned by [`Shell::close_active_tab`] describing the
@@ -2131,11 +2144,13 @@ pub struct ClosedTab {
     /// Buffer id of the closed tab. Useful for plugin-host bookkeeping.
     pub buffer_id: i32,
     /// Path the closed tab was bound to (if any). Mostly for logging
-    /// — the watcher unwatch already happened inside Shell.
+    /// — the watcher unwatch already happened inside Shell. `None` for a
+    /// tab that stays open in the other view.
     pub path: Option<PathBuf>,
     /// Scintilla document pointer the closed tab owned. UI calls
     /// `SCI_RELEASEDOCUMENT` against this so Scintilla can free
-    /// the underlying buffer. Zero when the tab had no document: one
+    /// the underlying buffer. Zero when the tab stays open in the
+    /// other view, and when it had no document: one
     /// loaded in the background and closed before it was first shown,
     /// or one whose document a reload confirmed in the background
     /// released. No tab left open owns the same document. The UI then
@@ -2197,6 +2212,10 @@ pub struct SyncNotification {
     targets: NotifyTargets,
     notification: Notification,
     buffer_id: i32,
+    /// For a close: the view the tab is closed in, and whether its buffer
+    /// was open in the other one too, where nothing is asked about unsaved
+    /// work ([`Shell::close_keeps_buffer`]).
+    place: Option<(Pane, bool)>,
 }
 
 impl SyncNotification {
@@ -3903,19 +3922,30 @@ impl Shell {
     /// `active_tab`, the caller rebinds it — every backend's rebind goes
     /// through [`Self::bind_active_view`] — and then delivers what is
     /// queued, with no borrow held.
+    ///
+    /// For a tab that is in both views: the one in the view in front.
+    /// [`Self::switch_to_tab_in`] names the view.
     pub fn switch_to_tab(&mut self, idx: usize) -> bool {
-        if idx >= self.tabs.len() {
+        self.switch_to_tab_in(self.pane_for(idx), idx)
+    }
+
+    /// [`Self::switch_to_tab`], to the tab at `idx` in `pane`'s strip. Going
+    /// from one view to the other is announced when both show the same
+    /// buffer too, as in Notepad++ (measured).
+    pub fn switch_to_tab_in(&mut self, pane: Pane, idx: usize) -> bool {
+        if !self.tabs.get(idx).is_some_and(|tab| tab.is_in(pane)) {
             tracing::warn!(
                 idx,
                 tabs = self.tabs.len(),
+                ?pane,
                 "switch to a tab that does not exist"
             );
             return false;
         }
-        if self.active_tab == Some(idx) {
+        if self.active_tab == Some(idx) && self.front_pane() == pane {
             return false;
         }
-        self.set_front(idx);
+        self.set_front(pane, idx);
         self.queue_buffer_activated();
         true
     }
@@ -3951,68 +3981,57 @@ impl Shell {
     /// pinned tab ([`slot_behind_pinned_tabs`]), not the first unpinned
     /// one: that would be the loading file, and a drag to it would put a
     /// tab in front of the pinned tabs behind it.
+    ///
+    /// In the strip [`Self::pane_for`] gives, so a reorder takes no tab into
+    /// the other view. [`Self::move_in_strip`] names the view.
     pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
-        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+        if from >= self.tabs.len() {
+            return false;
+        }
+        let pane = self.pane_for(from);
+        match (self.place_in(pane, from), self.place_in(pane, to)) {
+            (Some(from), Some(to)) => self.move_in_strip(pane, from, to),
+            _ => false,
+        }
+    }
+
+    /// [`Self::move_tab`], from one place of `pane`'s strip to another.
+    pub fn move_in_strip(&mut self, pane: Pane, from: usize, to: usize) -> bool {
+        let strip = self.strip_tabs(pane);
+        if from == to || from >= strip.len() || to >= strip.len() {
             return false;
         }
         // Reject any drag that would either (a) move a pinned tab at
-        // all, or (b) put an unpinned tab in front of a pinned one. Nor does
-        // a reorder take a tab into the other view.
-        if self.tabs[from].pinned || !self.pane_tabs(self.tabs[from].pane).contains(&to) {
+        // all, or (b) put an unpinned tab in front of a pinned one.
+        if strip[from].pinned || to < slot_behind_pinned_tabs(&strip, from) {
             return false;
         }
-        if to < slot_behind_pinned_tabs(&self.tabs, from) {
-            return false;
-        }
-        self.move_within_list(from, to);
+        self.move_place(pane, from, to);
         // Queue NPPN_DOCORDERCHANGED so plugins that maintain
         // per-tab UI state can re-sync from
         // `NPPM_GETOPENFILENAMES`. Fired on real reorders only —
         // the early `from == to` short-circuit above filters
         // out no-op drags that "land back where they started"
         // so plugins don't see a spurious "list changed" event.
-        self.order_changed(to);
+        self.order_changed(pane, to);
         true
     }
 
-    /// Take the tab at `from` to `to`, counted in the list with it taken
-    /// out, with the active-tab index following its tab. No rule about where
-    /// a tab may go is applied and nothing is announced.
-    fn move_within_list(&mut self, from: usize, to: usize) {
-        let tab = self.tabs.remove(from);
-        self.tabs.insert(to, tab);
-        // Four cases:
-        //   1. `active == from`  → the moved tab itself; follow to
-        //      the new position.
-        //   2. `from < active <= to`  → moving rightward past
-        //      `active`; everything in `(from, to]` shifts left by 1.
-        //   3. `to <= active < from`  → moving leftward past
-        //      `active`; everything in `[to, from)` shifts right by 1.
-        //   4. otherwise  → `active` is outside the affected range,
-        //      no change.
-        if let Some(active) = self.active_tab.as_mut() {
-            if *active == from {
-                *active = to;
-            } else if from < *active && *active <= to {
-                *active -= 1;
-            } else if to <= *active && *active < from {
-                *active += 1;
-            }
-        }
-        // Mirror the change into the session-cached active index so
-        // a save-and-relaunch immediately after a move picks up the
-        // new active position even before any other state changes.
-        self.session.active = self.active_tab;
+    /// The tabs `pane`'s strip shows, in order.
+    #[must_use]
+    pub fn strip_tabs(&self, pane: Pane) -> Vec<&Tab> {
+        self.strip(pane).iter().map(|&i| &self.tabs[i]).collect()
     }
 
-    /// Queue `NPPN_DOCORDERCHANGED` for the tab that has moved to `idx` of
-    /// the list. Plugins are told its place in its own view.
-    fn order_changed(&mut self, idx: usize) {
-        if let Some(tab) = self.tabs.get(idx) {
+    /// Queue `NPPN_DOCORDERCHANGED` for the tab that has moved to `place` of
+    /// `pane`'s strip.
+    fn order_changed(&mut self, pane: Pane, place: usize) {
+        if let Some(tab) = self.strip_tabs(pane).get(place) {
+            let buffer_id = tab.id as isize;
             self.pending_notifications
                 .push(Notification::DocOrderChanged {
-                    buffer_id: tab.id as isize,
-                    index: self.place_in_pane(idx),
+                    buffer_id,
+                    index: place,
                 });
         }
     }
@@ -4056,17 +4075,29 @@ impl Shell {
             return false;
         }
         tab.pinned = want;
-        // Pinned or unpinned, the tab goes straight behind the last other
-        // pinned tab: the end of the pinned block, or the front of the
-        // unpinned one. The slot is counted in the strip with the tab
-        // taken out, which is what the remove-then-insert below wants.
-        let target = slot_behind_pinned_tabs(&self.tabs, idx);
-        // Move without going through `move_tab` — that path enforces
-        // the invariant we're currently repairing.
-        if idx != target {
-            self.move_within_list(idx, target);
+        let id = tab.id;
+        // Told of the one move the user sees, in the view they are in.
+        let told = self.pane_for(idx);
+        for pane in [told.other(), told] {
+            // Found again by id: the first move can shift the list.
+            let idx = self.index_of(id).unwrap_or(idx);
+            let Some(place) = self.place_in(pane, idx) else {
+                continue;
+            };
+            // Pinned or unpinned, the tab goes straight behind the last other
+            // pinned tab: the end of the pinned block, or the front of the
+            // unpinned one. The slot is counted in the strip with the tab
+            // taken out, which is what `move_place` wants.
+            let target = slot_behind_pinned_tabs(&self.strip_tabs(pane), place);
+            // Move without going through `move_tab` — that path enforces
+            // the invariant we're currently repairing.
+            if place != target {
+                self.move_place(pane, place, target);
+            }
+            if pane == told {
+                self.order_changed(pane, target);
+            }
         }
-        self.order_changed(target);
         true
     }
 
@@ -4084,22 +4115,39 @@ impl Shell {
     /// after a settled pinned tab behind it: one moved ahead of the tabs
     /// requested before it while it loaded (see [`unpinned_restore_target`]).
     fn repair_restored_pin_placement(&mut self, target_idx: usize) {
-        let Some(landed) = self.tabs.get(target_idx) else {
+        let Some(id) = self.tabs.get(target_idx).map(|t| t.id) else {
             return;
         };
-        let target = if landed.pinned {
-            pinned_restore_target(&self.tabs, target_idx)
-        } else {
-            unpinned_restore_target(&self.tabs, target_idx)
-        };
-        let Some(target) = target else {
-            return;
-        };
-        // A left move for a pinned tab and a right move for an unpinned
-        // one; removing and re-inserting shifts the tabs in between by one
-        // the other way, which is what the active index does too.
-        self.move_within_list(target_idx, target);
-        self.order_changed(target);
+        for pane in Pane::BOTH {
+            let place = self.index_of(id).and_then(|i| self.place_in(pane, i));
+            let Some(place) = place else {
+                continue;
+            };
+            let strip = self.strip_tabs(pane);
+            let target = if strip[place].pinned {
+                pinned_restore_target(&strip, place)
+            } else {
+                unpinned_restore_target(&strip, place)
+            };
+            if let Some(target) = target {
+                self.move_place(pane, place, target);
+                self.order_changed(pane, target);
+            }
+        }
+    }
+
+    /// Whether Close of the tab in front leaves its buffer open, in the
+    /// other view: then there is nothing to ask about unsaved work, as in
+    /// Notepad++ (measured).
+    #[must_use]
+    pub fn close_keeps_buffer(&self) -> bool {
+        self.active().is_some_and(Tab::is_cloned)
+    }
+
+    /// Whether a "Close Multiple Documents" entry has a tab to close.
+    #[must_use]
+    pub fn can_close_multiple(&self, kind: CloseMultiKind) -> bool {
+        close_multi_enabled(&self.tabs, self.active_tab, self.front_pane(), kind)
     }
 
     /// Close the currently-active tab. Returns a [`ClosedTab`] the
@@ -4125,6 +4173,11 @@ impl Shell {
     /// last tab goes to the other view, and closing the last tab of all
     /// leaves `active_tab = None`.
     ///
+    /// A tab that is in both views is closed in the one in front only. Its
+    /// buffer stays open in the other, so there is no document to release
+    /// and no file to unwatch; plugins hear the same two notifications, as
+    /// in Notepad++.
+    ///
     /// The file watcher is unregistered for the closed path
     /// inside this method so the UI doesn't have to remember;
     /// a failed `unwatch` is logged at debug level (the watcher
@@ -4136,9 +4189,9 @@ impl Shell {
     /// Phase 2 of the close protocol: close the tab that
     /// [`Self::begin_close_active_tab`] announced, whose
     /// `NPPN_FILEBEFORECLOSE` the UI has just delivered.
-    /// `announced_id` is [`SyncNotification::buffer_id`], held by the
-    /// caller across the delivery — deliberately not read back from
-    /// shell state, see [`SyncNotification`].
+    /// `announced` is held by the caller across the delivery —
+    /// deliberately not read back from shell state, see
+    /// [`SyncNotification`].
     ///
     /// Returns `None` without closing anything when the active tab is
     /// no longer the announced one. That happens when the plugin that
@@ -4150,8 +4203,21 @@ impl Shell {
     /// closing it here could discard unsaved work with no prompt. No
     /// second `FILEBEFORECLOSE` is queued: the synchronous one already
     /// went out.
-    pub fn close_announced_tab(&mut self, announced_id: i32) -> Option<ClosedTab> {
-        self.close_active_tab_impl(Some(announced_id))
+    ///
+    /// The same for a tab in both views that the plugin has left in one, by
+    /// a close or a move of its own, and for one that is in front in the
+    /// other view now: nothing was asked, because its buffer was to stay
+    /// open.
+    pub fn close_announced_tab(&mut self, announced: &SyncNotification) -> Option<ClosedTab> {
+        let (pane, kept) = announced.place?;
+        if pane != self.front_pane() || (kept && !self.close_keeps_buffer()) {
+            tracing::warn!(
+                announced = announced.buffer_id,
+                "close refused: the tab changed views during NPPN_FILEBEFORECLOSE",
+            );
+            return None;
+        }
+        self.close_active_tab_impl(Some(announced.buffer_id))
     }
 
     /// Shared body of [`Self::close_active_tab`] (`announced == None`,
@@ -4190,9 +4256,10 @@ impl Shell {
             },
             "a tab left open shares the closed tab's Scintilla document"
         );
-        let removed = self.take_tab(idx);
+        let closing_id = self.tabs[idx].id as isize;
+        let removed = self.take_place(self.front_pane(), idx);
 
-        if let Some(p) = &removed.path {
+        if let Some(p) = removed.as_ref().and_then(|tab| tab.path.as_ref()) {
             if let Err(e) = self.file_watcher.unwatch(p) {
                 tracing::debug!(
                     error = ?e,
@@ -4214,7 +4281,6 @@ impl Shell {
         //      all.
         //   2. NPPN_FILECLOSED
         //   3. NPPN_BUFFERACTIVATED (only if there's a new active tab)
-        let closing_id = removed.id as isize;
         if announced.is_none() {
             tracing::debug!(
                 buffer_id = closing_id,
@@ -4249,7 +4315,7 @@ impl Shell {
         // actually governs. Consequence: Ctrl+Shift+T and File
         // → Open All Recent Files walk exactly what the user
         // sees, not a hidden tail beyond the visible cap.
-        if let Some(p) = removed.path.as_deref() {
+        if let Some(p) = removed.as_ref().and_then(|tab| tab.path.as_deref()) {
             let cap = self.preferences.recent_files_history.max_entries as usize;
             if self.preferences.recent_files_history.is_active() && self.recent_files.push(p) {
                 self.recent_files.truncate_to(cap);
@@ -4257,11 +4323,12 @@ impl Shell {
             }
         }
 
+        let scintilla_doc = removed.as_ref().map_or(0, |tab| tab.scintilla_doc);
         Some(ClosedTab {
             closed_idx: idx,
-            buffer_id: removed.id,
-            path: removed.path,
-            scintilla_doc: removed.scintilla_doc,
+            buffer_id: closing_id as i32,
+            path: removed.and_then(|tab| tab.path),
+            scintilla_doc,
         })
     }
 
@@ -4380,8 +4447,8 @@ impl Shell {
     ///
     /// Returns the `NPPN_FILEBEFORECLOSE` the UI must deliver **with no
     /// `Shell` borrow held**, then follow with
-    /// [`Self::close_announced_tab`] passing the value's
-    /// [`SyncNotification::buffer_id`] — see [`SyncNotification`] for
+    /// [`Self::close_announced_tab`] passing the value — see
+    /// [`SyncNotification`] for
     /// the protocol and why the delivery cannot live inside the shell.
     /// `None` when there is nothing to close. Nothing is recorded on
     /// the shell: the announcement lives entirely in the returned value.
@@ -4398,6 +4465,7 @@ impl Shell {
                 buffer_id: buffer_id as isize,
             },
             buffer_id,
+            place: Some((self.front_pane(), self.close_keeps_buffer())),
         })
     }
 
@@ -5205,7 +5273,7 @@ impl Shell {
         // 0 tells the UI "I don't have one yet, create one for me".
         // The returned doc pointer is what subsequent activations
         // re-bind to.
-        let (bound_doc, _) = self.bind_view(ui, new_idx, 0);
+        let (bound_doc, _) = self.bind_view(ui, self.front_pane(), new_idx, 0);
         if let Some(tab) = self.tabs.get_mut(new_idx) {
             tab.scintilla_doc = bound_doc;
         }
@@ -5331,7 +5399,7 @@ impl Shell {
             // and is not passed on to them (`HostPlumbing`).
             let visiting = self.tabs.get(idx).map(|t| t.id) != original_active_id;
             let _plumbing = visiting.then(codepp_editor::HostPlumbing::enter);
-            self.bind_and_fill(ui, idx);
+            self.bind_and_fill(ui, self.pane_for(idx), idx);
             self.active_tab = Some(idx);
 
             // Wrap the per-tab save in `catch_unwind` so a panic in
@@ -5391,16 +5459,18 @@ impl Shell {
         errors
     }
 
-    /// The tab each view shows, by its id, and whether binding it again puts
+    /// Each view with the tab it shows, by its id, and whether binding it again puts
     /// text into its document ([`Self::bind_and_fill`]): that drops the
     /// lexer's styling and fold levels, so the language has to go on again.
     /// Taken before a save visits tabs that are not shown, for
     /// [`Self::put_fronts_back`].
-    fn fronts_to_put_back(&self) -> Vec<(i32, bool)> {
+    fn fronts_to_put_back(&self) -> Vec<(Pane, i32, bool)> {
         Pane::BOTH
             .into_iter()
-            .filter_map(|pane| self.tabs.get(self.front_of(pane)?))
-            .map(|t| (t.id, t.scintilla_doc == 0 || t.doc_needs_text))
+            .filter_map(|pane| {
+                let t = self.tabs.get(self.front_of(pane)?)?;
+                Some((pane, t.id, t.scintilla_doc == 0 || t.doc_needs_text))
+            })
             .collect()
     }
 
@@ -5419,17 +5489,16 @@ impl Shell {
         &mut self,
         ui: &mut U,
         active_id: Option<i32>,
-        fronts: &[(i32, bool)],
+        fronts: &[(Pane, i32, bool)],
         restyle: Option<Pane>,
     ) {
-        let at = |shell: &Self, id: i32| shell.tabs.iter().position(|t| t.id == id);
-        self.active_tab = active_id.and_then(|id| at(self, id));
-        for &(id, gets_text) in fronts {
-            let Some(idx) = at(self, id) else {
+        self.active_tab = active_id.and_then(|id| self.index_of(id));
+        for &(pane, id, gets_text) in fronts {
+            let Some(idx) = self.index_of(id) else {
                 continue;
             };
-            self.bind_and_fill(ui, idx);
-            if gets_text || restyle == Some(self.tabs[idx].pane) {
+            self.bind_and_fill(ui, pane, idx);
+            if gets_text || restyle == Some(pane) {
                 self.show_language(ui, idx);
             }
             self.show_kept_view(ui, idx);
@@ -5742,7 +5811,7 @@ impl Shell {
     /// Notepad++ replaces the only buffer of the view a file is opened in.
     fn active_is_lone_untitled_scratch(&self) -> bool {
         self.active().is_some_and(|t| {
-            self.pane_tabs(t.pane).len() == 1
+            self.strip(self.front_pane()).len() == 1
                 && is_untouched_scratch(t)
                 && !self.marks_unsaved_work(t)
         })
@@ -6646,7 +6715,7 @@ impl Shell {
         t.dirty || t.shadow_unsaved || self.is_unsaved_restore(t.id)
     }
 
-    /// Bind the view to `doc` for the tab at `idx` (0: create one), first
+    /// Bind `pane`'s view to `doc` for the tab at `idx` (0: create one), first
     /// keeping where the view stands in the document it leaves
     /// ([`Self::note_bound_position`]). Returns the bound document and
     /// whether the view changed document; when it did, the swap cleared
@@ -6660,11 +6729,15 @@ impl Shell {
     /// or write another document and come back, put the view back as they
     /// found it themselves.
     ///
-    /// `ui` is left on the tab's own view, which is where the document is
-    /// bound. A caller that binds a tab of the view not in front puts it
+    /// `ui` is left on `pane`'s view, which is where the document is bound. A caller that binds a tab of the view not in front puts it
     /// back ([`Self::bind_front`], [`Self::put_fronts_back`]).
-    fn bind_view<U: UiPlatform>(&mut self, ui: &mut U, idx: usize, doc: isize) -> (isize, bool) {
-        let pane = self.tabs.get(idx).map_or(Pane::Main, |t| t.pane);
+    fn bind_view<U: UiPlatform>(
+        &mut self,
+        ui: &mut U,
+        pane: Pane,
+        idx: usize,
+        doc: isize,
+    ) -> (isize, bool) {
         if !ui.use_pane(pane) {
             // A tab gets into the second view only once the backend has made
             // it, so this is a backend that has lost it.
@@ -6674,7 +6747,7 @@ impl Shell {
         if doc == 0 || doc != before {
             self.note_bound_position(ui);
         }
-        let in_front = self.active_tab == Some(idx);
+        let in_front = self.active_tab == Some(idx) && self.front_pane() == pane;
         let bound = ui.activate_tab(idx, doc, in_front);
         self.pane_shows_a_tab(pane);
         (bound, bound != before)
@@ -6710,12 +6783,12 @@ impl Shell {
             return;
         }
         let (view, folds) = (ui.view_position(), ui.contracted_folds());
-        let tab = &mut self.tabs[idx];
-        let unmoved = (view.anchor, view.caret) == (tab.view.anchor, tab.view.caret);
+        let (kept, kept_folds, _) = self.tabs[idx].standing_mut(ui.pane());
+        let unmoved = (view.anchor, view.caret) == (kept.anchor, kept.caret);
         if view.top_line.is_some() || !unmoved {
-            tab.view = view;
+            *kept = view;
         }
-        tab.folds = folds;
+        *kept_folds = folds;
     }
 
     /// Whether the view shows the tab at `idx`'s document as the tab's own,
@@ -6726,10 +6799,14 @@ impl Shell {
     /// since the view has not been put there yet.
     fn view_holds_its_tab<U: UiPlatform>(&self, ui: &mut U, idx: usize) -> bool {
         self.tabs.get(idx).is_some_and(|tab| {
+            let owed = match &tab.twin {
+                Some(twin) if ui.pane() != tab.pane => twin.view_owed,
+                _ => tab.view_owed,
+            };
             tab.scintilla_doc != 0
                 && !tab.doc_needs_text
-                && !tab.view_owed
-                && ui.pane() == tab.pane
+                && !owed
+                && tab.is_in(ui.pane())
                 && ui.bound_doc() == tab.scintilla_doc
         })
     }
@@ -6744,15 +6821,18 @@ impl Shell {
     /// so the tab in front can be one the view does not show. Until Phase 5
     /// the tab in front got the live caret, whichever document the view
     /// showed, and every other tab got 0, so each reopened at the top.
+    ///
+    /// For a tab in both views: the view in front's.
     fn tab_position<U: UiPlatform>(&self, ui: &mut U, idx: usize) -> ViewPosition {
         let Some(tab) = self.tabs.get(idx) else {
             return ViewPosition::default();
         };
-        in_pane(ui, tab.pane, |ui| {
+        let pane = self.pane_for(idx);
+        in_pane(ui, pane, |ui| {
             self.view_holds_its_tab(ui, idx).then(|| ui.view_position())
         })
         .flatten()
-        .unwrap_or(tab.view)
+        .unwrap_or(tab.standing(pane).0)
     }
 
     /// The contracted folds a session saved now records for the tab at
@@ -6761,12 +6841,13 @@ impl Shell {
         let Some(tab) = self.tabs.get(idx) else {
             return Vec::new();
         };
-        in_pane(ui, tab.pane, |ui| {
+        let pane = self.pane_for(idx);
+        in_pane(ui, pane, |ui| {
             self.view_holds_its_tab(ui, idx)
                 .then(|| ui.contracted_folds())
         })
         .flatten()
-        .unwrap_or_else(|| tab.folds.clone())
+        .unwrap_or_else(|| tab.standing(pane).1.to_vec())
     }
 
     /// Put the view at the tab at `idx`'s kept position, folds first, if it
@@ -6783,15 +6864,17 @@ impl Shell {
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
-        if !tab.view_owed || tab.scintilla_doc == 0 || ui.bound_doc() != tab.scintilla_doc {
+        let shows = tab.scintilla_doc != 0 && ui.bound_doc() == tab.scintilla_doc;
+        let (view, folds, owed) = tab.standing_mut(ui.pane());
+        if !*owed || !shows {
             return;
         }
-        tab.view_owed = false;
-        ui.apply_folds(&tab.folds);
-        ui.set_view_position(tab.view);
+        *owed = false;
+        ui.apply_folds(folds);
+        ui.set_view_position(*view);
     }
 
-    /// Bind the view to `idx`'s document, creating it and/or filling it
+    /// Bind `pane`'s view to `idx`'s document, creating it and/or filling it
     /// from [`Tab::text`] when it does not already match, and return the
     /// bound pointer.
     ///
@@ -6826,7 +6909,7 @@ impl Shell {
     /// fourth security audit of the tab-switch change, a consent that
     /// found a clean document at the landing stayed set, and the
     /// activation installed the file over edits made after it.
-    fn bind_and_fill<U: UiPlatform>(&mut self, ui: &mut U, idx: usize) -> isize {
+    fn bind_and_fill<U: UiPlatform>(&mut self, ui: &mut U, pane: Pane, idx: usize) -> isize {
         let Some(tab) = self.tabs.get(idx) else {
             return 0;
         };
@@ -6835,7 +6918,7 @@ impl Shell {
             "a reload's consent outlived its landing"
         );
         let (existing_doc, text, stale) = (tab.scintilla_doc, tab.text.clone(), tab.doc_needs_text);
-        let (bound, swapped) = self.bind_view(ui, idx, existing_doc);
+        let (bound, swapped) = self.bind_view(ui, pane, idx, existing_doc);
         let clobbers_edits = stale && existing_doc != 0 && self.has_unsaved_work(ui, idx);
         if clobbers_edits {
             // The landing's decline, made again here for work that
@@ -6853,7 +6936,7 @@ impl Shell {
         }
         let installs = existing_doc == 0 || (stale && !clobbers_edits);
         if installs {
-            ui.set_buffer_text(&text, self.tabs[idx].view.caret);
+            ui.set_buffer_text(&text, self.tabs[idx].standing(pane).0.caret);
         }
         let Some(tab) = self.tabs.get_mut(idx) else {
             return bound;
@@ -6869,7 +6952,7 @@ impl Shell {
         // the file shown over the kept text; it is clamped into it, and onto
         // a character boundary (`set_view_position`).
         if installs || swapped {
-            tab.view_owed = true;
+            *tab.standing_mut(pane).2 = true;
         }
         if existing_doc == 0 {
             tab.scintilla_doc = bound;
@@ -6971,16 +7054,24 @@ impl Shell {
         bind: ActiveBind,
         keeps_shadow: bool,
     ) {
-        let Some(tab) = self.tabs.get(idx) else {
+        // The view in front, where it shows the tab: the one whose landing
+        // plugins are told of.
+        let front = self.front_pane();
+        let shown = [front, front.other()]
+            .into_iter()
+            .filter(|&pane| self.is_front_in(pane, idx));
+        let mut shown = shown.collect::<Vec<_>>().into_iter();
+        let (Some(pane), other) = (shown.next(), shown.next()) else {
             return;
         };
-        let (stored_doc, caret) = (tab.scintilla_doc, tab.view.caret);
+        let stored_doc = self.tabs[idx].scintilla_doc;
+        let caret = self.tabs[idx].standing(pane).0.caret;
         let text = match bind {
             ActiveBind::Skip => return,
             ActiveBind::BindOnly => None,
             ActiveBind::Install(text) => Some(text),
         };
-        let (bound_doc, swapped) = self.bind_view(ui, idx, stored_doc);
+        let (bound_doc, swapped) = self.bind_view(ui, pane, idx, stored_doc);
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.scintilla_doc = bound_doc;
             // The load has landed and the view shows its outcome; the
@@ -6990,9 +7081,12 @@ impl Shell {
             // ([`Self::apply_load_result`]): for a first load what the
             // session recorded, and for a reload where the tab was, so a
             // reload no longer sends the view back to the start or to where
-            // the session had it. Put back after the language below.
-            if text.is_some() || swapped {
-                tab.view_owed = true;
+            // the session had it. Put back after the language below. New
+            // text is new to the other view's caret and folds as well.
+            for pane in Pane::BOTH {
+                if text.is_some() || (swapped && pane == ui.pane()) {
+                    *tab.standing_mut(pane).2 = true;
+                }
             }
         }
         if let Some(text) = text {
@@ -7011,6 +7105,10 @@ impl Shell {
         }
         self.show_language(ui, idx);
         self.show_kept_view(ui, idx);
+        if let Some(other) = other {
+            self.bind_and_fill(ui, other, idx);
+            self.show_kept_view(ui, idx);
+        }
         ui.use_pane(self.front_pane());
         if self.active_tab == Some(idx) {
             self.queue_buffer_activated();
@@ -7131,8 +7229,7 @@ impl Shell {
                 // that is the tab's own position. A reload used to put the
                 // caret where the session read at startup had it, or at the
                 // start.
-                let pane = self.tabs[target_idx].pane;
-                in_pane(ui, pane, |ui| self.note_bound_position(ui));
+                self.note_both_positions(ui);
 
                 // The record this load's open took for the file
                 // (`record_for_open`), covering every attribute a first load
@@ -7226,7 +7323,7 @@ impl Shell {
                     // The caret stays where it was. A reload declined to
                     // keep unsaved work keeps its selection, since the text
                     // it marks is still there.
-                    tab.view.anchor = tab.view.caret;
+                    tab.select_nothing();
                 }
                 // A kept shadow keeps the metadata that describes it; a
                 // kept document keeps its shadow too, so the two never
@@ -7447,9 +7544,11 @@ impl Shell {
         // though: a bind ends in re-styling the front document, which a
         // plugin reloading every background tab would otherwise pay once for
         // each.
-        let pane = self.tabs.get(idx).map_or(Pane::Main, |t| t.pane);
-        if self.view_may_trail_the_front(pane) {
-            self.bind_front(ui, pane);
+        for pane in Pane::BOTH {
+            let here = self.tabs.get(idx).is_some_and(|t| t.is_in(pane));
+            if here && self.view_may_trail_the_front(pane) {
+                self.bind_front(ui, pane);
+            }
         }
     }
 
@@ -7525,7 +7624,7 @@ impl Shell {
         let pinned = if pin_moves { kept.pinned } else { pinned };
         let color = if color_moves { kept.color } else { color };
         let (kept_id, pane) = (kept.id, kept.pane);
-        if self.is_front_tab(idx) {
+        if self.is_front_in(pane, idx) {
             self.bind_front(ui, pane);
         }
         if self.tabs.len() >= MAX_OPEN_TABS {
@@ -7569,9 +7668,9 @@ impl Shell {
             stamp,
             ..
         } = loaded;
-        let new_idx = idx + 1;
-        self.tabs.insert(
-            new_idx,
+        // Right behind this one.
+        let file_tab = self.add_tab(
+            pane,
             Tab {
                 id,
                 path: Some(path),
@@ -7582,28 +7681,23 @@ impl Shell {
                 lang,
                 pinned,
                 color,
-                pane,
                 view,
                 folds,
                 disk_stamp: stamp,
                 ..Tab::default()
             },
         );
-        if let Some(active) = self.active_tab.as_mut() {
-            if *active >= new_idx {
-                *active += 1;
-            }
-        }
-        self.session.active = self.active_tab;
+        let last = self.place_in(pane, file_tab).unwrap_or(0);
+        let behind = self.place_in(pane, idx).map_or(last, |place| place + 1);
+        self.move_place(pane, last, behind);
         self.pending_notifications.push(Notification::FileOpened {
             buffer_id: id as isize,
         });
-        // Inserted before other tabs, the file's tab moves them along, which
+        // Put before other tabs, the file's tab moves them along, which
         // plugins re-read on `NPPN_DOCORDERCHANGED` as they do after a move.
-        // A tab added at the end, as an open adds one, moves nothing, and
-        // neither do tabs of the other view behind it in the list.
-        if new_idx + 1 < self.pane_tabs(self.tabs[new_idx].pane).end {
-            self.order_changed(new_idx);
+        // A tab added at the end, as an open adds one, moves nothing.
+        if behind < last {
+            self.order_changed(pane, behind);
         }
         // Either tab may now sit on the wrong side of the pinned cluster: this
         // one if it gave up a pin, the file's if it took one. Each repair
@@ -7757,7 +7851,7 @@ impl Shell {
                 // empty document of its own.
                 if was_shown || doomed_doc != 0 {
                     self.bind_front(ui, pane);
-                    if self.pane_tabs(pane).is_empty() {
+                    if !self.pane_is_shown(pane) {
                         self.bind_active_view(ui);
                     }
                 }
@@ -7799,8 +7893,10 @@ impl Shell {
                 // holds this document, and then the rebind changes nothing:
                 // binding the bound document leaves the view as it is (see
                 // `UiPlatform::activate_tab`).
-                if self.is_front_tab(idx) {
-                    self.bind_front(ui, self.tabs[idx].pane);
+                for pane in Pane::BOTH {
+                    if self.is_front_in(pane, idx) {
+                        self.bind_front(ui, pane);
+                    }
                 }
             }
         }
@@ -8133,6 +8229,7 @@ impl Shell {
                     buffer_id: buffer_id as isize,
                 },
                 buffer_id,
+                place: None,
             })
         } else {
             tracing::warn!(
@@ -8211,8 +8308,8 @@ impl Shell {
         // front's goes on again after that. So it does when the tab
         // in front is the saved one and the view showed another document:
         // nothing says whose language the view was left in.
-        let restyle = (announced.save_as.is_some() || self.active_tab == Some(idx))
-            .then_some(self.tabs[idx].pane);
+        let pane = self.pane_for(idx);
+        let restyle = (announced.save_as.is_some() || self.active_tab == Some(idx)).then_some(pane);
         // Until the view is back on the tab in front, what Scintilla
         // notifies is the host's own bookkeeping and no plugin's to hear:
         // Notepad++ saves a buffer behind the front through a view of its
@@ -8222,7 +8319,7 @@ impl Shell {
         let _plumbing = codepp_editor::HostPlumbing::enter();
         // Through `bind_and_fill`, never a bare `activate_tab`: the save
         // reads this document straight back out and writes it to disk.
-        self.bind_and_fill(ui, idx);
+        self.bind_and_fill(ui, pane, idx);
         self.active_tab = Some(idx);
         // A panic in the save must not leave the wrong tab in front, where
         // the next Ctrl+S would write it; it is this save's failure.
@@ -8758,13 +8855,16 @@ impl Shell {
             return false;
         }
         tab.lang = lang;
-        let (buffer_id, pane) = (tab.id as isize, tab.pane);
-        if self.is_front_tab(idx) {
-            // The status bar shows the language of the tab in front too,
-            // and nothing else would repaint it until the next tab switch.
-            // The rest of the metadata is read back from the tab, so the bar
-            // keeps the encoding, EOL and length it already showed.
-            in_pane(ui, pane, |ui| self.show_language(ui, idx));
+        let buffer_id = tab.id as isize;
+        for pane in Pane::BOTH {
+            if self.is_front_in(pane, idx) {
+                // The status bar shows the language of the tab in front too,
+                // and nothing else would repaint it until the next tab
+                // switch. The rest of the metadata is read back from the
+                // tab, so the bar keeps the encoding, EOL and length it
+                // already showed.
+                in_pane(ui, pane, |ui| self.show_language(ui, idx));
+            }
         }
         self.pending_notifications
             .push(Notification::LangChanged { buffer_id });
@@ -9145,6 +9245,7 @@ impl Shell {
                 buffer_id: id as isize,
             },
             buffer_id: id,
+            place: None,
         }
     }
 
@@ -10861,6 +10962,7 @@ impl Shell {
             color: None,
             color_requested_during_load: None,
             pane: Pane::Main,
+            twin: None,
             view,
             folds: kept_folds(folds),
             view_owed: true,
@@ -10870,7 +10972,7 @@ impl Shell {
         self.active_tab = Some(new_idx);
         // Bind a fresh Scintilla document; matches `new_untitled`'s
         // path. The 0 sentinel asks the UI to allocate.
-        let (new_doc, _) = self.bind_view(ui, new_idx, 0);
+        let (new_doc, _) = self.bind_view(ui, Pane::Main, new_idx, 0);
         if let Some(tab) = self.tabs.get_mut(new_idx) {
             tab.scintilla_doc = new_doc;
         }
@@ -11011,6 +11113,7 @@ impl Shell {
             color: None,
             color_requested_during_load: None,
             pane: Pane::Main,
+            twin: None,
             view,
             folds: kept_folds(folds),
             view_owed: true,
@@ -11026,7 +11129,7 @@ impl Shell {
         };
         let new_idx = self.add_tab(Pane::Main, tab);
         self.active_tab = Some(new_idx);
-        let (new_doc, _) = self.bind_view(ui, new_idx, 0);
+        let (new_doc, _) = self.bind_view(ui, Pane::Main, new_idx, 0);
         if let Some(tab) = self.tabs.get_mut(new_idx) {
             tab.scintilla_doc = new_doc;
         }
@@ -12757,7 +12860,8 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         // The position is in `view`'s strip. Notepad++ 8.9.8.1 refuses to
         // switch to a hidden view and activates the position in the view in
         // front instead (measured). An out-of-range position activates
-        // nothing. `NPPM_SWITCHTOFILE` comes here too, with the view and the
+        // nothing there, and for the other view goes to the tab it shows
+        // (measured, 8.9.9.1). `NPPM_SWITCHTOFILE` comes here too, with the view and the
         // position of the tab it found by name; it searches only views that
         // `current_doc_index` reports shown.
         //
@@ -12770,11 +12874,15 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         let pane = Pane::from_npp_view(view)
             .filter(|&pane| self.shell.pane_is_shown(pane))
             .unwrap_or_else(|| self.shell.front_pane());
-        let tabs = self.shell.pane_tabs(pane);
-        let Some(idx) = usize::try_from(pos).ok().and_then(|n| tabs.clone().nth(n)) else {
+        let strip = self.shell.strip(pane);
+        let at = usize::try_from(pos).ok().and_then(|n| strip.get(n));
+        let shown = (pane != self.shell.front_pane())
+            .then(|| self.shell.front_of(pane))
+            .flatten();
+        let Some(idx) = at.copied().or(shown) else {
             return false;
         };
-        self.shell.switch_to_tab(idx);
+        self.shell.switch_to_tab_in(pane, idx);
         true
     }
 
@@ -12802,7 +12910,8 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         if let Some(id) = self.shell.hidden_buffer_id(pane) {
             return vec![id as isize];
         }
-        self.shell.tabs[self.shell.pane_tabs(pane)]
+        self.shell
+            .strip_tabs(pane)
             .iter()
             .map(|t| t.id as isize)
             .collect()
@@ -12814,8 +12923,8 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         // is safe: `MAX_OPEN_TABS` (1024) bounds the tab list, well below
         // `i32::MAX`.
         Pane::from_npp_view(view)
-            .and_then(|pane| self.shell.front_of(pane))
-            .map_or(-1, |i| self.shell.place_in_pane(i) as i32)
+            .and_then(|pane| self.shell.place_in(pane, self.shell.front_of(pane)?))
+            .map_or(-1, |place| place as i32)
     }
 
     fn buffer_encoding(&self, id: isize) -> i32 {
@@ -13043,7 +13152,7 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         } else {
             usize::try_from(index)
                 .ok()
-                .and_then(|n| self.shell.pane_tabs(pane).nth(n))
+                .and_then(|n| self.shell.strip(pane).get(n).copied())
         };
         // Notepad++ counts the colours from 0.
         index
@@ -13418,15 +13527,20 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         codepp_platform::windows_version_npp()
     }
 
-    fn buffer_position(&self, id: isize) -> Option<(i32, i32)> {
+    fn buffer_position(&self, id: isize, first: i32) -> Option<(i32, i32)> {
         // The tab's view and its place in that view's strip, untitled ones
-        // included. A hidden view's buffer is the first, and only, there.
+        // included; for one that is in both views, `first`'s, and the main
+        // view's for a number that is neither's. A hidden view's buffer is
+        // the first, and only, there.
         if let Some(pane) = self.shell.hidden_pane_of(id) {
             return Some((pane.npp_view(), 0));
         }
         let idx = self.shell.tabs.iter().position(|t| t.id as isize == id)?;
-        let view = self.shell.tabs[idx].pane.npp_view();
-        Some((view, self.shell.place_in_pane(idx) as i32))
+        let first = Pane::from_npp_view(first).unwrap_or(Pane::Main);
+        [first, first.other()].into_iter().find_map(|pane| {
+            let place = self.shell.place_in(pane, idx)?;
+            Some((pane.npp_view(), place as i32))
+        })
     }
 
     fn buffer_id_at(&self, view: i32, pos: i32) -> isize {
@@ -14329,6 +14443,16 @@ mod close_multi_tests {
         unpinned_restore_target, CloseMultiKind, Pane, Tab,
     };
 
+    /// [`pick_next_close_target`]'s tab, whichever view it is closed in.
+    pub(super) fn next_to_close(
+        tabs: &[Tab],
+        kind: CloseMultiKind,
+        keeper: i32,
+        pane: Pane,
+    ) -> Option<usize> {
+        pick_next_close_target(tabs, kind, keeper, pane).map(|(_, idx)| idx)
+    }
+
     fn mk(id: i32) -> Tab {
         Tab {
             id,
@@ -14368,7 +14492,7 @@ mod close_multi_tests {
         // at index 0, return the real tab at index 1.
         let tabs = vec![mk_pending(1), mk(2), mk(3)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllToLeft, 3, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllToLeft, 3, Pane::Main),
             Some(1)
         );
     }
@@ -14377,7 +14501,7 @@ mod close_multi_tests {
     fn all_to_left_returns_none_when_only_pending_left_of_keeper() {
         let tabs = vec![mk_pending(1), mk(2)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllToLeft, 2, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllToLeft, 2, Pane::Main),
             None
         );
     }
@@ -14388,7 +14512,7 @@ mod close_multi_tests {
         // return index 2.
         let tabs = vec![mk(1), mk_pending(2), mk(3)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllToRight, 1, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllToRight, 1, Pane::Main),
             Some(2)
         );
     }
@@ -14397,7 +14521,7 @@ mod close_multi_tests {
     fn all_to_right_returns_none_when_only_pending_right_of_keeper() {
         let tabs = vec![mk(1), mk_pending(2)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllToRight, 1, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllToRight, 1, Pane::Main),
             None
         );
     }
@@ -14407,7 +14531,7 @@ mod close_multi_tests {
         // keeper=2; candidates 1 (pending) and 3 (real) — must pick index 2.
         let tabs = vec![mk_pending(1), mk(2), mk(3)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllButActive, 2, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllButActive, 2, Pane::Main),
             Some(2)
         );
     }
@@ -14417,7 +14541,7 @@ mod close_multi_tests {
         // [pinned(1), pending(2), real(3)] — only index 2 is valid.
         let tabs = vec![mk_pinned(1), mk_pending(2), mk(3)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllButPinned, 3, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllButPinned, 3, Pane::Main),
             Some(2)
         );
     }
@@ -14428,7 +14552,7 @@ mod close_multi_tests {
         // predicate would pick it; the pending filter must gate it out.
         let tabs = vec![mk_pending(1), mk_dirty(2), mk(3)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllUnchanged, 2, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllUnchanged, 2, Pane::Main),
             Some(2)
         );
     }
@@ -14444,7 +14568,7 @@ mod close_multi_tests {
             CloseMultiKind::AllUnchanged,
         ] {
             assert_eq!(
-                pick_next_close_target(&tabs, kind, 2, Pane::Main),
+                next_to_close(&tabs, kind, 2, Pane::Main),
                 None,
                 "kind={kind:?} should return None"
             );
@@ -14456,15 +14580,15 @@ mod close_multi_tests {
         // [A(1), B(2), C(3), D(4), E(5)] with keeper C(3).
         let tabs = vec![mk(1), mk(2), mk(3), mk(4), mk(5)];
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllToLeft, 3, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllToLeft, 3, Pane::Main),
             Some(0)
         );
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllToRight, 3, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllToRight, 3, Pane::Main),
             Some(3)
         );
         assert_eq!(
-            pick_next_close_target(&tabs, CloseMultiKind::AllButActive, 3, Pane::Main),
+            next_to_close(&tabs, CloseMultiKind::AllButActive, 3, Pane::Main),
             Some(0)
         );
     }
@@ -14481,8 +14605,14 @@ mod close_multi_tests {
             CloseMultiKind::AllToRight,
             CloseMultiKind::AllUnchanged,
         ] {
-            assert!(!close_multi_enabled(&one, Some(0), kind), "kind={kind:?}");
-            assert!(!close_multi_enabled(&[], None, kind), "kind={kind:?} empty");
+            assert!(
+                !close_multi_enabled(&one, Some(0), Pane::Main, kind),
+                "kind={kind:?}"
+            );
+            assert!(
+                !close_multi_enabled(&[], None, Pane::Main, kind),
+                "kind={kind:?} empty"
+            );
         }
     }
 
@@ -14492,11 +14622,13 @@ mod close_multi_tests {
         assert!(close_multi_enabled(
             &tabs,
             Some(0),
+            Pane::Main,
             CloseMultiKind::AllButActive
         ));
         assert!(!close_multi_enabled(
             &tabs,
             None,
+            Pane::Main,
             CloseMultiKind::AllButActive
         ));
     }
@@ -14507,12 +14639,14 @@ mod close_multi_tests {
         assert!(close_multi_enabled(
             &mixed,
             Some(0),
+            Pane::Main,
             CloseMultiKind::AllButPinned
         ));
         let all_pinned = vec![mk_pinned(1), mk_pinned(2)];
         assert!(!close_multi_enabled(
             &all_pinned,
             Some(0),
+            Pane::Main,
             CloseMultiKind::AllButPinned
         ));
     }
@@ -14524,22 +14658,26 @@ mod close_multi_tests {
         assert!(!close_multi_enabled(
             &tabs,
             Some(0),
+            Pane::Main,
             CloseMultiKind::AllToLeft
         ));
         assert!(close_multi_enabled(
             &tabs,
             Some(0),
+            Pane::Main,
             CloseMultiKind::AllToRight
         ));
         // Active at the right edge: mirror.
         assert!(close_multi_enabled(
             &tabs,
             Some(2),
+            Pane::Main,
             CloseMultiKind::AllToLeft
         ));
         assert!(!close_multi_enabled(
             &tabs,
             Some(2),
+            Pane::Main,
             CloseMultiKind::AllToRight
         ));
     }
@@ -14630,12 +14768,14 @@ mod close_multi_tests {
         assert!(close_multi_enabled(
             &one_clean,
             Some(0),
+            Pane::Main,
             CloseMultiKind::AllUnchanged
         ));
         let all_dirty = vec![mk_dirty(1), mk_dirty(2)];
         assert!(!close_multi_enabled(
             &all_dirty,
             Some(0),
+            Pane::Main,
             CloseMultiKind::AllUnchanged
         ));
     }
@@ -14654,12 +14794,12 @@ mod close_multi_tests {
             CloseMultiKind::AllUnchanged,
         ] {
             assert!(
-                !close_multi_enabled(&tabs, Some(0), kind),
+                !close_multi_enabled(&tabs, Some(0), Pane::Main, kind),
                 "kind={kind:?} should be greyed when its only candidate is loading"
             );
             assert_eq!(
-                close_multi_enabled(&tabs, Some(0), kind),
-                pick_next_close_target(&tabs, kind, 1, Pane::Main).is_some(),
+                close_multi_enabled(&tabs, Some(0), Pane::Main, kind),
+                next_to_close(&tabs, kind, 1, Pane::Main).is_some(),
                 "greying must equal pick-a-target for kind={kind:?}"
             );
         }
@@ -14948,6 +15088,15 @@ mod tests {
             }
         }
 
+        /// The view the methods do not act on, if it shows the document the
+        /// other one does: what is typed into one is then seen in it too.
+        fn view_on_the_same_document(&mut self) -> Option<&mut FakeView> {
+            let doc = self.current_doc;
+            self.other_view
+                .as_mut()
+                .filter(|view| doc != 0 && view.current_doc == doc)
+        }
+
         /// The documents the two views show.
         fn shown_docs(&self) -> Vec<isize> {
             std::iter::once(self.current_doc)
@@ -14967,6 +15116,15 @@ mod tests {
                 };
             }
             self.other_view.clone().expect("the fixture has that view")
+        }
+
+        /// Put `pane`'s view at `pos`, as the user does in it.
+        fn put_view(&mut self, pane: Pane, pos: ViewPosition) {
+            if pane == self.pane {
+                self.view = pos;
+            } else {
+                self.other_view.as_mut().expect("that view").view = pos;
+            }
         }
 
         /// A fixture whose backend has made the second view.
@@ -15109,6 +15267,11 @@ mod tests {
             }
             self.view = ViewPosition::at(cursor);
             self.folds.clear();
+            if let Some(other) = self.view_on_the_same_document() {
+                other.buffer_text = text.to_string();
+                other.view = ViewPosition::at(0);
+                other.folds.clear();
+            }
             self.styled_docs.remove(&self.current_doc);
             self.set_text_calls.push((text.to_string(), cursor));
         }
@@ -24224,7 +24387,7 @@ mod tests {
         CLOSE_RIG.with_borrow_mut(|rig| *rig = None);
 
         assert!(
-            shell.close_announced_tab(announced.buffer_id()).is_none(),
+            shell.close_announced_tab(&announced).is_none(),
             "the close must be refused, with the plugin's file in front"
         );
         drain_until_loads_settle(&mut shell, &mut ui);
@@ -25768,7 +25931,7 @@ mod tests {
         announced.deliver(core::ptr::null_mut());
 
         let closed = shell
-            .close_announced_tab(announced.buffer_id())
+            .close_announced_tab(&announced)
             .expect("the announced tab closes");
         assert_eq!(closed.buffer_id, closing_id);
         let queued = shell.take_notifications();
@@ -25823,7 +25986,7 @@ mod tests {
         shell.active_tab = Some(0);
 
         assert!(
-            shell.close_announced_tab(announced.buffer_id()).is_none(),
+            shell.close_announced_tab(&announced).is_none(),
             "closing a tab that was never announced must be refused"
         );
         assert_eq!(shell.tabs.len(), 3, "nothing was removed");
@@ -25838,7 +26001,7 @@ mod tests {
         assert_eq!(again.buffer_id(), front_id);
         again.deliver(core::ptr::null_mut());
         shell
-            .close_announced_tab(again.buffer_id())
+            .close_announced_tab(&again)
             .expect("a fresh announced close proceeds");
         assert_eq!(shell.tabs.len(), 2);
     }
@@ -25862,13 +26025,13 @@ mod tests {
         assert_eq!(nested.buffer_id(), outer.buffer_id());
         nested.deliver(core::ptr::null_mut());
         shell
-            .close_announced_tab(nested.buffer_id())
+            .close_announced_tab(&nested)
             .expect("the nested close closes the announced tab");
         assert_eq!(shell.tabs.len(), 2);
 
         // The outer resumes. Its tab is gone and another is in front.
         assert!(
-            shell.close_announced_tab(outer.buffer_id()).is_none(),
+            shell.close_announced_tab(&outer).is_none(),
             "the outer close must not remove the tab the nested close left active"
         );
         assert_eq!(shell.tabs.len(), 2, "exactly one tab was closed in total");
@@ -25879,7 +26042,6 @@ mod tests {
         let mut shell = shell_with_synthetic_tabs(0, None);
         assert!(shell.begin_close_active_tab().is_none());
         assert!(shell.close_active_tab().is_none());
-        assert!(shell.close_announced_tab(1).is_none());
     }
 
     /// The one rule for a switch: moving onto another tab announces it,

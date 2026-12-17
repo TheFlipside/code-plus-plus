@@ -802,7 +802,7 @@ fn connect_tab_strip_signals(tab_strip: &tabs::TabStrip, pane: Pane) {
             // A switch like any other, announced by the shell's rule —
             // but delivered once GTK has finished switching the page,
             // not from inside this emission. See `deliver_after_signal`.
-            if switch_to(idx) {
+            if switch_to(Some(pane), idx) {
                 deliver_after_signal();
             }
         });
@@ -820,16 +820,13 @@ fn connect_tab_strip_signals(tab_strip: &tabs::TabStrip, pane: Pane) {
                     tracing::warn!("page-reordered for a page the strip does not know");
                     return;
                 };
-                // `move_tab` enforces the pinned-prefix invariant and returns
+                // `move_in_strip` enforces the pinned-prefix invariant and returns
                 // false for a drag that would break it. Either way the strip
                 // is resynced below: on success it reflects the new order, and
                 // on rejection the relabel-by-index puts the visible order
                 // back where the model says it should be.
-                let moved = with_state(|st| {
-                    let (from, to) = (st.tab_at(pane, from), st.tab_at(pane, num as usize));
-                    from.zip(to)
-                        .is_some_and(|(from, to)| st.shell.move_tab(from, to))
-                }) == Some(true);
+                let moved =
+                    with_state(|st| st.shell.move_in_strip(pane, from, num as usize)) == Some(true);
                 refresh_tab_chrome();
                 // The reorder's `NPPN_DOCORDERCHANGED`, delivered once GTK's
                 // own drag handling is done — see `deliver_after_signal`.
@@ -1550,21 +1547,23 @@ mod gesture_delivery_guard {
             .find("capture_active_dirty();")
             .expect("`switch_to` no longer captures the outgoing tab's dirty state");
         let switch = body
-            .find("switch_to_tab(idx)")
+            .find("switch_to_tab_in(pane, idx)")
             .expect("`switch_to` no longer switches through the shell's rule");
         assert!(
             capture < switch,
             "the capture must come first: after the switch it attributes the outgoing \
              buffer's modify bit to the incoming tab"
         );
-        for name in [
-            "select_tab_by_id",
-            "close_tab_by_id",
-            "connect_tab_strip_signals",
+        assert!(body.contains("None => st.shell.switch_to_tab(idx),"));
+        for (name, switch) in [
+            ("select_tab_by_id", "switch_to(None, idx)"),
+            ("select_tab_in", "switch_to(Some(pane), idx)"),
+            ("close_tab_in", "switch_to(Some(pane), idx)"),
+            ("connect_tab_strip_signals", "switch_to(Some(pane), idx)"),
         ] {
             let body = fn_body(&lib, name);
             assert!(
-                body.contains("switch_to(idx)"),
+                body.contains(switch),
                 "`{name}` no longer switches through `switch_to`"
             );
             assert!(
@@ -1579,10 +1578,10 @@ mod gesture_delivery_guard {
         let many = fn_body(&lib, "close_multiple_documents");
         assert!(
             occurs_at_depth_one(
-                &block_after(&many, "if !close_tab_by_id(target_id) {"),
+                &block_after(&many, "if !close_tab_in(close_in, target_id) {"),
                 "break;"
             ),
-            "Close Multiple no longer closes through `close_tab_by_id`, or no longer \
+            "Close Multiple no longer closes through `close_tab_in`, or no longer \
              stops when a close does not happen"
         );
         assert!(
@@ -1592,9 +1591,9 @@ mod gesture_delivery_guard {
         // The tab strip's ✕ and middle click, likewise.
         let strip = source(include_str!("tabs.rs"));
         assert_eq!(
-            strip.matches("crate::close_tab_by_id(id);").count(),
+            strip.matches("crate::close_tab_in(pane, id);").count(),
             2,
-            "the tab's ✕ and its middle click must each close through `close_tab_by_id`"
+            "the tab's ✕ and its middle click must each close through `close_tab_in`"
         );
         assert!(
             !strip.contains("close_active_tab"),
@@ -2382,15 +2381,19 @@ mod gesture_delivery_guard {
     #[test]
     fn a_close_by_id_delivers_its_switch_and_looks_again() {
         let lib = source(include_str!("lib.rs"));
-        let body = fn_body(&lib, "close_tab_by_id");
-        let switch = block_after(&body, "if !already_active {");
-        let switched = statement_at(&switch, "switch_to(idx);", "the close no longer switches");
+        let body = fn_body(&lib, "close_tab_in");
+        let switch = block_after(&body, "if !is_in_front(pane, id) {");
+        let switched = statement_at(
+            &switch,
+            "switch_to(Some(pane), idx);",
+            "the close no longer switches",
+        );
         let drained = statement_at(
             &switch,
             "drain_shell();",
             "the close no longer delivers its switch before closing",
         );
-        let recheck = "if !active_tab_is(id) {";
+        let recheck = "if !is_in_front(pane, id) {";
         let looked = statement_at(
             &switch,
             recheck,
@@ -3097,7 +3100,7 @@ pub(crate) fn after_front_moved() {
 ///
 /// This mirrors Win32's `handle_close_active_tab_inner` gate. Both GTK
 /// close paths funnel through [`close_active_tab`] with the target tab
-/// already active (see [`close_tab_by_id`]), so sampling the *active*
+/// already active (see [`close_tab_in`]), so sampling the *active*
 /// buffer is correct for a tab-strip close as much as a menu close.
 fn confirm_discard_active() -> bool {
     // Sample under a brief borrow, dropped before the modal runs: the
@@ -3115,6 +3118,9 @@ fn confirm_discard_active() -> bool {
             let has_pending_load = tab.pending_load.is_some();
             let editor = st.editor();
             let dirty = editor.send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0 || tab.dirty;
+            // A tab that stays open in the other view loses nothing with its
+            // place here, so nothing is asked, as in Notepad++.
+            let dirty = dirty && !st.shell.close_keeps_buffer();
             let length = editor.send(codepp_scintilla_sys::SCI_GETLENGTH, 0, 0);
             (tab.id, name, has_path, has_pending_load, dirty, length)
         })
@@ -3282,7 +3288,7 @@ pub(crate) fn close_active_tab() -> bool {
                     plugin::deliver_sync(&announced);
                     with_state(|st| {
                         st.shell
-                            .close_announced_tab(announced.buffer_id())
+                            .close_announced_tab(&announced)
                             .map(|c| c.scintilla_doc)
                     })
                 });
@@ -3339,6 +3345,11 @@ pub(crate) fn close_active_tab() -> bool {
 /// buffer. Win32's `active_tab_is`.
 pub(crate) fn active_tab_is(id: i32) -> bool {
     with_state(|st| st.shell.active().is_some_and(|t| t.id == id)).unwrap_or(false)
+}
+
+/// [`active_tab_is`], in `pane`.
+pub(crate) fn is_in_front(pane: Pane, id: i32) -> bool {
+    with_state(|st| st.shell.front_pane() == pane).unwrap_or(false) && active_tab_is(id)
 }
 
 /// Snapshot the window's current size + maximized state into the shell's
@@ -4469,24 +4480,31 @@ pub(crate) fn capture_active_dirty() {
 }
 
 /// Make tab `idx` the active one on the user's behalf and bind the view
-/// to it, returning whether the active buffer changed.
+/// to it, returning whether the front moved. `pane` is the view to go to it
+/// in, whose strip was used; without one, a tab that is in both comes to the
+/// front in the view the user is in.
 ///
 /// The outgoing tab's dirty state is captured first, while the view is
 /// still bound to its document — see [`capture_active_dirty`]. The switch
 /// itself is [`codepp_shell::Shell::switch_to_tab`]'s, which announces
-/// `NPPN_BUFFERACTIVATED` when the active buffer changes: the one rule
+/// `NPPN_BUFFERACTIVATED` when the front moves: the one rule
 /// every backend shares. Delivers nothing — the gesture that called it
 /// delivers once it is done, which is what lets a close switch to its tab
 /// and announce that switch before the close begins.
-fn switch_to(idx: usize) -> bool {
+fn switch_to(pane: Option<Pane>, idx: usize) -> bool {
     capture_active_dirty();
-    let changed = with_state(|st| st.shell.switch_to_tab(idx)).unwrap_or(false);
+    let changed = with_state(|st| match pane {
+        Some(pane) => st.shell.switch_to_tab_in(pane, idx),
+        None => st.shell.switch_to_tab(idx),
+    })
+    .unwrap_or(false);
     rebind_active_view();
     changed
 }
 
-/// Close the tab with buffer id `id`, wherever it currently sits.
-/// Returns `false` when nothing closed: the tab has gone, the focus moved
+/// Close the tab with buffer id `id` in `pane`, wherever it currently sits
+/// there. One that is in the other view too stays open in that one. Returns
+/// `false` when nothing closed: the tab has gone, the focus moved
 /// off it before its close could begin, or [`close_active_tab`] closed
 /// nothing.
 ///
@@ -4504,17 +4522,19 @@ fn switch_to(idx: usize) -> bool {
 /// have finished, either of which can move the focus. So the tab is
 /// looked up again before the close; one no longer in front is not
 /// closed, rather than closing a tab the user did not click.
-pub(crate) fn close_tab_by_id(id: i32) -> bool {
-    let Some(Some(idx)) = with_state(|st| st.shell.tabs.iter().position(|t| t.id == id)) else {
+pub(crate) fn close_tab_in(pane: Pane, id: i32) -> bool {
+    let Some(Some(idx)) = with_state(|st| {
+        let mut tabs = st.shell.tabs.iter();
+        tabs.position(|t| t.id == id && t.is_in(pane))
+    }) else {
         // The tab went away between the label being built and the
         // click landing. Nothing to close, and nothing wrong.
         return false;
     };
-    let already_active = with_state(|st| st.shell.active_tab == Some(idx)).unwrap_or(false);
-    if !already_active {
-        switch_to(idx);
+    if !is_in_front(pane, id) {
+        switch_to(Some(pane), idx);
         drain_shell();
-        if !active_tab_is(id) {
+        if !is_in_front(pane, id) {
             tracing::debug!(
                 id,
                 "the tab to close left the front while its switch was delivered"
@@ -4528,7 +4548,7 @@ pub(crate) fn close_tab_by_id(id: i32) -> bool {
 /// Switch the active buffer to the tab with `id`, if it still exists —
 /// the open-files switcher's row.
 ///
-/// Id-keyed for the same reason as [`close_tab_by_id`]: the switcher's
+/// Id-keyed for the same reason as [`close_tab_in`]: the switcher's
 /// rows outlive any particular ordering, so an index captured when the
 /// menu was built could address a different buffer by the time the row
 /// is clicked. A no-op if the target is already active or has since
@@ -4541,7 +4561,21 @@ pub(crate) fn select_tab_by_id(id: i32) {
     if with_state(|st| st.shell.active_tab == Some(idx)).unwrap_or(false) {
         return;
     }
-    switch_to(idx);
+    switch_to(None, idx);
+}
+
+/// [`select_tab_by_id`] in `pane`, for a tab pressed on that view's strip.
+pub(crate) fn select_tab_in(pane: Pane, id: i32) {
+    if is_in_front(pane, id) {
+        return;
+    }
+    let idx = with_state(|st| {
+        let mut tabs = st.shell.tabs.iter();
+        tabs.position(|t| t.id == id && t.is_in(pane))
+    });
+    if let Some(Some(idx)) = idx {
+        switch_to(Some(pane), idx);
+    }
 }
 
 /// Close the subset of tabs named by `kind` — the "Close Multiple Documents"
@@ -4564,25 +4598,26 @@ pub(crate) fn close_multiple_documents(kind: codepp_shell::CloseMultiKind) {
     let Some((keeper_id, pane, initial_count)) = with_state(|st| {
         st.shell
             .active()
-            .map(|t| (t.id, t.pane, st.shell.tabs.len()))
+            .map(|t| (t.id, st.shell.front_pane(), st.shell.places()))
     })
     .flatten() else {
         return;
     };
     for _ in 0..initial_count {
         // Resolve the next target's stable id under a fresh borrow.
-        let target_id = with_state(|st| {
-            codepp_shell::pick_next_close_target(&st.shell.tabs, kind, keeper_id, pane)
-                .and_then(|idx| st.shell.tabs.get(idx).map(|t| t.id))
+        let target = with_state(|st| {
+            let tabs = &st.shell.tabs;
+            codepp_shell::pick_next_close_target(tabs, kind, keeper_id, pane)
+                .and_then(|(pane, idx)| Some((pane, tabs.get(idx)?.id)))
         })
         .flatten();
-        let Some(target_id) = target_id else {
+        let Some((close_in, target_id)) = target else {
             break; // No more targets.
         };
         // The same path as a click on the target's own close button:
         // switch to it and announce that, then close it. Cancel, a failed
         // save or a focus moved away by a plugin aborts the run.
-        if !close_tab_by_id(target_id) {
+        if !close_tab_in(close_in, target_id) {
             break;
         }
     }
@@ -4622,8 +4657,9 @@ pub(crate) fn sync_tab_strip() {
             };
             let shown = st.shell.front_of(pane);
             strip.sync(
-                &st.shell.tabs[st.shell.pane_tabs(pane)],
-                shown.map(|idx| st.shell.place_in_pane(idx)),
+                pane,
+                &st.shell.strip_tabs(pane),
+                shown.and_then(|idx| st.shell.place_in(pane, idx)),
                 pane == front,
             );
         }
@@ -5358,7 +5394,7 @@ widget.connect_destroy(move |_| {});
             "`popup` is destroyed outside tab_menu.rs, where the allowlist does not cover it"
         );
         assert!(
-            menu.contains("let popup = build_menu(&items, id);")
+            menu.contains("let popup = build_menu(&items, pane, id);")
                 && menu.contains("let popup = popup.clone();")
                 && menu.matches("let popup =").count() == 2,
             "the destroyed `popup` is no longer the menu `build_menu` made"

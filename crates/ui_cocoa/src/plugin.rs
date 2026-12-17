@@ -467,7 +467,7 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
         let editor = st.editor();
         let dirty_before = editor.send(SCI_GETMODIFY, 0, 0) != 0;
         let cached_before: Vec<bool> = st.shell.tabs.iter().map(|t| t.dirty).collect();
-        let pre_active = st.shell.active_tab;
+        let pre_front = st.shell.front();
         let labels_before = st.shell.label_revision();
         let (shell, mut ui) = st.split();
         // SAFETY: called synchronously on the UI thread from plugin
@@ -483,7 +483,7 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
             .iter()
             .enumerate()
             .any(|(i, t)| cached_before.get(i) != Some(&t.dirty));
-        let needs_rebind = shell.active_tab != pre_active
+        let needs_rebind = shell.front() != pre_front
             && shell
                 .active_tab
                 .and_then(|i| shell.tabs.get(i))
@@ -498,7 +498,8 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     let Some((routed, dirty_edge, needs_rebind, renamed)) = routed else {
         return 0;
     };
-    // A dispatch can move `active_tab` without a rebind —
+    // A dispatch can move the front (another tab, or the same one in the
+    // other view) without a rebind —
     // `NPPM_SWITCHTOFILE`, `NPPM_ACTIVATEDOC`, an `NPPM_DOOPEN` that
     // dedupes onto an open tab — leaving the view on the previous
     // tab's document while `Shell` believes another is active. That is

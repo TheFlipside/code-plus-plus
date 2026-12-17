@@ -1,7 +1,7 @@
 //! The tab strip's context menu on GTK.
 //!
 //! A right click on a tab brings it to the front, through the same switch a
-//! left click makes ([`crate::select_tab_by_id`]), delivers what the switch
+//! left click makes ([`crate::select_tab_in`]), delivers what the switch
 //! queued, and then pops up the menu `codepp_shell` builds for it
 //! ([`codepp_shell::Shell::tab_context_menu`]), as on Win32
 //! (`ui_win32::tab_menu`). Most entries run the File-menu command they stand
@@ -26,7 +26,7 @@
 
 use std::cell::RefCell;
 
-use codepp_shell::{ClipboardPart, TabColor, TabCommand, TabMenuItem};
+use codepp_shell::{ClipboardPart, Pane, TabColor, TabCommand, TabMenuItem};
 use gtk::glib;
 use gtk::prelude::*;
 
@@ -41,48 +41,51 @@ thread_local! {
     /// and its time, which the menu's grab needs and nothing reads the
     /// window of. A second press before the idle runs replaces it, and the
     /// idle is not queued twice.
-    static PENDING: RefCell<Option<(i32, gtk::gdk::EventButton)>> = const { RefCell::new(None) };
+    static PENDING: RefCell<Option<(Pane, i32, gtk::gdk::EventButton)>> = const { RefCell::new(None) };
 }
 
 /// Side of the square drawn beside each Apply Color entry, in pixels.
 const SWATCH_PX: i32 = 14;
 
-/// Record a right click on the tab with buffer id `id` (`press`), and
+/// Record a right click on `pane`'s tab with buffer id `id` (`press`), and
 /// show its menu from a high-priority idle (see the module docs). Nothing
 /// is queued once a quit has been asked for, or while a nested loop holds
 /// the drain's freeze (a modal prompt is up), when a switch and its
 /// delivery must not run.
-pub(crate) fn request(id: i32, press: gtk::gdk::EventButton) {
+pub(crate) fn request(pane: Pane, id: i32, press: gtk::gdk::EventButton) {
     if crate::quit_requested() || crate::DrainFreeze::active() {
         PENDING.with(|p| p.borrow_mut().take());
         return;
     }
-    if PENDING.with(|p| p.replace(Some((id, press)))).is_some() {
+    if PENDING
+        .with(|p| p.replace(Some((pane, id, press))))
+        .is_some()
+    {
         return;
     }
     glib::idle_add_local_full(glib::Priority::HIGH, || {
         crate::at_callback_boundary("tab_menu:show", glib::ControlFlow::Break, || {
-            if let Some((id, press)) = PENDING.with(|p| p.borrow_mut().take()) {
-                show(id, &press);
+            if let Some((pane, id, press)) = PENDING.with(|p| p.borrow_mut().take()) {
+                show(pane, id, &press);
             }
             glib::ControlFlow::Break
         })
     });
 }
 
-/// Bring the tab `id` to the front and pop up its menu where `press` was.
-fn show(id: i32, press: &gtk::gdk::EventButton) {
+/// Bring the tab `id` to the front in `pane` and pop up its menu where `press` was.
+fn show(pane: Pane, id: i32, press: &gtk::gdk::EventButton) {
     if crate::quit_requested() || crate::DrainFreeze::active() {
         return;
     }
-    if !crate::active_tab_is(id) {
-        crate::select_tab_by_id(id);
+    if !crate::is_in_front(pane, id) {
+        crate::select_tab_in(pane, id);
         // The switch is announced like a left click's, before the menu.
         crate::drain_shell();
     }
     // The switch did not happen, or delivering it moved the front: never
     // show one tab's menu for another.
-    if !crate::active_tab_is(id) {
+    if !crate::is_in_front(pane, id) {
         return;
     }
     let Some(Some((items, window))) = with_state(|st| {
@@ -105,7 +108,7 @@ fn show(id: i32, press: &gtk::gdk::EventButton) {
         1,
         1,
     );
-    let popup = build_menu(&items, id);
+    let popup = build_menu(&items, pane, id);
     popup.set_attach_widget(Some(&window));
     // Destroyed once the menu is done with: `selection-done` comes after
     // the chosen entry's `activate` has run, and also when the menu is
@@ -144,7 +147,7 @@ fn clamp_px(v: f64) -> i32 {
 }
 
 /// A menu holding `items`, whose entries act on the tab `id`.
-fn build_menu(items: &[TabMenuItem], id: i32) -> gtk::Menu {
+fn build_menu(items: &[TabMenuItem], pane: Pane, id: i32) -> gtk::Menu {
     let menu = gtk::Menu::new();
     for item in items {
         match item {
@@ -162,7 +165,9 @@ fn build_menu(items: &[TabMenuItem], id: i32) -> gtk::Menu {
                 entry.set_sensitive(*enabled);
                 let command = *command;
                 entry.connect_activate(move |_| {
-                    crate::at_callback_boundary("tab_menu:item:activate", (), || run(id, command));
+                    crate::at_callback_boundary("tab_menu:item:activate", (), || {
+                        run(pane, id, command);
+                    });
                 });
                 menu.append(&entry);
             }
@@ -172,7 +177,7 @@ fn build_menu(items: &[TabMenuItem], id: i32) -> gtk::Menu {
                 items,
             } => {
                 let entry = gtk::MenuItem::with_label(label);
-                entry.set_submenu(Some(&build_menu(items, id)));
+                entry.set_submenu(Some(&build_menu(items, pane, id)));
                 entry.set_sensitive(*enabled);
                 menu.append(&entry);
             }
@@ -217,11 +222,11 @@ pub(crate) fn rgb_f64(rgb: u32) -> (f64, f64, f64) {
     (c(16), c(8), c(0))
 }
 
-/// Carry out `command` for the tab `id`, if it is still in front.
-pub(crate) fn run(id: i32, command: TabCommand) {
+/// Carry out `command` for the tab `id`, if it is still in front in `pane`.
+pub(crate) fn run(pane: Pane, id: i32, command: TabCommand) {
     use crate::menu::ContainingAction;
     use TabCommand as C;
-    if !crate::active_tab_is(id) {
+    if !crate::is_in_front(pane, id) {
         tracing::debug!(
             id,
             ?command,
@@ -255,9 +260,9 @@ pub(crate) fn run(id: i32, command: TabCommand) {
         C::ApplyColor(color) => apply_color(Some(color)),
         C::RemoveColor => apply_color(None),
         C::MoveToOtherView => crate::panes::move_to_other_view(),
-        // PowerShell is offered on Windows only, and cloning is greyed:
-        // neither entry can be chosen here.
-        C::OpenContainingPowerShell | C::CloneToOtherView => {}
+        C::CloneToOtherView => crate::panes::clone_to_other_view(),
+        // PowerShell is offered on Windows only.
+        C::OpenContainingPowerShell => {}
     }
 }
 
@@ -332,8 +337,9 @@ fn new_instance(id: i32, close_here: bool) {
         );
         return;
     }
-    if close_here {
-        crate::close_tab_by_id(id);
+    if close_here && crate::active_tab_is(id) {
+        crate::panes::leave_one_view();
+        crate::close_active_tab();
     }
 }
 
@@ -342,7 +348,7 @@ fn new_instance(id: i32, close_here: bool) {
 #[cfg(test)]
 pub(crate) mod display_tests {
     use super::build_menu;
-    use codepp_shell::{Shell, Tab, TabMenuItem};
+    use codepp_shell::{Pane, Shell, Tab, TabMenuItem};
     use gtk::prelude::*;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -435,7 +441,7 @@ pub(crate) mod display_tests {
             for dirty in [false, true] {
                 let items = shell.tab_context_menu(idx, dirty);
                 assert!(!items.is_empty());
-                check(&build_menu(&items, id), &items);
+                check(&build_menu(&items, Pane::Main, id), &items);
             }
         }
         // The two trees differ (Save, Reload, Open into), so matching
@@ -482,14 +488,14 @@ mod guards {
         let arm = block_after(&tabs, "if ev.button() == RIGHT_BUTTON {");
         let flat: String = arm.split_whitespace().collect();
         assert!(
-            flat.contains("crate::tab_menu::request(id,"),
+            flat.contains("crate::tab_menu::request(pane,id,"),
             "the right click no longer queues the menu"
         );
         assert!(
             flat.ends_with("returnglib::Propagation::Stop;}"),
             "the right click is no longer stopped at the label"
         );
-        for banned in ["show(", "select_tab_by_id", "drain_shell", "popup"] {
+        for banned in ["show(", "select_tab_in", "drain_shell", "popup"] {
             assert!(
                 !flat.contains(banned),
                 "the press handler calls `{banned}` itself"
@@ -514,12 +520,12 @@ mod guards {
                 .unwrap_or_else(|| panic!("`show` no longer has `{needle}` as a statement"))
         };
         let switch = body
-            .find("crate::select_tab_by_id(id);")
+            .find("crate::select_tab_in(pane, id);")
             .expect("`show` no longer switches to the tab");
         let drain = body
             .find("crate::drain_shell();")
             .expect("`show` no longer delivers the switch");
-        let check = at("if !crate::active_tab_is(id) {\n        return;");
+        let check = at("if !crate::is_in_front(pane, id) {\n        return;");
         let built = at("let popup = build_menu(");
         assert!(switch < drain && drain < check && check < built);
     }
@@ -538,7 +544,7 @@ mod guards {
                 "if crate::quit_requested() || crate::DrainFreeze::active() {",
             )
             .unwrap_or_else(|| panic!("`{name}` no longer refuses during a quit or a modal"));
-            let first = ["PENDING", "select_tab_by_id"]
+            let first = ["PENDING", "select_tab_in"]
                 .iter()
                 .filter_map(|n| body.find(n))
                 .min()
@@ -557,7 +563,7 @@ mod guards {
     fn an_entry_acts_only_on_the_tab_it_was_built_for() {
         let this = source(include_str!("tab_menu.rs"));
         let body = fn_body(&this, "run");
-        let check = depth_one_position(&body, "if !crate::active_tab_is(id) {")
+        let check = depth_one_position(&body, "if !crate::is_in_front(pane, id) {")
             .expect("`run` no longer checks the tab is in front");
         let dispatch =
             depth_one_position(&body, "match command {").expect("`run` no longer dispatches");

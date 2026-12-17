@@ -481,6 +481,9 @@ pub(crate) fn on_move_to_recycle_bin() {
     // sees the buffer clean and skips the redundant "Save changes?" prompt.
     // Same resync `on_save` does after `mark_saved`.
     refresh_tab_chrome();
+    // From both views, if it is in both: the close takes the place in front,
+    // and has to be the last.
+    crate::panes::leave_one_view();
     if !close_active_tab() {
         // The prompt is already suppressed, so the close declines here only on
         // a re-entrant `with_state` (vanishingly rare) or when a plugin moves
@@ -505,7 +508,7 @@ fn deletion_done(id: i32, deleted: bool) {
 /// Win32. The five variants each close a subset of tabs through
 /// [`crate::close_multiple_documents`] (per-tab dirty prompt; Cancel aborts).
 /// Each item is greyed independently on File-menu open via the shared
-/// `codepp_shell::close_multi_enabled`, so the greying agrees with what the
+/// `Shell::can_close_multiple`, so the greying agrees with what the
 /// close loop — driven by the same crate's `pick_next_close_target` — does.
 fn insert_close_multiple_documents(menu: &gtk::Menu) {
     use codepp_shell::CloseMultiKind::{
@@ -548,12 +551,7 @@ fn insert_close_multiple_documents(menu: &gtk::Menu) {
         crate::at_callback_boundary("menu:insert_close_multiple_documents:show", (), || {
             with_state(|st| {
                 for (item, kind) in &items {
-                    let enabled = codepp_shell::close_multi_enabled(
-                        &st.shell.tabs,
-                        st.shell.active_tab,
-                        *kind,
-                    );
-                    item.set_sensitive(enabled);
+                    item.set_sensitive(st.shell.can_close_multiple(*kind));
                 }
             });
         });
@@ -3335,7 +3333,7 @@ pub(crate) fn on_close_all() {
     // matching Win32's `close_multiple_documents`. `close_active_tab`
     // returns `false` when the user aborts.
     loop {
-        let before = with_state(|st| st.shell.tabs.len()).unwrap_or(0);
+        let before = with_state(|st| st.shell.places()).unwrap_or(0);
         if before == 0 {
             break;
         }
@@ -3343,7 +3341,7 @@ pub(crate) fn on_close_all() {
             break;
         }
         // Defensive: never spin if a close somehow made no progress.
-        if with_state(|st| st.shell.tabs.len()).unwrap_or(0) >= before {
+        if with_state(|st| st.shell.places()).unwrap_or(0) >= before {
             break;
         }
     }

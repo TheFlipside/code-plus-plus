@@ -145,6 +145,9 @@
  * bar's drop-down list are. */
 /* Move the current tab to the other view, showing that view for it. */
 #define IDM_VIEW_GOTO_ANOTHER_VIEW 10001
+/* Show the current tab in the other view as well: one buffer, one id, in
+ * both. */
+#define IDM_VIEW_CLONE_TO_ANOTHER_VIEW 10002
 #define IDM_VIEW_GOTO_NEW_INSTANCE 10003
 #define IDM_VIEW_LOAD_IN_NEW_INSTANCE 10004
 #define IDM_VIEW_GOTO_START       10005

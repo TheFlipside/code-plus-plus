@@ -364,6 +364,7 @@ pub fn host_command(id: i32) -> Option<HostCommand> {
         IDM_VIEW_GOTO_START => H::Tab(T::MoveToStart),
         IDM_VIEW_GOTO_END => H::Tab(T::MoveToEnd),
         IDM_VIEW_GOTO_ANOTHER_VIEW => H::Tab(T::MoveToOtherView),
+        IDM_VIEW_CLONE_TO_ANOTHER_VIEW => H::Tab(T::CloneToOtherView),
         IDM_VIEW_SWITCHTO_OTHER_VIEW => H::FocusOtherView,
         IDM_VIEW_GOTO_NEW_INSTANCE => H::Tab(T::MoveToNewInstance),
         IDM_VIEW_LOAD_IN_NEW_INSTANCE => H::Tab(T::OpenInNewInstance),
@@ -459,24 +460,25 @@ impl Shell {
     #[must_use]
     pub fn tab_at_target(&self, target: TabTarget) -> Option<usize> {
         // Places in the strip of the view in front.
-        let tabs = self.pane_tabs(self.front_pane());
-        let last = tabs.len().checked_sub(1)?;
+        let pane = self.front_pane();
+        let strip = self.strip(pane);
+        let last = strip.len().checked_sub(1)?;
         let place = match target {
             TabTarget::AtOrLast(n) => n.min(last),
             TabTarget::At(n) if n <= last => n,
             TabTarget::At(_) => return None,
             TabTarget::First => 0,
             TabTarget::Last => last,
-            TabTarget::Next => match self.place_in_pane(self.active_tab?) {
+            TabTarget::Next => match self.place_in(pane, self.active_tab?)? {
                 active if active < last => active + 1,
                 _ => 0,
             },
-            TabTarget::Previous => match self.place_in_pane(self.active_tab?) {
+            TabTarget::Previous => match self.place_in(pane, self.active_tab?)? {
                 0 => last,
                 active => (active - 1).min(last),
             },
         };
-        Some(tabs.start + place)
+        strip.get(place).copied()
     }
 
     /// Move the active tab one place along the strip, for a
@@ -484,7 +486,9 @@ impl Shell {
     /// a drag ([`Self::move_tab`]). Returns whether it moved; a move
     /// queues `NPPN_DOCORDERCHANGED`.
     pub fn move_active_tab(&mut self, forward: bool) -> bool {
-        let Some(from) = self.active_tab else {
+        let pane = self.front_pane();
+        let from = self.active_tab.and_then(|idx| self.place_in(pane, idx));
+        let Some(from) = from else {
             return false;
         };
         let to = if forward {
@@ -492,7 +496,7 @@ impl Shell {
         } else {
             from.checked_sub(1)
         };
-        to.is_some_and(|to| self.move_tab(from, to))
+        to.is_some_and(|to| self.move_in_strip(pane, from, to))
     }
 
     /// Who is told of the command `id` when it is one a plugin allocated
@@ -663,6 +667,7 @@ mod tests {
             (44_116, H::ActivateTab(TabTarget::First)),
             (44_117, H::ActivateTab(TabTarget::Last)),
             (10_001, H::Tab(T::MoveToOtherView)),
+            (10_002, H::Tab(T::CloneToOtherView)),
             (44_072, H::FocusOtherView),
             (10_003, H::Tab(T::MoveToNewInstance)),
             (10_004, H::Tab(T::OpenInNewInstance)),
@@ -720,13 +725,11 @@ mod tests {
             46_000,
             48_000,
             // Encode in ANSI and Convert to ANSI; the unnamed User Defined
-            // Language; past the last row of one; Clone to Other View; word
-            // completion; past the last recent file.
+            // Language; past the last row of one; word completion; past the last recent file.
             45_004,
             45_009,
             46_180,
             46_210,
-            10_002,
             50_001,
             41_058,
         ] {

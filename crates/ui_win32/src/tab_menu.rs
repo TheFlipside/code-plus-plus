@@ -1,7 +1,7 @@
 //! The tab strip's context menu on Win32.
 //!
 //! A right click on a tab brings it to the front, through the same path a
-//! pick from the Window menu takes ([`super::handle_window_menu_click`]),
+//! press on the strip takes ([`super::go_to_tab_in`]),
 //! and then shows the menu `codepp_shell` builds for it
 //! ([`Shell::tab_context_menu`](codepp_shell::Shell::tab_context_menu)).
 //! The chosen entry is posted to the main window as a `WM_COMMAND`, so it
@@ -11,7 +11,7 @@
 
 use std::ffi::c_void;
 
-use codepp_shell::{ClipboardPart, TabColor, TabCommand, TabMenuItem};
+use codepp_shell::{ClipboardPart, Pane, TabColor, TabCommand, TabMenuItem};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -27,7 +27,7 @@ use codepp_shell::CloseMultiKind;
 
 use super::{
     active_tab_is, copy_text_to_clipboard, ensure_one_tab, fire_queued_notifications,
-    force_tab_strip_resync, handle_close_active_tab, handle_window_menu_click, show_error_dialog,
+    force_tab_strip_resync, go_to_tab_in, handle_close_active_tab, show_error_dialog,
     state_from_hwnd, update_window_title, DialogText, DrainFreeze, ID_FILE_CLOSE,
     ID_FILE_CLOSE_ALL_BUT_ACTIVE, ID_FILE_CLOSE_ALL_BUT_PINNED, ID_FILE_CLOSE_ALL_TO_LEFT,
     ID_FILE_CLOSE_ALL_TO_RIGHT, ID_FILE_CLOSE_ALL_UNCHANGED, ID_FILE_MOVE_TO_RECYCLE_BIN,
@@ -51,7 +51,7 @@ const ID_TAB_MOVE_LEFTMOST: u16 = 1074;
 const ID_TAB_MOVE_RIGHTMOST: u16 = 1075;
 /// Move the active tab to the other editor view.
 const ID_TAB_MOVE_OTHER_VIEW: u16 = 1076;
-/// Clone to Other View. Not implemented: the entry is always greyed.
+/// Show the active tab in the other editor view too.
 const ID_TAB_CLONE_OTHER_VIEW: u16 = 1077;
 /// Open the active tab's file in a guest instance and close it here.
 const ID_TAB_MOVE_NEW_INSTANCE: u16 = 1078;
@@ -128,14 +128,14 @@ pub(crate) fn colorref(rgb: u32) -> u32 {
     ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
 }
 
-/// Bring the tab at `idx` to the front and show its context menu at
+/// Bring the tab at `idx` to the front in `pane` and show its context menu at
 /// `screen` coordinates. `main_hwnd` is the main window.
 ///
 /// # Safety
 ///
 /// Call on the UI thread, with no borrow of the window's state held.
-pub(crate) unsafe fn show(main_hwnd: HWND, idx: usize, screen: POINT) {
-    unsafe { handle_window_menu_click(main_hwnd, idx) };
+pub(crate) unsafe fn show(main_hwnd: HWND, pane: Pane, idx: usize, screen: POINT) {
+    unsafe { go_to_tab_in(main_hwnd, pane, idx) };
     let items = {
         let Some(state) = (unsafe { state_from_hwnd(main_hwnd) }) else {
             return;
@@ -143,7 +143,7 @@ pub(crate) unsafe fn show(main_hwnd: HWND, idx: usize, screen: POINT) {
         // The activation may not have happened (a plugin call holding the
         // state, a tab that went meanwhile): never show one tab's menu for
         // another.
-        if state.shell.active_tab != Some(idx) {
+        if state.shell.active_tab != Some(idx) || state.shell.front_pane() != pane {
             return;
         }
         let Some(tab) = state.shell.tabs.get(idx) else {
@@ -188,7 +188,9 @@ pub(crate) unsafe fn show(main_hwnd: HWND, idx: usize, screen: POINT) {
     // then re-posts any wake it held back, which therefore lands after the
     // command: nothing drained in between can move the tab the command
     // acts on, which is always the tab in front.
-    if cmd.0 != 0 && unsafe { active_tab_is(main_hwnd, tab_id) } {
+    let still_there =
+        unsafe { state_from_hwnd(main_hwnd) }.is_some_and(|state| state.shell.front_pane() == pane);
+    if cmd.0 != 0 && still_there && unsafe { active_tab_is(main_hwnd, tab_id) } {
         let _ = unsafe {
             PostMessageW(
                 Some(main_hwnd),
@@ -391,8 +393,7 @@ pub(crate) unsafe fn run_command(hwnd: HWND, id: u16) {
             }
         }
         ID_TAB_MOVE_OTHER_VIEW => unsafe { super::panes::move_to_other_view(hwnd) },
-        // Clone to Other View is not there yet: its entry is greyed, so
-        // nothing should post it.
+        ID_TAB_CLONE_OTHER_VIEW => unsafe { super::panes::clone_to_other_view(hwnd) },
         _ => {}
     }
 }
@@ -441,6 +442,7 @@ unsafe fn new_instance(hwnd: HWND, close_here: bool) {
     // answer on the tab it asked about (`active_tab_is`).
     if close_here && unsafe { active_tab_is(hwnd, id) } {
         unsafe {
+            super::panes::leave_one_view(hwnd);
             handle_close_active_tab(hwnd);
             ensure_one_tab(hwnd);
         }
@@ -518,10 +520,10 @@ mod tests {
     fn the_menu_is_shown_only_after_its_tab_is_activated() {
         let src = squashed(include_str!("tab_menu.rs"));
         let activate = src
-            .find("unsafe{handle_window_menu_click(main_hwnd,idx)};")
+            .find("unsafe{go_to_tab_in(main_hwnd,pane,idx)};")
             .expect("show activates the tab");
         let refuse = src
-            .find("ifstate.shell.active_tab!=Some(idx){return;}")
+            .find("ifstate.shell.active_tab!=Some(idx)||state.shell.front_pane()!=pane{return;}")
             .expect("show refuses a tab that is not active");
         let build = src
             .find("state.shell.tab_context_menu(idx,dirty)")
@@ -540,7 +542,7 @@ mod tests {
         let track = src.find("TrackPopupMenu(").expect("a popup");
         assert!(freeze < track);
         let checked = src
-            .find("ifcmd.0!=0&&unsafe{active_tab_is(main_hwnd,tab_id)}{")
+            .find("ifcmd.0!=0&&still_there&&unsafe{active_tab_is(main_hwnd,tab_id)}{")
             .expect("the choice is posted only for the tab the menu was for");
         let dropped = src.find("drop(freeze);").expect("the freeze is dropped");
         let destroy = src.find("let_=DestroyMenu(menu);").expect("the menu freed");
@@ -579,7 +581,7 @@ mod tests {
             .find("letSome(idx)=tab_hit_test(hwnd,x,y)else{returnDefSubclassProc(")
             .expect("off a tab, the control's default");
         let show = body
-            .find("tab_menu::show(parent,idx,pt);")
+            .find("tab_menu::show(parent,pane,idx,pt);")
             .expect("the menu");
         assert!(hit < show);
         let dispatch = lib
@@ -607,7 +609,7 @@ mod tests {
             .expect("the spawn's failure is handled");
         let bail = src[spawn..].find("return;}").expect("and returns") + spawn;
         let close = src
-            .find("ifclose_here&&unsafe{active_tab_is(hwnd,id)}{unsafe{handle_close_active_tab(hwnd);")
+            .find("ifclose_here&&unsafe{active_tab_is(hwnd,id)}{unsafe{super::panes::leave_one_view(hwnd);handle_close_active_tab(hwnd);")
             .expect("a move closes the tab it moved, and only that tab");
         assert!(path < spawn && spawn < bail && bail < close);
     }

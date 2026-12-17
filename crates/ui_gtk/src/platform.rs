@@ -732,7 +732,7 @@ impl UiPlatform for GtkUi {
         // goes 2→1 here: the view holds its own reference, and the next
         // real rebind frees it. Not a temporary swap: `with_doc` takes a
         // reference of its own on the document it returns to. An unbound
-        // one is freed immediately. Same call `close_tab_by_id`'s
+        // one is freed immediately. Same call `close_active_tab`'s
         // `ClosedTab` path makes in `lib.rs` — see the trait docs.
         self.editor.send(SCI_RELEASEDOCUMENT, 0, doc);
     }
@@ -1071,6 +1071,10 @@ pub(crate) mod doc_binding_tests {
         }
     }
 
+    fn refs(tabs: &[codepp_shell::Tab]) -> Vec<&codepp_shell::Tab> {
+        tabs.iter().collect()
+    }
+
     /// Driven by `crate::display_tests`, not a `#[test]` of its own —
     /// see that module for why every GTK scenario in this crate has to
     /// share one test function.
@@ -1338,30 +1342,30 @@ pub(crate) mod doc_binding_tests {
 
         // Grow.
         let tabs = vec![tab("a.rs"), tab("b.rs"), tab("c.rs")];
-        strip.sync(&tabs, Some(0), true);
+        strip.sync(Pane::Main, &refs(&tabs), Some(0), true);
         assert_eq!(strip.notebook.n_pages(), 3, "one page per tab");
         assert_eq!(strip.notebook.current_page(), Some(0));
 
         // Select a different tab.
-        strip.sync(&tabs, Some(2), true);
+        strip.sync(Pane::Main, &refs(&tabs), Some(2), true);
         assert_eq!(strip.notebook.current_page(), Some(2));
 
         // Shrink. `remove_page` shifts the selection without emitting
         // `switch-page`, which is exactly why `sync` sets the selection
         // explicitly instead of trusting a signal.
         let fewer = vec![tab("a.rs")];
-        strip.sync(&fewer, Some(0), true);
+        strip.sync(Pane::Main, &refs(&fewer), Some(0), true);
         assert_eq!(strip.notebook.n_pages(), 1, "pages follow the model down");
         assert_eq!(strip.notebook.current_page(), Some(0));
 
         // Empty.
-        strip.sync(&[], None, true);
+        strip.sync(Pane::Main, &[], None, true);
         assert_eq!(strip.notebook.n_pages(), 0);
 
         // An out-of-range active index must not panic or select
         // anything — `Shell` and the strip can disagree for one call
         // while a load is in flight.
-        strip.sync(&fewer, Some(99), true);
+        strip.sync(Pane::Main, &refs(&fewer), Some(99), true);
         assert_eq!(strip.notebook.n_pages(), 1);
 
         // Not one unsuppressed `switch-page` across all of the above.
@@ -1377,7 +1381,7 @@ pub(crate) mod doc_binding_tests {
         // order, so each page reports the index it currently occupies;
         // an unknown widget reports nothing rather than a wrong index.
         let three = vec![tab("a.rs"), tab("b.rs"), tab("c.rs")];
-        strip.sync(&three, Some(0), true);
+        strip.sync(Pane::Main, &refs(&three), Some(0), true);
         for i in 0..3u32 {
             let page = strip.notebook.nth_page(Some(i)).expect("page exists");
             assert_eq!(strip.index_before_reorder(&page), Some(i as usize));
@@ -1391,7 +1395,7 @@ pub(crate) mod doc_binding_tests {
             custom_name: Some("renamed".to_string()),
             ..tab("a.rs")
         }];
-        strip.sync(&renamed, Some(0), true);
+        strip.sync(Pane::Main, &refs(&renamed), Some(0), true);
         let page = strip.notebook.nth_page(Some(0)).expect("page exists");
         let label = strip.notebook.tab_label(&page).expect("tab has a label");
         assert!(

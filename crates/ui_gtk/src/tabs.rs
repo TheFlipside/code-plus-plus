@@ -70,7 +70,7 @@ use gtk::gdk_pixbuf::Pixbuf;
 use gtk::glib;
 use gtk::prelude::*;
 
-use codepp_shell::{tab_bar_rgb, tab_display_name, Tab, TabColor, OTHER_VIEW_TAB_BAR_RGB};
+use codepp_shell::{tab_bar_rgb, tab_display_name, Pane, Tab, TabColor, OTHER_VIEW_TAB_BAR_RGB};
 
 /// Tab icons, embedded rather than read from disk at runtime. The same
 /// PNGs the Win32 owner-draw strip blits (`ui_win32`'s `PNG_TAB_SAVE_*`),
@@ -368,7 +368,7 @@ impl TabStrip {
     /// notification: the `sci-notify` handler gates its call on
     /// `crate::refresh_shown_dirty` saying `Changed`, so the strip is
     /// only rebuilt on a transition that actually changes a label.
-    pub fn sync(&self, tabs: &[Tab], active: Option<usize>, in_front: bool) {
+    pub fn sync(&self, of: Pane, tabs: &[&Tab], active: Option<usize>, in_front: bool) {
         let shown = if in_front {
             TabFace::Front
         } else {
@@ -407,7 +407,7 @@ impl TabStrip {
                 } else {
                     TabFace::Behind
                 };
-                let label = build_tab_label(tab, scale, face);
+                let label = build_tab_label(of, tab, scale, face);
                 self.notebook.set_tab_label(&page, Some(&label));
                 // Pinned tabs are fixed in place — disable their drag-reorder,
                 // mirroring Win32's "skip drag arming on pinned tabs". The
@@ -481,14 +481,14 @@ fn tab_icon_image(dirty: bool, scale: i32) -> Option<gtk::Image> {
     crate::image_at_scale(&tab_icon(dirty, scale)?, asset_scale)
 }
 
-/// Build the widget shown on one tab.
+/// Build the widget shown on one tab of `pane`'s strip.
 ///
 /// Wrapped in a `gtk::EventBox` because a plain `gtk::Label` has no
 /// `GdkWindow` and so receives no button events — without it there is
 /// nowhere for middle-click-to-close to land. `set_visible_window(false)`
 /// keeps the box input-only, so it does not paint over the theme's own
 /// tab background.
-fn build_tab_label(tab: &Tab, scale: i32, face: TabFace) -> gtk::Widget {
+fn build_tab_label(pane: Pane, tab: &Tab, scale: i32, face: TabFace) -> gtk::Widget {
     let ebox = gtk::EventBox::new();
     ebox.set_visible_window(false);
     ebox.add_events(gtk::gdk::EventMask::BUTTON_PRESS_MASK);
@@ -572,7 +572,7 @@ fn build_tab_label(tab: &Tab, scale: i32, face: TabFace) -> gtk::Widget {
     ));
     close.connect_clicked(move |_| {
         crate::at_callback_boundary("tabs:close:clicked", (), || {
-            crate::close_tab_by_id(id);
+            crate::close_tab_in(pane, id);
         });
     });
     row.pack_start(&close, false, false, 0);
@@ -583,7 +583,7 @@ fn build_tab_label(tab: &Tab, scale: i32, face: TabFace) -> gtk::Widget {
             glib::Propagation::Proceed,
             || {
                 if ev.button() == MIDDLE_BUTTON {
-                    crate::close_tab_by_id(id);
+                    crate::close_tab_in(pane, id);
                     return glib::Propagation::Stop;
                 }
                 // The tab's context menu, shown from an idle once GTK is
@@ -594,14 +594,14 @@ fn build_tab_label(tab: &Tab, scale: i32, face: TabFace) -> gtk::Widget {
                 // second click of a double would open it a second time.
                 if ev.button() == RIGHT_BUTTON {
                     if ev.event_type() == gtk::gdk::EventType::ButtonPress {
-                        crate::tab_menu::request(id, ev.clone());
+                        crate::tab_menu::request(pane, id, ev.clone());
                     }
                     return glib::Propagation::Stop;
                 }
                 // A left click on the tab the other view shows changes no
                 // page, so the notebook tells nobody; it goes to that view.
                 if ev.button() == LEFT_BUTTON && face == TabFace::Shown {
-                    crate::panes::tab_pressed(id);
+                    crate::panes::tab_pressed(pane, id);
                 }
                 // Anything else falls through to the notebook, which turns a
                 // left-click into the `switch-page` that selects this tab.
@@ -740,11 +740,10 @@ mod css_tests {
         let sync = fn_body(&src, "sync");
         let labels = block_after(&sync, "for (idx, tab) in tabs.iter().enumerate() {");
         assert!(
-            occurs_at_depth_one(&labels, "let label = build_tab_label(tab, scale, face);")
-                && occurs_at_depth_one(
-                    &labels,
-                    "self.notebook.set_tab_label(&page, Some(&label));"
-                )
+            occurs_at_depth_one(
+                &labels,
+                "let label = build_tab_label(of, tab, scale, face);"
+            ) && occurs_at_depth_one(&labels, "self.notebook.set_tab_label(&page, Some(&label));")
                 && !labels.contains("continue"),
             "TabStrip::sync no longer rebuilds every label, so a tab's color can go stale"
         );

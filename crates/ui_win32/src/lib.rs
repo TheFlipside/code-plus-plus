@@ -174,10 +174,10 @@ use codepp_scintilla_sys::{
     SC_UPDATE_V_SCROLL, STYLE_DEFAULT,
 };
 use codepp_shell::{
-    close_multi_enabled, pick_next_close_target, sanitize_filename_for_display,
-    sanitize_path_for_display, sanitize_str_for_display, tab_display_name, CloseMultiKind,
-    HostHandles, OpenFileOutcome, Pane, PendingDialog, SearchFlags, SessionRestoreEntry, Shell,
-    Tab, UiPlatform, EOL_CONVERSION_ROWS, MAX_SESSION_TABS,
+    pick_next_close_target, sanitize_filename_for_display, sanitize_path_for_display,
+    sanitize_str_for_display, tab_display_name, CloseMultiKind, HostHandles, OpenFileOutcome, Pane,
+    PendingDialog, SearchFlags, SessionRestoreEntry, Shell, Tab, UiPlatform, EOL_CONVERSION_ROWS,
+    MAX_SESSION_TABS,
 };
 use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -5447,7 +5447,7 @@ unsafe fn close_multiple_documents(hwnd: HWND, kind: CloseMultiKind) {
         };
         // The view it starts in, which closing a tab of the other one
         // would change.
-        (active.id, active.pane, state.shell.tabs.len())
+        (active.id, state.shell.front_pane(), state.shell.places())
     } else {
         return;
     };
@@ -5463,9 +5463,9 @@ unsafe fn close_multiple_documents(hwnd: HWND, kind: CloseMultiKind) {
     let _freeze = DrainFreeze::new(hwnd);
     for _ in 0..initial_count {
         // Pick the next target index under a fresh borrow.
-        let next_idx = unsafe { state_from_hwnd(hwnd) }
+        let next = unsafe { state_from_hwnd(hwnd) }
             .and_then(|state| pick_next_close_target(&state.shell.tabs, kind, keeper_id, pane));
-        let Some(idx) = next_idx else {
+        let Some((close_in, idx)) = next else {
             break; // No more targets — done.
         };
         // Activate the target tab if it isn't already the
@@ -5473,9 +5473,8 @@ unsafe fn close_multiple_documents(hwnd: HWND, kind: CloseMultiKind) {
         // `SCI_GETMODIFY` off the currently-bound Scintilla
         // document and pops the save prompt for THAT document,
         // so the target must be the bound one before we close.
-        let active_now = unsafe { state_from_hwnd(hwnd) }.and_then(|s| s.shell.active_tab);
-        if active_now != Some(idx) {
-            unsafe { handle_window_menu_click(hwnd, idx) };
+        if !unsafe { is_in_front(hwnd, close_in, idx) } {
+            unsafe { go_to_tab_in(hwnd, close_in, idx) };
         }
         match unsafe { handle_close_active_tab_with_outcome(hwnd) } {
             CloseOutcome::Closed => {}
@@ -5541,23 +5540,23 @@ fn tab_drag_source_idx(tabs: &[Tab], source_id: i32) -> Option<usize> {
 }
 
 /// Carry the tab at `from` toward `to` one neighbour at a time, each
-/// step a [`Shell::move_tab`], which keeps `active_tab` on the same
+/// step a [`Shell::move_in_strip`], which keeps `active_tab` on the same
 /// buffer and refuses a step into the pinned prefix — so a drag toward
 /// a pinned tab stops at the boundary. With high-frequency mousemove
 /// delivery the steps read as a smooth animation even when the cursor
 /// jumps several cells at once. Returns whether anything moved, so the
 /// caller resyncs the strip only when it has to.
 ///
-/// `from` must be the dragged tab's index *now*, from
-/// [`tab_drag_source_idx`]; an index kept from an earlier message can
-/// name another tab.
-fn carry_tab_toward(shell: &mut Shell, from: usize, to: usize) -> bool {
+/// `from` and `to` are places in `pane`'s strip. `from` must be the dragged
+/// tab's *now*, from [`tab_drag_source_idx`]; a place kept from an earlier
+/// message can be another tab's.
+fn carry_tab_toward(shell: &mut Shell, pane: Pane, from: usize, to: usize) -> bool {
     let max_steps = shell.tabs.len();
     let mut at = from;
     let mut steps = 0;
     while at != to && steps < max_steps {
         let next = if at < to { at + 1 } else { at - 1 };
-        if !shell.move_tab(at, next) {
+        if !shell.move_in_strip(pane, at, next) {
             break;
         }
         at = next;
@@ -5661,6 +5660,9 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
             // where the set gained the id after the last notification.
             let cached_dirty = tab.dirty || state.shell.is_unsaved_restore(tab.id);
             let dirty = state.editor().send(SCI_GETMODIFY, 0, 0) != 0 || cached_dirty;
+            // A tab that stays open in the other view loses nothing with its
+            // place here, so nothing is asked, as in Notepad++.
+            let dirty = dirty && !state.shell.close_keeps_buffer();
             let length = state.editor().send(SCI_GETLENGTH, 0, 0);
             (tab.id, name, has_path, has_pending_load, dirty, length)
         })
@@ -5850,7 +5852,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
     // from inside its handler — or nothing if that tab is no longer
     // the active one (it never passed the gate above).
     let closed = if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
-        state.shell.close_announced_tab(announced.buffer_id())
+        state.shell.close_announced_tab(&announced)
     } else {
         return CloseOutcome::NothingToClose;
     };
@@ -6127,14 +6129,27 @@ unsafe fn handle_tab_selchange(hwnd: HWND, strip: HWND) {
     // `None` for a strip out of step with the tabs, which `sync_tab_strip`
     // rules out.
     // SAFETY: caller's contract; the borrow ends with the statement.
-    if let Some(idx) = unsafe { state_from_hwnd(hwnd) }.and_then(|s| s.tab_at(strip, place)) {
+    let picked = unsafe { state_from_hwnd(hwnd) }
+        .and_then(|s| Some((s.pane_of_strip(strip)?, s.tab_at(strip, place)?)));
+    if let Some((pane, idx)) = picked {
         // SAFETY: caller's contract.
-        unsafe { go_to_tab(hwnd, idx) };
+        unsafe { go_to_tab_in(hwnd, pane, idx) };
     }
 }
 
+/// Whether the tab at `idx` is in front, in `pane`.
+///
+/// # Safety
+///
+/// Caller must invoke from the UI thread that owns `hwnd`.
+unsafe fn is_in_front(hwnd: HWND, pane: Pane, idx: usize) -> bool {
+    // SAFETY: caller's contract; the borrow ends with the statement.
+    unsafe { state_from_hwnd(hwnd) }
+        .is_some_and(|s| s.shell.active_tab == Some(idx) && s.shell.front_pane() == pane)
+}
+
 /// Bring the tab at `idx` to the front, in whichever view it is, and show
-/// it.
+/// it. One that is in both comes to the front in the view the user is in.
 ///
 /// # Safety
 ///
@@ -6147,8 +6162,26 @@ unsafe fn go_to_tab(hwnd: HWND, idx: usize) {
         return;
     }
     // Through the shell's one rule for a switch, which announces
-    // `NPPN_BUFFERACTIVATED` only when the active buffer changes.
+    // `NPPN_BUFFERACTIVATED` only when the front moves.
     state.shell.switch_to_tab(idx);
+    // SAFETY: caller's contract; `state` is not used again.
+    unsafe { show_active_tab(hwnd) };
+}
+
+/// [`go_to_tab`] in `pane`, which has the tab: for a press on that view's
+/// strip.
+///
+/// # Safety
+///
+/// Caller must invoke from the UI thread that owns `hwnd`.
+unsafe fn go_to_tab_in(hwnd: HWND, pane: Pane, idx: usize) {
+    let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
+        return;
+    };
+    if state.shell.place_in(pane, idx).is_none() {
+        return;
+    }
+    state.shell.switch_to_tab_in(pane, idx);
     // SAFETY: caller's contract; `state` is not used again.
     unsafe { show_active_tab(hwnd) };
 }
@@ -6503,10 +6536,10 @@ unsafe fn sync_pane_strip(state: &mut WindowState, pane: Pane) {
     if strip.is_invalid() {
         return;
     }
-    let tabs = state.shell.pane_tabs(pane);
+    let count = state.shell.strip(pane).len();
     // A tab that went to the other view: the strip is built anew, for
     // `force_tab_strip_resync`'s reason.
-    if state.strip(pane).synced_tab_count > tabs.len() {
+    if state.strip(pane).synced_tab_count > count {
         // SAFETY: the window's own tab control; no pointer arguments.
         unsafe {
             SendMessageW(strip, TCM_DELETEALLITEMS, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -6517,7 +6550,7 @@ unsafe fn sync_pane_strip(state: &mut WindowState, pane: Pane) {
     // while its file was loading gets its name when it lands, and a tab
     // moved along the strip leaves its place to another.
     let synced = state.strip(pane).synced_tab_count;
-    for (place, tab) in state.shell.tabs[tabs.clone()].iter().enumerate() {
+    for (place, tab) in state.shell.strip_tabs(pane).into_iter().enumerate() {
         // `pszText` is a `*mut u16` into `label`, which outlives the send.
         let mut label = tab_label_for(tab);
         let mut item = TCITEMW {
@@ -6542,16 +6575,12 @@ unsafe fn sync_pane_strip(state: &mut WindowState, pane: Pane) {
             );
         }
     }
-    state.strip_mut(pane).synced_tab_count = tabs.len();
-    if let Some(front) = state.shell.front_of(pane) {
+    state.strip_mut(pane).synced_tab_count = count;
+    let front = state.shell.front_of(pane);
+    if let Some(place) = front.and_then(|idx| state.shell.place_in(pane, idx)) {
         // SAFETY: as above; the result is unused.
         unsafe {
-            SendMessageW(
-                strip,
-                TCM_SETCURSEL,
-                Some(WPARAM(front - tabs.start)),
-                Some(LPARAM(0)),
-            );
+            SendMessageW(strip, TCM_SETCURSEL, Some(WPARAM(place)), Some(LPARAM(0)));
         }
     }
 }
@@ -12723,10 +12752,9 @@ unsafe fn refresh_file_menu(file_menu: HMENU, shell: &codepp_shell::Shell) {
 
     // Close Multiple Documents: each entry's enable condition (baseline of
     // two tabs plus a per-variant precondition) is the shared
-    // `close_multi_enabled`, so the greying can't drift from what the close
+    // `Shell::can_close_multiple`, so the greying can't drift from what the close
     // loop — driven by the same crate's `pick_next_close_target` — would do.
-    let active_idx = shell.active_tab;
-    let close_enabled = |kind| close_multi_enabled(&shell.tabs, active_idx, kind);
+    let close_enabled = |kind| shell.can_close_multiple(kind);
     let close_but_active_enabled = close_enabled(CloseMultiKind::AllButActive);
     let close_but_pinned_enabled = close_enabled(CloseMultiKind::AllButPinned);
     let close_to_left_enabled = close_enabled(CloseMultiKind::AllToLeft);
@@ -25637,11 +25665,11 @@ extern "system" fn tab_subclass_proc(
                         // view (by a plugin), the drag ends rather
                         // than carry another tab or burn `move_tab`
                         // refusals on every mousemove.
-                        let Some(source_idx) =
-                            tab_drag_source_idx(&state.shell.tabs, drag.source_id).filter(|&i| {
-                                state.pane_of_strip(hwnd) == Some(state.shell.tabs[i].pane)
-                            })
-                        else {
+                        let strip = state.pane_of_strip(hwnd).and_then(|pane| {
+                            let idx = tab_drag_source_idx(&state.shell.tabs, drag.source_id)?;
+                            Some((pane, state.shell.place_in(pane, idx)?))
+                        });
+                        let Some((pane, source_place)) = strip else {
                             state.tab_drag = None;
                             return DefSubclassProc(hwnd, msg, wparam, lparam);
                         };
@@ -25657,8 +25685,9 @@ extern "system" fn tab_subclass_proc(
                         if drag.threshold_passed {
                             // In its own strip: a drag takes no tab to the
                             // other view.
-                            if let Some(target_idx) = hit.and_then(|p| state.tab_at(hwnd, p)) {
-                                if carry_tab_toward(&mut state.shell, source_idx, target_idx) {
+                            let target = hit.filter(|&p| state.tab_at(hwnd, p).is_some());
+                            if let Some(target) = target {
+                                if carry_tab_toward(&mut state.shell, pane, source_place, target) {
                                     force_tab_strip_resync(state);
                                 }
                             }
@@ -25679,12 +25708,14 @@ extern "system" fn tab_subclass_proc(
                     return DefSubclassProc(hwnd, msg, wparam, lparam);
                 };
                 let parent = GetParent(hwnd).unwrap_or_default();
-                let Some(idx) = state_from_hwnd(parent).and_then(|s| s.tab_at(hwnd, idx)) else {
+                let pressed = state_from_hwnd(parent)
+                    .and_then(|s| Some((s.pane_of_strip(hwnd)?, s.tab_at(hwnd, idx)?)));
+                let Some((pane, idx)) = pressed else {
                     return LRESULT(0);
                 };
                 let mut pt = POINT { x, y };
                 let _ = ClientToScreen(hwnd, &raw mut pt);
-                tab_menu::show(parent, idx, pt);
+                tab_menu::show(parent, pane, idx, pt);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
@@ -25757,17 +25788,18 @@ extern "system" fn tab_subclass_proc(
                     // strip, the switch and the queued
                     // `ID_FILE_CLOSE` still operate on the buffer
                     // the user pressed on.
-                    let in_front = state_from_hwnd(parent)
-                        .is_some_and(|state| state.shell.active_tab == Some(armed_idx));
-                    if !in_front {
-                        go_to_tab(parent, armed_idx);
+                    if let Some(pane) = state_from_hwnd(parent).and_then(|s| s.pane_of_strip(hwnd))
+                    {
+                        if !is_in_front(parent, pane, armed_idx) {
+                            go_to_tab_in(parent, pane, armed_idx);
+                        }
+                        let _ = PostMessageW(
+                            Some(parent),
+                            WM_COMMAND,
+                            WPARAM(ID_FILE_CLOSE as usize),
+                            LPARAM(0),
+                        );
                     }
-                    let _ = PostMessageW(
-                        Some(parent),
-                        WM_COMMAND,
-                        WPARAM(ID_FILE_CLOSE as usize),
-                        LPARAM(0),
-                    );
                 }
                 // Pin arm commits on same-pin release, mirroring
                 // the close-X convention. `Shell::set_pinned` does
@@ -26614,8 +26646,8 @@ unsafe fn paint_tab_item(state: &mut WindowState, dis: &DRAWITEMSTRUCT) {
     };
     // Drawn as the tab its view shows, and, in the view in front, as the
     // one the user is in.
-    let active = state.shell.is_front_tab(idx);
-    let in_front = state.shell.active_tab == Some(idx);
+    let active = state.shell.is_front_in(pane, idx);
+    let in_front = active && state.shell.front_pane() == pane;
     let hovered = state.strip(pane).hover_idx == Some(place);
     // Read the dirty bit off the cached `Tab.dirty` field rather
     // than off Scintilla's live `SCI_GETMODIFY`. Live read only
@@ -27872,13 +27904,13 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         //      tabs already exist would be
                         //      surprising.
                         //
-                        // The loop bound is `tabs.len()` rather
+                        // The loop bound is `places()` rather
                         // than `while !is_empty()` so a
                         // misbehaving close path that fails to
                         // remove a tab can't spin forever —
                         // surface as a stuck tab, not a hang.
                         let initial = if let Some(state) = state_from_hwnd(hwnd) {
-                            state.shell.tabs.len()
+                            state.shell.places()
                         } else {
                             0
                         };
@@ -28067,6 +28099,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         //      reopening it. The buffer is gone
                         //      but that's the intended
                         //      dischargeable state anyway.
+                        // From both views, if it is in both: the close
+                        // takes the place in front, and has to be the last.
+                        panes::leave_one_view(hwnd);
                         let outcome = handle_close_active_tab_with_outcome(hwnd);
                         if !matches!(outcome, CloseOutcome::Closed) {
                             // Close didn't happen (e.g. re-entrant
@@ -29417,7 +29452,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // buffer's text and write it to the *new*
                     // active tab's path, silently corrupting an
                     // unrelated file on disk.
-                    let pre_active = state.shell.active_tab;
+                    let pre_front = state.shell.front();
                     // And every tab's cached dirty bit, so a dispatch
                     // that moves one — `NPPM_SETBUFFERFORMAT`'s
                     // conversion re-reads it from the live state, on
@@ -29482,7 +29517,8 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             apply_fif_prefill(dlg, &prefill);
                         }
                     }
-                    // Detect plugin-driven active-tab flips and
+                    // Detect plugin-driven flips of the front (another
+                    // tab, or the same one in the other view) and
                     // synchronously rebind the view. Fire on any
                     // net active-tab change whose target isn't
                     // still loading — for a still-loading tab,
@@ -29513,11 +29549,11 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // new active tab's path.
                     let needs_rebind = state_from_hwnd(hwnd)
                         .and_then(|s| {
-                            let new_active = s.shell.active_tab?;
-                            if Some(new_active) == pre_active {
+                            let front = s.shell.front()?;
+                            if Some(front) == pre_front {
                                 return None;
                             }
-                            let tab = s.shell.tabs.get(new_active)?;
+                            let tab = s.shell.tabs.get(front.1)?;
                             if tab.pending_load.is_some() {
                                 return None;
                             }
@@ -32133,7 +32169,7 @@ mod tab_drag_tests {
     use super::plugin_reentry_guards::{
         block_after, code_without_strings, fn_body, production_src,
     };
-    use super::{carry_tab_toward, tab_drag_source_idx};
+    use super::{carry_tab_toward, tab_drag_source_idx, Pane};
     use codepp_shell::{Shell, Tab};
     use std::sync::Arc;
 
@@ -32203,7 +32239,7 @@ mod tab_drag_tests {
         );
 
         let from = tab_drag_source_idx(&shell.tabs, 2).unwrap();
-        assert!(carry_tab_toward(&mut shell, from, 3));
+        assert!(carry_tab_toward(&mut shell, Pane::Main, from, 3));
         assert_eq!(ids(&shell.tabs), [3, 1, 4, 2], "the wrong tab was carried");
         assert_eq!(
             shell.active_tab,
@@ -32217,11 +32253,11 @@ mod tab_drag_tests {
         let mut pinned = mk(1);
         pinned.pinned = true;
         let mut shell = shell_with(vec![pinned, mk(2), mk(3)], 2);
-        assert!(carry_tab_toward(&mut shell, 2, 0));
+        assert!(carry_tab_toward(&mut shell, Pane::Main, 2, 0));
         assert_eq!(ids(&shell.tabs), [1, 3, 2]);
         // Already as far as it can go, and onto itself: nothing moves.
-        assert!(!carry_tab_toward(&mut shell, 1, 0));
-        assert!(!carry_tab_toward(&mut shell, 1, 1));
+        assert!(!carry_tab_toward(&mut shell, Pane::Main, 1, 0));
+        assert!(!carry_tab_toward(&mut shell, Pane::Main, 1, 1));
         assert_eq!(ids(&shell.tabs), [1, 3, 2]);
     }
 
@@ -32259,13 +32295,14 @@ mod tab_drag_tests {
         let mv = squash(&block_after(&proc, "WM_MOUSEMOVE => {"));
         let find = mv
             .find(
-                "letSome(source_idx)=tab_drag_source_idx(&state.shell.tabs,drag.source_id)\
-                 .filter(|&i|{state.pane_of_strip(hwnd)==Some(state.shell.tabs[i].pane)})\
-                 else{",
+                "letstrip=state.pane_of_strip(hwnd).and_then(|pane|{\
+                 letidx=tab_drag_source_idx(&state.shell.tabs,drag.source_id)?;\
+                 Some((pane,state.shell.place_in(pane,idx)?))});\
+                 letSome((pane,source_place))=stripelse{",
             )
             .expect("the mousemove no longer finds the grabbed tab by its id, in its own strip");
         let carry = mv
-            .find("carry_tab_toward(&mutstate.shell,source_idx,target_idx)")
+            .find("carry_tab_toward(&mutstate.shell,pane,source_place,target)")
             .expect("the mousemove no longer carries the tab it found");
         assert!(
             find < carry,
@@ -32273,12 +32310,12 @@ mod tab_drag_tests {
         );
         // Nothing rebinds or reassigns the index between the two.
         assert_eq!(
-            mv.matches("(source_idx)=").count(),
+            mv.matches("source_place))=").count(),
             1,
-            "the mousemove binds `source_idx` twice; the carry may start from the second"
+            "the mousemove binds `source_place` twice; the carry may start from the second"
         );
         assert!(
-            !mv[find..carry].contains("source_idx="),
+            !mv[find..carry].contains("source_place="),
             "the mousemove replaces the index it found before carrying from it"
         );
         assert_eq!(
@@ -32287,7 +32324,7 @@ mod tab_drag_tests {
             "a second carry in the mousemove may start from another index"
         );
         assert!(
-            !mv.contains("move_tab("),
+            !mv.contains("move_tab(") && !mv.contains("move_in_strip("),
             "the mousemove moves tabs itself, around the id lookup"
         );
     }
@@ -33074,7 +33111,7 @@ mod plugin_reentry_guards {
             .find("announced.deliver(hwnd.0);")
             .expect("the announced FILEBEFORECLOSE is never delivered");
         let close = body
-            .find(".close_announced_tab(announced.buffer_id())")
+            .find(".close_announced_tab(&announced)")
             .expect("the close no longer closes the announced tab by its own id");
         assert!(
             begin < deliver && deliver < close,
@@ -33097,15 +33134,20 @@ mod plugin_reentry_guards {
     /// headless test here can see.
     #[test]
     fn a_tab_switch_goes_through_the_shells_rule() {
-        let body = code_only(&fn_body(production_src(), "go_to_tab"));
-        assert!(
-            body.contains("state.shell.switch_to_tab(idx);"),
-            "`go_to_tab` no longer switches through `Shell::switch_to_tab`"
-        );
-        assert!(
-            !body.contains("active_tab = Some"),
-            "`go_to_tab` moves `active_tab` itself, which announces nothing"
-        );
+        for (name, switch) in [
+            ("go_to_tab", "state.shell.switch_to_tab(idx);"),
+            ("go_to_tab_in", "state.shell.switch_to_tab_in(pane, idx);"),
+        ] {
+            let body = code_only(&fn_body(production_src(), name));
+            assert!(
+                body.contains(switch),
+                "`{name}` no longer switches through the shell"
+            );
+            assert!(
+                !body.contains("active_tab = Some"),
+                "`{name}` moves `active_tab` itself, which announces nothing"
+            );
+        }
     }
 
     /// Opening a file that is already open is a switch the shell has
@@ -33716,6 +33758,30 @@ mod document_notification_guard {
 }
 
 #[cfg(test)]
+mod cloned_tab_guard {
+    use super::plugin_reentry_guards::{code_only, fn_body, production_src};
+
+    /// A tab cloned into the other view is in both, so its close asks
+    /// nothing while one is left, each strip draws its own, and a plugin's
+    /// switch from one view to the other moves what the window shows though
+    /// the tab in front stays.
+    #[test]
+    fn a_tab_in_both_views_is_told_apart_by_its_view() {
+        let squash = |body: &str| code_only(body).replace(char::is_whitespace, "");
+        let src = squash(production_src());
+        let close = squash(&fn_body(production_src(), "handle_close_active_tab_inner"));
+        assert!(close.contains("letdirty=dirty&&!state.shell.close_keeps_buffer();"));
+        assert!(src.contains("letpre_front=state.shell.front();"));
+        assert!(src.contains("letfront=s.shell.front()?;ifSome(front)==pre_front{returnNone;}"));
+        let drawn = squash(&fn_body(include_str!("panes.rs"), "invalidate_tab"));
+        assert!(drawn.contains(
+            "forpaneinPane::BOTH{ifletSome(place)=self.shell.place_in(pane,idx){\
+             unsafe{invalidate_cell(self.strip(pane).hwnd,place)};"
+        ));
+    }
+}
+
+#[cfg(test)]
 mod recycle_bin_guard {
     use super::plugin_reentry_guards::{code_only, production_src};
 
@@ -33737,7 +33803,8 @@ mod recycle_bin_guard {
         let looked = at("if!front_is_still(hwnd,asked_id,&path){");
         let cleaned =
             at("ifstate.shell.front_document_is(doc){state.editor().send(SCI_SETSAVEPOINT,0,0);}");
-        let closed = at("handle_close_active_tab_with_outcome(hwnd)");
+        let closed =
+            at("panes::leave_one_view(hwnd);letoutcome=handle_close_active_tab_with_outcome(hwnd)");
         assert!(asked < looked && looked < cleaned && cleaned < closed);
         // The plugins are told in between, and can move the front as well:
         // looked at again after them, with the outcome told on every way

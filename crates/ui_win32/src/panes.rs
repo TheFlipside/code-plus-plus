@@ -10,7 +10,7 @@
 use std::sync::atomic::Ordering;
 
 use codepp_editor::EditorHandle;
-use codepp_shell::Pane;
+use codepp_shell::{Pane, Shell};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -30,7 +30,7 @@ use crate::{
     dark_chrome, dialog_bg_brush, document_is_notifying, ensure_second_view,
     fire_queued_notifications, invalidate_cell, makelong, refresh_tab_chrome, relayout_now,
     sci_relay, state_from_hwnd, style_bits, sync_docmap_to_active_tab, tab_subclass_proc, toolbar,
-    NppmDispatchUnderWay, PluginCallGuard, SelectMarkMode, WindowState, EDITOR_BORDER_PX,
+    NppmDispatchUnderWay, PluginCallGuard, SelectMarkMode, Win32Ui, WindowState, EDITOR_BORDER_PX,
     PLUGIN_CALL_ACTIVE, TAB_SUBCLASS_ID, TAB_TEXT_PADDING_X_PX, TAB_TEXT_PADDING_Y_PX,
 };
 
@@ -141,9 +141,8 @@ impl WindowState {
     /// The tab at `place` in the strip `hwnd`, as an index of
     /// `Shell::tabs`.
     pub(crate) fn tab_at(&self, hwnd: HWND, place: usize) -> Option<usize> {
-        let tabs = self.shell.pane_tabs(self.pane_of_strip(hwnd)?);
-        let idx = tabs.start + place;
-        tabs.contains(&idx).then_some(idx)
+        let strip = self.shell.strip(self.pane_of_strip(hwnd)?);
+        strip.get(place).copied()
     }
 
     /// The id of the tab at `place` in the strip `hwnd`.
@@ -151,17 +150,13 @@ impl WindowState {
         self.tab_at(hwnd, place).map(|i| self.shell.tabs[i].id)
     }
 
-    /// The strip the tab at `idx` is in, and its place there.
-    pub(crate) fn cell_of(&self, idx: usize) -> Option<(HWND, usize)> {
-        let pane = self.shell.tabs.get(idx)?.pane;
-        Some((self.strip(pane).hwnd, self.shell.place_in_pane(idx)))
-    }
-
-    /// Draw the tab at `idx` again.
+    /// Draw the tab at `idx` again, in each strip it is in.
     pub(crate) fn invalidate_tab(&self, idx: usize) {
-        if let Some((strip, place)) = self.cell_of(idx) {
-            // SAFETY: the window's own tab control, on the UI thread.
-            unsafe { invalidate_cell(strip, place) };
+        for pane in Pane::BOTH {
+            if let Some(place) = self.shell.place_in(pane, idx) {
+                // SAFETY: the window's own tab control, on the UI thread.
+                unsafe { invalidate_cell(self.strip(pane).hwnd, place) };
+            }
         }
     }
 
@@ -593,13 +588,65 @@ pub(crate) unsafe fn focus_other_view(hwnd: HWND) {
 ///
 /// As for [`sync_views`].
 pub(crate) unsafe fn move_to_other_view(hwnd: HWND) {
-    // Not from inside a notification of a document's own: the move takes
-    // documents off the views.
+    // SAFETY: the caller's contract.
+    unsafe {
+        put_in_other_view(hwnd, Shell::can_move_to_other_pane, |shell, ui| {
+            shell.move_to_other_pane(ui)
+        });
+    }
+}
+
+/// Show the tab in front in the other view too
+/// (`Shell::clone_to_other_pane`), making that view first if need be.
+///
+/// # Safety
+///
+/// As for [`sync_views`].
+pub(crate) unsafe fn clone_to_other_view(hwnd: HWND) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        put_in_other_view(hwnd, Shell::can_clone_to_other_pane, |shell, ui| {
+            shell.clone_to_other_pane(ui)
+        });
+    }
+}
+
+/// Leave the tab in front in this view alone, before it is closed for good.
+///
+/// # Safety
+///
+/// As for [`sync_views`].
+pub(crate) unsafe fn leave_one_view(hwnd: HWND) {
+    let _plumbing = codepp_editor::HostPlumbing::enter();
+    // SAFETY: the caller's contract; the borrow ends with the block.
+    if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
+        let _guard = relexing();
+        let (shell, mut ui) = state.split();
+        if let Some(idx) = shell.active_tab {
+            shell.leave_one_view(&mut ui, idx);
+        }
+    }
+    // The close that follows may not happen: the strips show what is.
+    unsafe { super::refresh_tab_chrome(hwnd) };
+}
+
+/// `put` the tab in front in the other view, if it `can` go there.
+///
+/// # Safety
+///
+/// As for [`sync_views`].
+unsafe fn put_in_other_view(
+    hwnd: HWND,
+    can: fn(&Shell) -> bool,
+    put: fn(&mut Shell, &mut Win32Ui) -> bool,
+) {
+    // Not from inside a notification of a document's own: this takes
+    // documents on and off the views.
     if document_is_notifying() {
         return;
     }
     // SAFETY: the caller's contract; each borrow ends with its statement.
-    let can = unsafe { state_from_hwnd(hwnd) }.is_some_and(|s| s.shell.can_move_to_other_pane());
+    let can = unsafe { state_from_hwnd(hwnd) }.is_some_and(|s| can(&s.shell));
     // SAFETY: as above.
     if !can || unsafe { ensure_second_view(hwnd) }.is_null() {
         return;
@@ -611,7 +658,7 @@ pub(crate) unsafe fn move_to_other_view(hwnd: HWND) {
     let moved = unsafe { state_from_hwnd(hwnd) }.is_some_and(|state| {
         let _guard = relexing();
         let (shell, mut ui) = state.split();
-        shell.move_to_other_pane(&mut ui)
+        put(shell, &mut ui)
     });
     drop(plumbing);
     if moved {
@@ -969,15 +1016,17 @@ pub(crate) mod tests {
             "ifwparam.0==panes::VIEW_FOCUS_TIMER_ID{panes::on_view_focused(hwnd);returnLRESULT(0);}"
         ));
         // Nothing a view notifies while it is filled takes the state again.
-        for name in ["go_to_pane", "move_to_other_view"] {
-            assert!(squashed(&fn_body(production_src(), name)).contains(
-                "is_some_and(|state|{let_guard=relexing();let(shell,mutui)=state.split();"
-            ));
+        for name in ["go_to_pane", "put_in_other_view", "leave_one_view"] {
+            let body = squashed(&fn_body(production_src(), name));
+            assert!(
+                body.contains("{let_guard=relexing();let(shell,mutui)=state.split();"),
+                "{name}: {body}"
+            );
         }
     }
 
-    /// The editor is the one in front, a place on a strip counts from its
-    /// view's first tab, the keyboard is not taken out of a dialog, and
+    /// The editor is the one in front, a place on a strip is one in what its
+    /// view has, the keyboard is not taken out of a dialog, and
     /// what follows the front (the toolbar, the Document Map, the plugins)
     /// follows it from one view to the other.
     #[test]
@@ -985,7 +1034,8 @@ pub(crate) mod tests {
         let body = |name: &str| squashed(&fn_body(production_src(), name));
         assert!(body("editor")
             .contains("self.view(self.shell.front_pane()).unwrap_or(self.main_editor)"));
-        assert!(body("tab_at").contains("letidx=tabs.start+place;tabs.contains(&idx)"));
+        assert!(body("tab_at")
+            .contains("self.shell.strip(self.pane_of_strip(hwnd)?);strip.get(place).copied()"));
         assert!(body("sync_views").contains("ifwas_here&&focus!=front{"));
         let moved = body("front_moved");
         let mut at = 0;
@@ -1003,18 +1053,33 @@ pub(crate) mod tests {
         }
     }
 
-    /// A tab's move makes the second view first, with no borrow held, and
+    /// A tab's move or clone makes the second view first, with no borrow held, and
     /// tells no plugin of the documents that come and go.
     #[test]
     fn a_tab_moves_with_the_view_made_and_the_documents_unheard() {
-        let body = squashed(&fn_body(production_src(), "move_to_other_view"));
+        for (name, calls) in [
+            (
+                "move_to_other_view",
+                "put_in_other_view(hwnd,Shell::can_move_to_other_pane,\
+                 |shell,ui|{shell.move_to_other_pane(ui)});",
+            ),
+            (
+                "clone_to_other_view",
+                "put_in_other_view(hwnd,Shell::can_clone_to_other_pane,\
+                 |shell,ui|{shell.clone_to_other_pane(ui)});",
+            ),
+        ] {
+            let body = squashed(&fn_body(production_src(), name));
+            assert!(body.contains(calls), "{name}: {body}");
+        }
+        let body = squashed(&fn_body(production_src(), "put_in_other_view"));
         let mut at = 0;
         for step in [
             "ifdocument_is_notifying(){return;}",
-            "s.shell.can_move_to_other_pane());",
+            "is_some_and(|s|can(&s.shell));",
             "if!can||unsafe{ensure_second_view(hwnd)}.is_null(){return;}",
             "letplumbing=codepp_editor::HostPlumbing::enter();",
-            "shell.move_to_other_pane(&mutui)});",
+            "put(shell,&mutui)});",
             "drop(plumbing);",
             "ifmoved{unsafe{front_moved(hwnd)};}",
         ] {

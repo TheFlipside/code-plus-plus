@@ -568,7 +568,7 @@ impl HostServices for Bridge<'_> {
         codepp_platform::windows_version_npp()
     }
 
-    fn buffer_position(&self, id: isize) -> Option<(i32, i32)> {
+    fn buffer_position(&self, id: isize, _view: i32) -> Option<(i32, i32)> {
         match id {
             BUFFER_ID => Some((0, 0)),
             SECOND_VIEW_BUFFER_ID => Some((1, 0)),

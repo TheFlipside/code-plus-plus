@@ -1,7 +1,7 @@
 //! The tab strip's context menu on macOS.
 //!
 //! A right click — or a Control-click — on a tab brings that tab to the
-//! front through the strip's own path ([`crate::select_tab_by_id`]), as
+//! front through the strip's own path ([`crate::select_tab_in`]), as
 //! Notepad++ does, and then pops up the menu `codepp_shell` builds for it
 //! ([`codepp_shell::Shell::tab_context_menu`]), so the three backends
 //! agree on the entries, their labels and which are greyed.
@@ -23,7 +23,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
-use codepp_shell::{ClipboardPart, CloseMultiKind, TabColor, TabCommand, TabMenuItem};
+use codepp_shell::{ClipboardPart, CloseMultiKind, Pane, TabColor, TabCommand, TabMenuItem};
 use objc2::rc::Retained;
 use objc2::{sel, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
@@ -141,7 +141,7 @@ pub(crate) fn choose(tag: isize) {
     CHOSEN.with(|c| c.set(command_of(tag)));
 }
 
-/// Bring the tab with buffer id `id` to the front and show its context
+/// Bring the tab with buffer id `id` to the front in `pane` and show its context
 /// menu for `event`, then carry out the entry chosen.
 ///
 /// The caller is the tab's own mouse handler, which holds an owned
@@ -149,17 +149,17 @@ pub(crate) fn choose(tag: isize) {
 /// rebuilds the strip, removing that button. The menu is therefore shown
 /// for the strip's container, which stays in the window; the event's
 /// location places it.
-pub(crate) fn show(id: i32, event: &NSEvent) {
+pub(crate) fn show(pane: Pane, id: i32, event: &NSEvent) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
     if crate::quitting() {
         return;
     }
-    crate::select_tab_by_id(id);
+    crate::select_tab_in(pane, id);
     // Deliver the switch before the menu, as a left click does.
     crate::drain_shell();
-    if !crate::active_tab_is(id) {
+    if !crate::is_in_front(pane, id) {
         return;
     }
     let dirty = active_has_unsaved_work();
@@ -193,7 +193,7 @@ pub(crate) fn show(id: i32, event: &NSEvent) {
     if let Some(command) = chosen {
         // The menu's run loop can run plugin code (a timer of its own):
         // act only on the tab the menu was about.
-        if crate::active_tab_is(id) {
+        if crate::is_in_front(pane, id) {
             run(command, id);
         } else {
             tracing::debug!(id, "the tab left the front while its context menu was up");
@@ -385,9 +385,9 @@ pub(crate) fn run(command: TabCommand, id: i32) {
         TabCommand::ApplyColor(color) => set_color(Some(color)),
         TabCommand::RemoveColor => set_color(None),
         TabCommand::MoveToOtherView => crate::panes::move_to_other_view(),
-        // There is no PowerShell entry on this platform, and cloning is
-        // always greyed.
-        TabCommand::OpenContainingPowerShell | TabCommand::CloneToOtherView => {}
+        TabCommand::CloneToOtherView => crate::panes::clone_to_other_view(),
+        // There is no PowerShell entry on this platform.
+        TabCommand::OpenContainingPowerShell => {}
     }
 }
 
@@ -488,20 +488,21 @@ fn close_multiple(kind: CloseMultiKind) {
     let Some(Some((keeper, pane, count))) = with_state(|st| {
         st.shell
             .active()
-            .map(|t| (t.id, t.pane, st.shell.tabs.len()))
+            .map(|t| (t.id, st.shell.front_pane(), st.shell.places()))
     }) else {
         return;
     };
     for _ in 0..count {
         let target = with_state(|st| {
-            codepp_shell::pick_next_close_target(&st.shell.tabs, kind, keeper, pane)
-                .and_then(|idx| st.shell.tabs.get(idx).map(|t| t.id))
+            let tabs = &st.shell.tabs;
+            codepp_shell::pick_next_close_target(tabs, kind, keeper, pane)
+                .and_then(|(pane, idx)| Some((pane, tabs.get(idx)?.id)))
         })
         .flatten();
-        let Some(target) = target else {
+        let Some((close_in, target)) = target else {
             break;
         };
-        if !crate::close_tab_by_id(target) {
+        if !crate::close_tab_in(close_in, target) {
             break;
         }
     }
@@ -690,7 +691,9 @@ fn move_to_trash(id: i32) {
     }
     crate::refresh_tab_chrome();
     // The refresh delivers nothing, but look again all the same: close
-    // only the tab whose file went to the Trash.
+    // only the tab whose file went to the Trash, and from both views if it
+    // is in both.
+    crate::panes::leave_one_view();
     if !crate::active_tab_is(id) || !crate::action_close_tab() {
         tracing::warn!(
             ?path,
@@ -734,6 +737,7 @@ fn new_instance(id: i32, close_here: bool) {
         return;
     }
     if close_here && crate::active_tab_is(id) {
+        crate::panes::leave_one_view();
         crate::action_close_tab();
     }
 }

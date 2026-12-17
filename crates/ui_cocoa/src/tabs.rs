@@ -217,7 +217,7 @@ thread_local! {
 /// or a timer gains the ability to touch a buffer.
 ///
 /// Nothing is lost by suppressing: `track` ends by calling
-/// `select_tab_by_id` or `reorder_tab_by_id`, both of which resync after
+/// `select_tab_in` or `reorder_tab_in`, both of which resync after
 /// the guard is dropped.
 struct DragGuard;
 
@@ -245,6 +245,8 @@ impl Drop for DragGuard {
 /// event.
 pub struct TabButtonIvars {
     id: Cell<i32>,
+    /// The view whose strip it is in.
+    pane: Pane,
     /// How far its strip is scrolled ([`TabStrip::scroll`]), which places
     /// the button's frame among the strip's slots.
     scroll: Rc<Cell<f64>>,
@@ -316,7 +318,8 @@ define_class!(
             crate::at_callback_boundary("TabButton::otherMouseDown:", (), || {
                 if event.buttonNumber() == MIDDLE_BUTTON {
                     let _me = self.retain();
-                    crate::close_tab_by_id(self.ivars().id.get());
+                    let ivars = self.ivars();
+                    crate::close_tab_in(ivars.pane, ivars.id.get());
                 }
             });
         }
@@ -337,12 +340,20 @@ impl TabButton {
     fn context_click(&self, event: &NSEvent) {
         let _me = self.retain();
         let id = self.ivars().id.get();
-        crate::tab_menu::show(id, event);
+        let pane = self.ivars().pane;
+        crate::tab_menu::show(pane, id, event);
     }
 
-    fn new(frame: NSRect, id: i32, scroll: Rc<Cell<f64>>, mtm: MainThreadMarker) -> Retained<Self> {
+    fn new(
+        frame: NSRect,
+        pane: Pane,
+        id: i32,
+        scroll: Rc<Cell<f64>>,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(TabButtonIvars {
             id: Cell::new(id),
+            pane,
             scroll,
         });
         // SAFETY: `NSButton`'s designated initialiser, on a freshly
@@ -374,6 +385,7 @@ impl TabButton {
             return;
         };
         let id = self.ivars().id.get();
+        let pane = self.ivars().pane;
         let scroll = Rc::clone(&self.ivars().scroll);
         let mut outcome: Option<Gesture> = None;
         // SAFETY: reading the superview of a live view on the main
@@ -566,8 +578,8 @@ impl TabButton {
         // model after a drag.
         drop(drag_guard);
         match outcome {
-            Some(Gesture::Select) => crate::select_tab_by_id(id),
-            Some(Gesture::Reorder(target)) => crate::reorder_tab_by_id(id, target),
+            Some(Gesture::Select) => crate::select_tab_in(pane, id),
+            Some(Gesture::Reorder(target)) => crate::reorder_tab_in(pane, id, target),
             // The queue closed under us without a mouse-up — the run
             // loop tearing down mid-gesture, i.e. the app quitting.
             // Nothing to commit, but the strip is *not* necessarily in
@@ -1219,7 +1231,7 @@ impl TabStrip {
     /// with no special case.
     pub fn sync(
         &self,
-        tabs: &[Tab],
+        tabs: &[&Tab],
         active: Option<usize>,
         in_front: bool,
         actions: &Actions,
@@ -1270,7 +1282,7 @@ impl TabStrip {
                 (true, false) => TabFace::Shown,
                 (false, _) => TabFace::Behind,
             };
-            let button = make_tab_button(tab, face, x, &self.scroll, mtm);
+            let button = make_tab_button(self.pane, tab, face, x, &self.scroll, mtm);
 
             // **Children of the body, not siblings of it.** They have to
             // travel with the tab during a drag, and parenting them is
@@ -1298,7 +1310,7 @@ impl TabStrip {
             );
             button.addSubview(&pin);
 
-            let close = make_close_button(tab.id, TAB_WIDTH - CLOSE_WIDTH, actions, mtm);
+            let close = make_close_button(self.pane, tab.id, TAB_WIDTH - CLOSE_WIDTH, actions, mtm);
             button.addSubview(&close);
             paint_tab_color(&button, tab.color, face, mtm);
 
@@ -1333,7 +1345,7 @@ impl TabStrip {
     /// tab. Keyed on `Tab.id` rather than the index so a reorder, which
     /// changes the index without changing the buffer, does not count as a
     /// switch.
-    pub fn follow(&self, tabs: &[Tab], active: Option<usize>) {
+    pub fn follow(&self, tabs: &[&Tab], active: Option<usize>) {
         let Some((index, id)) = active.and_then(|i| Some((i, tabs.get(i)?.id))) else {
             return;
         };
@@ -1422,6 +1434,7 @@ fn tab_icon(dirty: bool) -> Option<Retained<NSImage>> {
 
 /// One tab body button.
 fn make_tab_button(
+    pane: Pane,
     tab: &Tab,
     face: TabFace,
     x: f64,
@@ -1439,7 +1452,7 @@ fn make_tab_button(
         NSPoint::new(x, 0.0),
         NSSize::new(TAB_WIDTH, TAB_STRIP_HEIGHT),
     );
-    let button = TabButton::new(frame, tab.id, Rc::clone(scroll), mtm);
+    let button = TabButton::new(frame, pane, tab.id, Rc::clone(scroll), mtm);
     let font = NSFont::systemFontOfSize(NSFont::smallSystemFontSize());
     // Shortened against the space the pin and close leave, because AppKit
     // lays the title out across the button's whole width and would run it
@@ -1572,8 +1585,21 @@ fn measure_in_font(text: &str, font: &NSFont) -> f64 {
     }
 }
 
-/// The close button for one tab.
+/// A close button's tag: the tab's id, and above it the view whose strip
+/// the button is in, as plugins number the views.
+fn close_tag(pane: Pane, id: i32) -> isize {
+    ((pane.npp_view() as isize) << 32) | id as isize
+}
+
+/// What [`close_tag`] made `tag` of.
+pub(crate) fn tab_of_close_tag(tag: isize) -> (Pane, i32) {
+    let pane = i32::try_from(tag >> 32).ok().and_then(Pane::from_npp_view);
+    (pane.unwrap_or(Pane::Main), tag as i32)
+}
+
+/// The close button for one tab of `pane`'s strip.
 fn make_close_button(
+    pane: Pane,
     id: i32,
     x: f64,
     actions: &Actions,
@@ -1595,7 +1621,7 @@ fn make_close_button(
     button.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
-    button.setTag(id as isize);
+    button.setTag(close_tag(pane, id));
     // SAFETY: `setTarget:`/`setAction:` are unsafe because AppKit will
     // later send `action` to `target` unchecked. Both are sound here:
     // `Actions` implements `codeppCloseTab:` (a compile-time `sel!`
@@ -1612,7 +1638,22 @@ fn make_close_button(
 
 #[cfg(test)]
 mod tests {
-    use super::{drop_target_index, fit_label, slot_after_shift, slot_of, TabFace, TAB_WIDTH};
+    use super::{
+        close_tag, drop_target_index, fit_label, slot_after_shift, slot_of, tab_of_close_tag,
+        TabFace, TAB_WIDTH,
+    };
+    use codepp_shell::Pane;
+
+    /// The close button names its tab and its view: the same tab can have
+    /// one in each strip.
+    #[test]
+    fn a_close_buttons_tag_names_its_tab_and_its_view() {
+        for pane in Pane::BOTH {
+            for id in [1, 7, i32::MAX - 2] {
+                assert_eq!(tab_of_close_tag(close_tag(pane, id)), (pane, id));
+            }
+        }
+    }
 
     /// The tab in front has a bar in its color or orange, the one the other
     /// view shows a grey one, and any other tab none.

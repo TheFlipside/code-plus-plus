@@ -2,6 +2,7 @@
 //! does, and what plugins are told (`crate::panes`).
 
 use super::*;
+use crate::close_multi_tests::next_to_close;
 use codepp_plugin_host::dispatch as npp;
 
 /// A shell with `texts.len()` untitled tabs in the main view, each holding
@@ -21,6 +22,10 @@ fn tabs_holding(texts: &[&str]) -> (Shell, FakeUi) {
 /// Type `text` into the view in front.
 fn type_text(ui: &mut FakeUi, text: &str) {
     ui.buffer_text = text.to_string();
+    ui.doc_text.insert(ui.current_doc, text.to_string());
+    if let Some(other) = ui.view_on_the_same_document() {
+        other.buffer_text = text.to_string();
+    }
     ui.docs_with_history.insert(ui.current_doc);
     ui.doc_dirty.insert(ui.current_doc, true);
 }
@@ -34,27 +39,30 @@ fn click(shell: &mut Shell, ui: &mut FakeUi, idx: usize) {
 /// Check what must hold whenever the shell is at rest.
 fn assert_at_rest(shell: &Shell, ui: &FakeUi) {
     ui.assert_documents_accounted_for(shell);
-    let split = shell.pane_tabs(Pane::Main).end;
-    assert_eq!(shell.pane_tabs(Pane::Second), split..shell.tabs.len());
+    assert!(shell.tabs.iter().map(|t| t.pane.index()).is_sorted());
+    let shown = Pane::BOTH.map(|pane| shell.strip(pane));
+    assert_eq!(shown[0].len() + shown[1].len(), shell.places());
     for pane in Pane::BOTH {
-        let tabs = shell.pane_tabs(pane);
-        assert!(shell.tabs[tabs.clone()].iter().all(|t| t.pane == pane));
+        let strip = shell.strip(pane);
+        for (idx, tab) in shell.tabs.iter().enumerate() {
+            assert_eq!(strip.contains(&idx), tab.is_in(pane), "{pane:?}");
+            if let Some(twin) = tab.twin.as_ref().filter(|_| tab.pane != pane) {
+                assert_eq!(strip.get(twin.place), Some(&idx), "{pane:?}");
+            }
+        }
         let shown = ui.view_of(pane).current_doc;
         match shell.front_of(pane) {
             Some(idx) => assert_eq!(shown, shell.tabs[idx].scintilla_doc, "{pane:?}"),
             None => assert_eq!(shown, OWN_DOC, "{pane:?} is empty"),
         }
-        let pins: Vec<bool> = shell.tabs[tabs].iter().map(|t| t.pinned).collect();
+        let pins: Vec<bool> = shell.strip_tabs(pane).iter().map(|t| t.pinned).collect();
         assert!(pins.is_sorted_by(|a, b| a >= b), "{pane:?}: {pins:?}");
     }
     assert_eq!(shell.active_tab.is_none(), shell.tabs.is_empty());
 }
 
 fn ids(shell: &Shell, pane: Pane) -> Vec<i32> {
-    shell.tabs[shell.pane_tabs(pane)]
-        .iter()
-        .map(|t| t.id)
-        .collect()
+    shell.strip_tabs(pane).iter().map(|t| t.id).collect()
 }
 
 /// The `NPPN_*` a move queued, with the id each names.
@@ -184,7 +192,7 @@ fn a_pinned_tab_lands_behind_the_pinned_ones_there() {
 
 #[test]
 fn an_untouched_buffer_alone_in_the_other_view_gives_way() {
-    for (typed, left) in [(false, 1), (true, 2)] {
+    for (typed, left, moved) in [(false, 1, true), (true, 2, true), (false, 1, false)] {
         let (mut shell, mut ui) = tabs_holding(&["one", "two"]);
         assert!(shell.move_to_other_pane(&mut ui));
         // A new buffer in the second view, and "two" closed there.
@@ -192,7 +200,7 @@ fn an_untouched_buffer_alone_in_the_other_view_gives_way() {
         click(&mut shell, &mut ui, 1);
         let closed = shell.close_active_tab().unwrap();
         finish_close(&mut shell, &mut ui, &closed);
-        assert_eq!(shell.pane_tabs(Pane::Second).len(), 1);
+        assert_eq!(shell.strip(Pane::Second).len(), 1);
         if typed {
             type_text(&mut ui, "kept");
         }
@@ -200,9 +208,14 @@ fn an_untouched_buffer_alone_in_the_other_view_gives_way() {
         // Another tab in the main view, so "one" is not alone anywhere.
         shell.new_untitled(&mut ui);
         click(&mut shell, &mut ui, 0);
-        assert!(shell.move_to_other_pane(&mut ui));
+        // A clone there as much as a move.
+        assert!(if moved {
+            shell.move_to_other_pane(&mut ui)
+        } else {
+            shell.clone_to_other_pane(&mut ui)
+        });
         assert_at_rest(&shell, &ui);
-        assert_eq!(shell.pane_tabs(Pane::Second).len(), left, "typed: {typed}");
+        assert_eq!(shell.strip(Pane::Second).len(), left, "typed: {typed}");
         assert_eq!(ui.buffer_text, "one");
     }
 }
@@ -276,7 +289,7 @@ fn a_file_opened_beside_typed_text_moves_no_tab_of_the_other_view() {
     type_text(&mut ui, "typed meanwhile");
     let _ = shell.take_notifications();
     drain_until_loads_settle(&mut shell, &mut ui);
-    assert_eq!(shell.pane_tabs(Pane::Main).len(), 3);
+    assert_eq!(shell.strip(Pane::Main).len(), 3);
     assert_at_rest(&shell, &ui);
     let heard = shell.take_notifications();
     assert!(
@@ -285,6 +298,383 @@ fn a_file_opened_beside_typed_text_moves_no_tab_of_the_other_view() {
             .any(|n| matches!(n, Notification::DocOrderChanged { .. })),
         "{heard:?}"
     );
+}
+
+/// `one`, `two` and `three`, with `two` in front and in both views, and what
+/// that announced not yet taken.
+fn two_in_both() -> (Shell, FakeUi, i32) {
+    let (mut shell, mut ui) = tabs_holding(&["one", "two", "three"]);
+    click(&mut shell, &mut ui, 1);
+    ui.view = ViewPosition::at(2);
+    let _ = shell.take_notifications();
+    assert!(shell.clone_to_other_pane(&mut ui));
+    let two = shell.tabs[1].id;
+    (shell, ui, two)
+}
+
+#[test]
+fn a_cloned_tab_is_one_buffer_in_both_views() {
+    let (mut shell, mut ui, two) = two_in_both();
+    assert_at_rest(&shell, &ui);
+    assert_eq!(shell.tabs.len(), 3, "still one tab");
+    assert_eq!(ids(&shell, Pane::Main)[1], two);
+    assert_eq!(ids(&shell, Pane::Second), [two]);
+    assert_eq!(shell.front_pane(), Pane::Second);
+    assert_eq!(heard(&mut shell), [("activated", two as isize)]);
+    let doc = shell.tabs[1].scintilla_doc;
+    assert_eq!(ui.shown_docs(), [doc, doc]);
+    assert_eq!(ui.view.caret, 2, "at the same place in the text");
+
+    // Each view has its own place in it from here on.
+    ui.view = ViewPosition::at(1);
+    type_text(&mut ui, "typed");
+    assert_eq!(ui.view_of(Pane::Main).buffer_text, "typed");
+    assert!(shell.go_to_pane(&mut ui, Pane::Main));
+    assert_eq!(heard(&mut shell), [("activated", two as isize)]);
+    assert_eq!((ui.view.caret, shell.active().unwrap().id), (2, two));
+    click(&mut shell, &mut ui, 0);
+    assert_eq!(shell.front_pane(), Pane::Main, "a tab of the view in front");
+    click(&mut shell, &mut ui, 1);
+    assert_at_rest(&shell, &ui);
+    assert_eq!((shell.front_pane(), ui.view.caret), (Pane::Main, 2));
+    assert_eq!(ui.view_of(Pane::Second).view.caret, 1);
+
+    // Cloning it again goes to the one there is.
+    let _ = shell.take_notifications();
+    assert!(shell.clone_to_other_pane(&mut ui));
+    assert_eq!(heard(&mut shell), [("activated", two as isize)]);
+    assert_eq!((shell.places(), shell.front_pane()), (4, Pane::Second));
+}
+
+/// Nothing is asked about unsaved work when a tab in both views is closed
+/// in one. A plugin that hears of it can leave the tab in one view, or go to
+/// the other: the close would then take the buffer's last place, or the one
+/// nobody closed, and is not made.
+#[test]
+fn a_close_announced_for_one_of_two_places_takes_no_other() {
+    let nested_close = |shell: &mut Shell, ui: &mut FakeUi| {
+        let nested = shell.begin_close_active_tab().unwrap();
+        let closed = shell.close_announced_tab(&nested).expect("one of two");
+        finish_close(shell, ui, &closed);
+        assert_eq!(shell.places(), 3);
+    };
+    let moved = |shell: &mut Shell, ui: &mut FakeUi| assert!(shell.move_to_other_pane(ui));
+    let gone_to = |shell: &mut Shell, ui: &mut FakeUi| {
+        assert!(shell.go_to_pane(ui, Pane::Main));
+    };
+    let left = |shell: &mut Shell, ui: &mut FakeUi| {
+        let idx = shell.active_tab.unwrap();
+        shell.leave_one_view(ui, idx);
+    };
+    type Handler<'a> = &'a dyn Fn(&mut Shell, &mut FakeUi);
+    let handlers: [(&str, Handler); 4] = [
+        ("closed", &nested_close),
+        ("moved", &moved),
+        ("gone to", &gone_to),
+        ("left", &left),
+    ];
+    for (what, handler) in handlers {
+        let (mut shell, mut ui, two) = two_in_both();
+        type_text(&mut ui, "typed");
+        assert!(shell.close_keeps_buffer(), "nothing asked");
+        let announced = shell.begin_close_active_tab().unwrap();
+        handler(&mut shell, &mut ui);
+        assert_eq!(shell.active().unwrap().id, two, "{what}: still in front");
+        assert!(shell.close_announced_tab(&announced).is_none(), "{what}");
+        assert_at_rest(&shell, &ui);
+        assert_eq!(ui.buffer_text, "typed", "{what}");
+    }
+    // And one nobody touched is closed.
+    let (mut shell, _ui, _) = two_in_both();
+    let announced = shell.begin_close_active_tab().unwrap();
+    assert!(shell.close_announced_tab(&announced).is_some());
+}
+
+/// Where a view stood in a tab it shows no more is kept for that view, also
+/// once the tab has left the other one, which was its first.
+#[test]
+fn each_view_keeps_where_it_stood_in_a_tab_behind() {
+    let (mut shell, mut ui, two) = two_in_both();
+    ui.view = ViewPosition::at(1);
+    ui.folds = vec![4];
+    assert!(shell.go_to_pane(&mut ui, Pane::Main));
+    // "one" is put before "two" in the second view, and so on both.
+    click(&mut shell, &mut ui, 0);
+    assert!(shell.clone_to_other_pane(&mut ui));
+    let at = shell.index_of(two).unwrap();
+    assert_eq!(shell.tab_position(&mut ui, at).caret, 1);
+    assert_eq!(shell.tab_folds(&mut ui, at), [4]);
+    assert!(shell.switch_to_tab_in(Pane::Main, at));
+    shell.bind_active_view(&mut ui);
+    let closed = shell.close_active_tab().unwrap();
+    finish_close(&mut shell, &mut ui, &closed);
+    assert_at_rest(&shell, &ui);
+    let at = shell.index_of(two).unwrap();
+    assert_eq!(shell.tabs[at].pane, Pane::Second);
+    assert_eq!(shell.tab_position(&mut ui, at).caret, 1);
+    assert!(shell.switch_to_tab(at));
+    shell.bind_active_view(&mut ui);
+    assert_eq!((ui.view.caret, &ui.folds[..]), (1, &[4][..]));
+}
+
+#[test]
+fn closing_one_of_two_clones_leaves_the_buffer_open() {
+    for close_in in Pane::BOTH {
+        let (mut shell, mut ui, two) = two_in_both();
+        type_text(&mut ui, "typed");
+        let doc = shell.tabs[1].scintilla_doc;
+        ui.put_view(Pane::Main, ViewPosition::at(3));
+        ui.put_view(Pane::Second, ViewPosition::at(5));
+        shell.go_to_pane(&mut ui, close_in);
+        assert!(shell.close_keeps_buffer(), "nothing to ask about");
+        let _ = shell.take_notifications();
+        let closed = shell.close_active_tab().unwrap();
+        assert_eq!((closed.buffer_id, closed.scintilla_doc), (two, 0));
+        finish_close(&mut shell, &mut ui, &closed);
+        assert_at_rest(&shell, &ui);
+        assert!(!ui.freed_docs.contains(&doc));
+        let tab = shell.tabs.iter().find(|t| t.id == two).unwrap();
+        assert_eq!((tab.pane, tab.is_cloned()), (close_in.other(), false));
+        // As Notepad++ names them, if not in its order: an ordinary close
+        // of Code++'s tells of the closed tab first.
+        let front = shell.active().unwrap().id as isize;
+        assert_eq!(
+            heard(&mut shell),
+            [
+                ("before close", two as isize),
+                ("closed", two as isize),
+                ("activated", front),
+            ]
+        );
+        // The view it stays in is where it was.
+        let view = ui.view_of(close_in.other());
+        assert_eq!(view.buffer_text, "typed");
+        assert_eq!(view.view.caret, if close_in == Pane::Main { 5 } else { 3 });
+        assert_eq!(shell.pane_is_shown(Pane::Second), close_in == Pane::Main);
+        // Its last place: now there is something to ask about.
+        shell.switch_to_tab(shell.index_of(two).unwrap());
+        assert!(!shell.close_keeps_buffer());
+        let closed = shell.close_active_tab().unwrap();
+        assert_eq!(closed.scintilla_doc, doc);
+    }
+}
+
+#[test]
+fn moving_a_cloned_tab_leaves_it_in_the_other_view_alone() {
+    let (mut shell, mut ui, two) = two_in_both();
+    assert!(shell.go_to_pane(&mut ui, Pane::Main));
+    let _ = shell.take_notifications();
+    assert!(shell.move_to_other_pane(&mut ui));
+    assert_at_rest(&shell, &ui);
+    assert_eq!(ids(&shell, Pane::Second), [two]);
+    assert_eq!(shell.strip(Pane::Main).len(), 2);
+    assert_eq!(shell.front_pane(), Pane::Second);
+    let three = shell.tabs[1].id as isize;
+    let two = two as isize;
+    assert_eq!(
+        heard(&mut shell),
+        [
+            ("before close", two),
+            ("activated", three),
+            ("closed", two),
+            ("activated", two),
+        ],
+        "as in Notepad++ (measured)"
+    );
+}
+
+#[test]
+fn the_only_tab_can_be_shown_in_both_views() {
+    let (mut shell, mut ui) = tabs_holding(&["one"]);
+    assert!(!shell.can_move_to_other_pane());
+    assert!(shell.clone_to_other_pane(&mut ui));
+    assert_at_rest(&shell, &ui);
+    assert!(shell.both_panes_shown());
+    assert!(shell.can_move_to_other_pane());
+    assert!(shell.can_close_multiple(CloseMultiKind::AllButActive));
+    assert!(shell.move_to_other_pane(&mut ui));
+    assert_at_rest(&shell, &ui);
+    assert_eq!(shell.strip(Pane::Main), [0]);
+    assert!(!shell.pane_is_shown(Pane::Second));
+}
+
+/// Nothing can be cloned whose file has not arrived, nor without a view.
+#[test]
+fn what_cannot_be_cloned_stays_as_it_is() {
+    let (mut shell, mut ui) = tabs_holding(&["one"]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "a file").unwrap();
+    shell.open_file(path);
+    assert!(!shell.can_clone_to_other_pane());
+    assert!(!shell.clone_to_other_pane(&mut ui));
+    drain_until_loads_settle(&mut shell, &mut ui);
+    assert!(shell.can_clone_to_other_pane());
+    let _ = shell.take_notifications();
+    ui.other_view = None;
+    assert!(!shell.clone_to_other_pane(&mut ui));
+    assert_eq!(shell.places(), 2);
+    assert!(shell.take_notifications().is_empty());
+}
+
+/// What is the buffer's is seen in both strips, and asked about once.
+#[test]
+fn a_cloned_tab_is_pinned_saved_and_lexed_in_both_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut shell, mut ui, two) = two_in_both();
+    let path = dir.path().join("two.txt");
+    shell.tabs[1].path = Some(path.clone());
+    shell.tabs[1].untitled_seq = None;
+    // "one" joins it in the second view.
+    assert!(shell.go_to_pane(&mut ui, Pane::Main));
+    click(&mut shell, &mut ui, 0);
+    let one = shell.tabs[0].id;
+    assert!(shell.clone_to_other_pane(&mut ui));
+    assert_eq!(ids(&shell, Pane::Second), [two, one]);
+    assert!(shell.set_pinned(0, true));
+    assert_at_rest(&shell, &ui);
+    assert_eq!(ids(&shell, Pane::Second), [one, two]);
+    assert_eq!(ids(&shell, Pane::Main)[0], one);
+
+    // A pinned tab cloned lands behind the pinned ones.
+    let three = shell.tabs[2].id;
+    assert!(shell.set_pinned(2, true));
+    shell.switch_to_tab_in(Pane::Main, shell.index_of(three).unwrap());
+    shell.bind_active_view(&mut ui);
+    assert!(shell.clone_to_other_pane(&mut ui));
+    assert_at_rest(&shell, &ui);
+    assert_eq!(ids(&shell, Pane::Second), [one, three, two]);
+
+    // A save writes it once and leaves both views where they were.
+    shell.switch_to_tab_in(Pane::Second, shell.index_of(two).unwrap());
+    shell.bind_active_view(&mut ui);
+    type_text(&mut ui, "typed");
+    let shown = ui.shown_docs();
+    let saved = ui.mark_saved_calls;
+    assert!(shell.save_all(&mut ui).is_empty());
+    assert_eq!(ui.mark_saved_calls, saved + 1);
+    assert_eq!(ui.shown_docs(), shown);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "typed");
+
+    // Its language is set on each view that shows it.
+    shell.go_to_pane(&mut ui, Pane::Main);
+    shell.switch_to_tab(shell.index_of(two).unwrap());
+    shell.bind_active_view(&mut ui);
+    assert!(shell.set_active_lang(&mut ui, codepp_core::lang::L_RUST));
+    for pane in Pane::BOTH {
+        let last = ui.view_of(pane).apply_lang_calls.last().copied();
+        assert_eq!(last, Some(codepp_core::lang::L_RUST), "{pane:?}");
+    }
+}
+
+#[test]
+fn a_reload_reaches_both_views_of_a_cloned_tab() {
+    let (mut shell, mut ui) = tabs_holding(&["one"]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "before").unwrap();
+    shell.open_file(path.clone());
+    drain_until_loads_settle(&mut shell, &mut ui);
+    assert!(shell.clone_to_other_pane(&mut ui));
+    ui.view = ViewPosition::at(4);
+    ui.put_view(Pane::Main, ViewPosition::at(2));
+    std::fs::write(&path, "after it").unwrap();
+    let id = shell.active().unwrap().id;
+    assert!(shell.request_reload_tab(id, ReloadConsent::Confirmed));
+    drain_until_loads_settle(&mut shell, &mut ui);
+    assert_at_rest(&shell, &ui);
+    for (pane, caret) in [(Pane::Main, 2), (Pane::Second, 4)] {
+        let view = ui.view_of(pane);
+        assert_eq!((&*view.buffer_text, view.view.caret), ("after it", caret));
+    }
+}
+
+#[test]
+fn closing_all_but_a_cloned_tab_leaves_it_in_one_view() {
+    let (mut shell, _ui, two) = two_in_both();
+    let next = |shell: &Shell, kind| {
+        pick_next_close_target(&shell.tabs, kind, two, shell.front_pane())
+            .map(|(pane, i)| (pane, shell.tabs[i].id))
+    };
+    let main = ids(&shell, Pane::Main);
+    // In front in the second view: everything in the main one goes, its
+    // own place there included, as in Notepad++ (measured).
+    for id in main {
+        let target = next(&shell, CloseMultiKind::AllButActive);
+        assert_eq!(target, Some((Pane::Main, id)));
+        shell.take_place(Pane::Main, shell.index_of(id).unwrap());
+    }
+    assert_eq!(next(&shell, CloseMultiKind::AllButActive), None);
+    assert_eq!(ids(&shell, Pane::Second), [two]);
+}
+
+#[test]
+fn a_tab_is_left_in_the_view_in_front() {
+    let (mut shell, mut ui, two) = two_in_both();
+    shell.leave_one_view(&mut ui, 1);
+    assert_at_rest(&shell, &ui);
+    assert_eq!(ids(&shell, Pane::Second), [two]);
+    assert_eq!(shell.places(), 3);
+    assert_eq!(shell.front_pane(), Pane::Second);
+    // And one that is in neither view in front, in its own.
+    shell.leave_one_view(&mut ui, 0);
+    assert_at_rest(&shell, &ui);
+    assert_eq!(shell.places(), 3);
+    // The other view goes with its only tab.
+    assert!(shell.go_to_pane(&mut ui, Pane::Main));
+    click(&mut shell, &mut ui, 1);
+    shell.leave_one_view(&mut ui, 1);
+    let (mut shell, mut ui, two) = two_in_both();
+    assert!(shell.go_to_pane(&mut ui, Pane::Main));
+    shell.leave_one_view(&mut ui, 1);
+    assert_at_rest(&shell, &ui);
+    assert_eq!(ids(&shell, Pane::Main)[1], two);
+    assert!(!shell.pane_is_shown(Pane::Second));
+    assert_ne!(ui.shown_docs()[1], shell.tabs[1].scintilla_doc);
+}
+
+/// A session holds a cloned tab once, as it holds any.
+#[test]
+fn a_cloned_tab_is_recorded_once() {
+    let (shell, mut ui, _) = two_in_both();
+    let dir = tempfile::tempdir().unwrap();
+    let saved = shell.session_to_save(&mut ui, Some(dir.path()), "t");
+    assert_eq!(saved.session.tabs.len(), 3);
+}
+
+#[test]
+fn plugins_find_a_cloned_buffer_in_either_view() {
+    use npp::{
+        NPPM_ACTIVATEDOC, NPPM_GETCURRENTDOCINDEX, NPPM_GETCURRENTVIEW, NPPM_GETNBOPENFILES,
+        NPPM_GETPOSFROMBUFFERID, NPPM_SWITCHTOFILE,
+    };
+    let (mut shell, mut ui, two) = two_in_both();
+    shell.set_custom_name(two, "both");
+    let two = two as isize;
+    let mut ask = |msg, w, l| send(&mut shell, &mut ui, msg, w, l);
+    // One id, and a position in each view (measured, 8.9.9.1).
+    assert_eq!(ask(NPPM_GETPOSFROMBUFFERID, two, 0), 1);
+    assert_eq!(ask(NPPM_GETPOSFROMBUFFERID, two, 1), 0x4000_0000);
+    assert_eq!(ask(NPPM_GETNBOPENFILES, 0, 0), 4);
+    // Asked for by name, it is gone to in the view in front.
+    let name: Vec<u16> = "both\0".encode_utf16().collect();
+    let name = name.as_ptr() as isize;
+    assert_eq!(ask(NPPM_SWITCHTOFILE, 0, name), 1);
+    assert_eq!(ask(NPPM_GETCURRENTVIEW, 0, 0), 1);
+    assert_eq!(ask(NPPM_ACTIVATEDOC, 0, 0), 1);
+    assert_eq!(ask(NPPM_SWITCHTOFILE, 0, name), 1);
+    assert_eq!(ask(NPPM_GETCURRENTVIEW, 0, 0), 0);
+    // And by position in the view named, which comes to the front for one
+    // past its last tab too, with the tab it shows.
+    assert_eq!(ask(NPPM_ACTIVATEDOC, 1, 0), 1);
+    assert_eq!(ask(NPPM_GETCURRENTVIEW, 0, 0), 1);
+    assert_eq!(ask(NPPM_ACTIVATEDOC, 0, 7), 1);
+    assert_eq!(ask(NPPM_GETCURRENTVIEW, 0, 0), 0);
+    assert_eq!(ask(NPPM_GETCURRENTDOCINDEX, 0, 0), 1);
+    assert_eq!(ask(NPPM_ACTIVATEDOC, 0, 7), 1);
+    assert_eq!(ask(NPPM_GETCURRENTDOCINDEX, 0, 0), 1);
+    shell.bind_active_view(&mut ui);
+    assert_at_rest(&shell, &ui);
 }
 
 /// Work on one view leaves the host on the view in front.
@@ -315,7 +705,7 @@ fn files_and_new_buffers_open_in_the_view_in_front() {
     let (mut shell, mut ui) = tabs_holding(&["one", "two"]);
     assert!(shell.move_to_other_pane(&mut ui));
     shell.new_untitled(&mut ui);
-    assert_eq!(shell.pane_tabs(Pane::Second).len(), 2);
+    assert_eq!(shell.strip(Pane::Second).len(), 2);
     assert_eq!(shell.front_pane(), Pane::Second);
 
     assert!(shell.go_to_pane(&mut ui, Pane::Main));
@@ -325,7 +715,7 @@ fn files_and_new_buffers_open_in_the_view_in_front() {
     shell.open_file(path);
     drain_until_loads_settle(&mut shell, &mut ui);
     assert_at_rest(&shell, &ui);
-    assert_eq!(shell.pane_tabs(Pane::Main).len(), 2);
+    assert_eq!(shell.strip(Pane::Main).len(), 2);
     assert_eq!(shell.active_tab, Some(1));
     assert_eq!(ui.buffer_text, "a file");
 }
@@ -365,7 +755,7 @@ fn closing_several_tabs_keeps_to_the_view_notepad_plus_plus_keeps_to() {
     let tabs: Vec<Tab> = (1..=6)
         .map(|id| mk(id, if id < 4 { Main } else { Second }))
         .collect();
-    let first = |kind, keeper, pane| pick_next_close_target(&tabs, kind, keeper, pane);
+    let first = |kind, keeper, pane| next_to_close(&tabs, kind, keeper, pane);
     assert_eq!(
         first(K::AllButActive, 5, Second),
         Some(0),
@@ -409,7 +799,7 @@ fn a_tab_is_reordered_within_its_own_view() {
     assert_eq!(shell.active_tab, Some(2));
     assert!(shell.move_tab_to_edge(0, true));
     assert_at_rest(&shell, &ui);
-    assert_eq!(shell.pane_tabs(Pane::Main).len(), 2);
+    assert_eq!(shell.strip(Pane::Main).len(), 2);
 }
 
 /// `new 1` is a hidden view's buffer's name, so no tab may take it from a
@@ -590,7 +980,21 @@ fn no_order_of_moves_mixes_the_two_views_up() {
         for step in 0..40 {
             let active = shell.active_tab.unwrap();
             let any = pick(shell.tabs.len());
-            match pick(9) {
+            match pick(12) {
+                9 | 10 => {
+                    shell.clone_to_other_pane(&mut ui);
+                }
+                11 => {
+                    let pane = Pane::BOTH[pick(2)];
+                    let strip = shell.strip(pane);
+                    if !strip.is_empty() {
+                        shell.switch_to_tab_in(pane, strip[pick(strip.len())]);
+                        shell.bind_active_view(&mut ui);
+                        let text = format!("retyped {step}");
+                        type_text(&mut ui, &text);
+                        texts.insert(shell.active().unwrap().id, text);
+                    }
+                }
                 0 | 1 => {
                     shell.move_to_other_pane(&mut ui);
                 }

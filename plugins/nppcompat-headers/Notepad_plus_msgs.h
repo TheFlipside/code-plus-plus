@@ -395,7 +395,8 @@ typedef struct sessionInfo_ {
  *             view in front.
  *     lParam: the position in that view.
  *     A hidden view cannot be switched to, so the position is then
- *     taken in the view in front.
+ *     taken in the view in front. A position past the last tab of the
+ *     other view brings that view to the front with the tab it shows.
  *     Returns TRUE whether or not a buffer was activated, as
  *     Notepad++ does. Until Phase 5 Code++ returned FALSE for the
  *     second view, any other view, and a position past the last
@@ -758,10 +759,10 @@ typedef struct CommunicationInfo_ {
 /* v1: tab-strip position of the buffer whose id is in wParam.
  *     wParam: buffer id.
  *     lParam: priority view, MAIN_VIEW or SUB_VIEW: the view
- *             Notepad++ searches first (read from its source). A
- *             buffer is in one view only, so it changes nothing.
- *     Returns the position in its view, with bit 0x40000000 set if
- *     the buffer is in the second view, whose own "new 1" while it is
+ *             searched first. It decides for a buffer that is in both
+ *             views, as one the user cloned is.
+ *     Returns the position in the view found, with bit 0x40000000 set
+ *     if that is the second view, whose own "new 1" while it is
  *     hidden answers 0x40000000. -1 if the buffer id is unknown. */
 #define NPPM_GETPOSFROMBUFFERID           (NPPMSG + 57)
 /* v1: the full path of the buffer whose id is in wParam: its file,

@@ -214,12 +214,13 @@ define_class!(
             crate::at_callback_boundary("menu:reload", (), crate::action_reload);
         }
 
-        /// Close the tab whose `Tab.id` is in the sender's `tag`.
+        /// Close the tab the sender's `tag` names, in its view.
         #[unsafe(method(codeppCloseTab:))]
         fn close_tab(&self, sender: Option<&NSControl>) {
             crate::at_callback_boundary("menu:closeTab", (), || {
                 if let Some(sender) = sender {
-                    crate::close_tab_by_id(sender.tag() as i32);
+                    let (pane, id) = crate::tabs::tab_of_close_tag(sender.tag());
+                    crate::close_tab_in(pane, id);
                 }
             });
         }

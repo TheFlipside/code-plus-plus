@@ -2420,11 +2420,9 @@ pub(crate) fn refresh_tab_chrome() {
                 let Some(column) = st.columns.of(pane) else {
                     continue;
                 };
-                let tabs = &st.shell.tabs[st.shell.pane_tabs(pane)];
-                let shown = st
-                    .shell
-                    .front_of(pane)
-                    .map(|idx| st.shell.place_in_pane(idx));
+                let tabs = &st.shell.strip_tabs(pane)[..];
+                let tab = st.shell.front_of(pane);
+                let shown = tab.and_then(|idx| st.shell.place_in(pane, idx));
                 // Before the rebuild, so the strip is laid out at the offset
                 // that shows its tab.
                 column.strip.follow(tabs, shown);
@@ -2462,17 +2460,23 @@ pub(crate) fn rebind_active_view() {
 }
 
 /// Make tab `idx` the active one on the user's behalf and bind the view
-/// to it, returning whether the active buffer changed.
+/// to it, returning whether the front moved. `pane` is the view to go to it
+/// in, whose strip was used; without one, a tab that is in both comes to the
+/// front in the view the user is in.
 ///
 /// The outgoing tab's dirty state is captured first — before the switch,
 /// never after; see [`capture_active_dirty`]. The switch itself is
 /// [`codepp_shell::Shell::switch_to_tab`]'s, which announces
-/// `NPPN_BUFFERACTIVATED` when the active buffer changes: the one rule
+/// `NPPN_BUFFERACTIVATED` when the front moves: the one rule
 /// every backend shares. Delivers nothing — the gesture that called it
 /// delivers once it is done. Same shape as `ui_gtk::switch_to`.
-fn switch_to(idx: usize) -> bool {
+fn switch_to(pane: Option<Pane>, idx: usize) -> bool {
     capture_active_dirty();
-    let changed = with_state(|st| st.shell.switch_to_tab(idx)).unwrap_or(false);
+    let changed = with_state(|st| match pane {
+        Some(pane) => st.shell.switch_to_tab_in(pane, idx),
+        None => st.shell.switch_to_tab(idx),
+    })
+    .unwrap_or(false);
     rebind_active_view();
     changed
 }
@@ -2500,10 +2504,28 @@ pub(crate) fn select_tab_by_id(id: i32) {
         refresh_tab_chrome();
         return;
     }
-    switch_to(idx);
+    switch_to(None, idx);
 }
 
-/// Close the tab with `id`, if it still exists. Returns `false` when
+/// [`select_tab_by_id`] in `pane`, for a tab pressed on that view's strip.
+pub(crate) fn select_tab_in(pane: Pane, id: i32) {
+    let idx = with_state(|st| {
+        let mut tabs = st.shell.tabs.iter();
+        tabs.position(|t| t.id == id && t.is_in(pane))
+    });
+    let Some(Some(idx)) = idx else {
+        return;
+    };
+    if is_in_front(pane, id) {
+        // As `select_tab_by_id` does.
+        refresh_tab_chrome();
+        return;
+    }
+    switch_to(Some(pane), idx);
+}
+
+/// Close the tab with `id` in `pane`, if it still is there. One that is in
+/// the other view too stays open in that one. Returns `false` when
 /// nothing closed: the tab has gone, the focus moved off it before its
 /// close could begin, or [`action_close_tab`] closed nothing.
 ///
@@ -2517,16 +2539,18 @@ pub(crate) fn select_tab_by_id(id: i32) {
 /// cancels. Delivering runs plugin code, and the drain applies what
 /// workers have finished, either of which can move the focus — so the
 /// tab is looked up again, and one no longer in front is not closed.
-/// Same shape as `ui_gtk::close_tab_by_id`.
-pub(crate) fn close_tab_by_id(id: i32) -> bool {
-    let Some(Some(idx)) = with_state(|st| st.shell.tabs.iter().position(|t| t.id == id)) else {
+/// Same shape as `ui_gtk::close_tab_in`.
+pub(crate) fn close_tab_in(pane: Pane, id: i32) -> bool {
+    let Some(Some(idx)) = with_state(|st| {
+        let mut tabs = st.shell.tabs.iter();
+        tabs.position(|t| t.id == id && t.is_in(pane))
+    }) else {
         return false;
     };
-    let already_active = with_state(|st| st.shell.active_tab == Some(idx)).unwrap_or(false);
-    if !already_active {
-        switch_to(idx);
+    if !is_in_front(pane, id) {
+        switch_to(Some(pane), idx);
         drain_shell();
-        if !active_tab_is(id) {
+        if !is_in_front(pane, id) {
             tracing::debug!(
                 id,
                 "the tab to close left the front while its switch was delivered"
@@ -2547,6 +2571,11 @@ fn active_tab_is(id: i32) -> bool {
     with_state(|st| st.shell.active().is_some_and(|t| t.id == id)).unwrap_or(false)
 }
 
+/// [`active_tab_is`], in `pane`.
+pub(crate) fn is_in_front(pane: Pane, id: i32) -> bool {
+    with_state(|st| st.shell.front_pane() == pane).unwrap_or(false) && active_tab_is(id)
+}
+
 /// Step the tab strip of the view plugins number `view` one tab left or
 /// right — the overflow arrows.
 ///
@@ -2562,7 +2591,7 @@ pub(crate) fn scroll_tabs(forward: bool, view: isize) {
         if let Some(column) = st.columns.of(pane) {
             column
                 .strip
-                .scroll_by_one(forward, st.shell.pane_tabs(pane).len());
+                .scroll_by_one(forward, st.shell.strip(pane).len());
         }
     });
     refresh_tab_chrome();
@@ -2603,30 +2632,30 @@ pub(crate) fn toggle_pin_by_id(id: i32) {
     drain_shell();
 }
 
-/// Move the tab with `id` to place `target` in its view's strip — the drop
+/// Move the tab with `id` to place `target` in `pane`'s strip — the drop
 /// half of a tab-strip drag.
 ///
-/// `Shell::move_tab` enforces the pinned-prefix invariant and declines a
+/// `Shell::move_in_strip` enforces the pinned-prefix invariant and declines a
 /// move that would break it. Either outcome ends in the same
 /// `refresh_tab_chrome`, which rebuilds the strip from the model: on
 /// success it shows the new order, and on rejection it puts the dragged
 /// button back where the model says it belongs. That is why nothing here
 /// needs to undo the drag's visual displacement.
-pub(crate) fn reorder_tab_by_id(id: i32, target: usize) {
+pub(crate) fn reorder_tab_in(pane: Pane, id: i32, target: usize) {
     // Same single-borrow discipline as `toggle_pin_by_id`: resolve the id
-    // to an index and move in one closure, so no tab can shift between
+    // to a place and move in one closure, so no tab can shift between
     // the two steps.
     with_state(|st| {
-        let Some(from) = st.shell.tabs.iter().position(|t| t.id == id) else {
+        let strip = st.shell.strip_tabs(pane);
+        let Some(from) = strip.iter().position(|t| t.id == id) else {
             return;
         };
         // The strip derives `target` from a pixel position, so it can
         // point past the last tab when the drag overshoots the strip's
         // right edge.
-        let own = st.shell.pane_tabs(st.shell.tabs[from].pane);
-        let to = (own.start + target).min(own.end.saturating_sub(1));
+        let to = target.min(strip.len() - 1);
         if to != from {
-            st.shell.move_tab(from, to);
+            st.shell.move_in_strip(pane, from, to);
         }
     });
     refresh_tab_chrome();
@@ -2977,7 +3006,7 @@ pub(crate) fn open_buffer_rows() -> Option<Vec<(i32, String)>> {
 /// `close_multiple_documents`.
 pub(crate) fn action_close_all() {
     loop {
-        let before = with_state(|st| st.shell.tabs.len()).unwrap_or(0);
+        let before = with_state(|st| st.shell.places()).unwrap_or(0);
         if before == 0 {
             break;
         }
@@ -2993,7 +3022,7 @@ pub(crate) fn action_close_all() {
         // close made no progress" is what leaves the workspace at one
         // empty untitled buffer, which is what Notepad++ does and what
         // `ui_gtk::on_close_all` carries the same guard to achieve.
-        if with_state(|st| st.shell.tabs.len()).unwrap_or(0) >= before {
+        if with_state(|st| st.shell.places()).unwrap_or(0) >= before {
             break;
         }
     }
@@ -3959,6 +3988,9 @@ fn confirm_discard_active() -> bool {
         // outer `with_state` borrow (see `on_sci_notify`). Same OR
         // `ui_gtk::confirm_discard_active` does, for the same reason.
         let live_dirty = st.editor().send(codepp_scintilla_sys::SCI_GETMODIFY, 0, 0) != 0;
+        // A tab that stays open in the other view loses nothing with its
+        // place here, so nothing is asked, as in Notepad++.
+        let stays = st.shell.close_keeps_buffer();
         st.shell.active().map(|t| {
             // Skip the prompt while a load is still in flight (the
             // cached bit is a lazy-populate artifact then, not a real
@@ -3968,7 +4000,7 @@ fn confirm_discard_active() -> bool {
             let worth_prompting = t.pending_load.is_none() && (t.path.is_some() || length > 0);
             (
                 t.id,
-                (live_dirty || t.dirty) && worth_prompting,
+                (live_dirty || t.dirty) && worth_prompting && !stays,
                 codepp_shell::tab_display_name(t),
             )
         })
@@ -4126,7 +4158,7 @@ pub(crate) fn action_close_tab() -> bool {
                     plugin::deliver_sync(&announced);
                     with_state(|st| {
                         st.shell
-                            .close_announced_tab(announced.buffer_id())
+                            .close_announced_tab(&announced)
                             .map(|c| c.scintilla_doc)
                     })
                 })
@@ -4990,17 +5022,22 @@ mod source_invariants {
             .find("capture_active_dirty()")
             .expect("switch_to never captures the outgoing dirty state");
         let switch = body
-            .find("switch_to_tab(idx)")
+            .find("switch_to_tab_in(pane, idx)")
             .expect("switch_to no longer switches through the shell's rule");
         assert!(
             capture < switch,
             "switch_to moves active_tab before capturing the outgoing dirty state, \
              so the incoming tab inherits the outgoing buffer's marker"
         );
-        for name in ["select_tab_by_id", "close_tab_by_id"] {
+        assert!(body.contains("None => st.shell.switch_to_tab(idx),"));
+        for (name, switch) in [
+            ("select_tab_by_id", "switch_to(None, idx)"),
+            ("select_tab_in", "switch_to(Some(pane), idx)"),
+            ("close_tab_in", "switch_to(Some(pane), idx)"),
+        ] {
             let body = code_only(&fn_body(src, name));
             assert!(
-                body.contains("switch_to(idx)"),
+                body.contains(switch),
                 "{name} no longer switches through `switch_to`"
             );
             assert!(
@@ -5195,15 +5232,19 @@ mod source_invariants {
     /// close this way.
     #[test]
     fn a_close_by_id_delivers_its_switch_and_looks_again() {
-        let body = code_only(&fn_body(production_src(), "close_tab_by_id"));
-        let switch = block_after(&body, "if !already_active {");
-        let switched = statement_at(&switch, "switch_to(idx);", "the close no longer switches");
+        let body = code_only(&fn_body(production_src(), "close_tab_in"));
+        let switch = block_after(&body, "if !is_in_front(pane, id) {");
+        let switched = statement_at(
+            &switch,
+            "switch_to(Some(pane), idx);",
+            "the close no longer switches",
+        );
         let drained = statement_at(
             &switch,
             "drain_shell();",
             "the close no longer delivers its switch before closing",
         );
-        let recheck = "if !active_tab_is(id) {";
+        let recheck = "if !is_in_front(pane, id) {";
         let looked = statement_at(
             &switch,
             recheck,
@@ -5224,12 +5265,12 @@ mod source_invariants {
         );
         let all = all_production_code();
         assert!(
-            fn_body(&all, "close_tab").contains("crate::close_tab_by_id(sender.tag() as i32);"),
-            "the tab's ✕ no longer closes through `close_tab_by_id`"
+            fn_body(&all, "close_tab").contains("crate::close_tab_in(pane, id);"),
+            "the tab's ✕ no longer closes through `close_tab_in`"
         );
         assert!(
-            fn_body(&all, "other_mouse_down").contains("crate::close_tab_by_id("),
-            "the tab's middle click no longer closes through `close_tab_by_id`"
+            fn_body(&all, "other_mouse_down").contains("crate::close_tab_in("),
+            "the tab's middle click no longer closes through `close_tab_in`"
         );
     }
 
@@ -5982,23 +6023,72 @@ mod source_invariants {
             "the views are shown under the state's borrow, where what they notify is lost"
         );
 
-        // A move: refused inside a document's own notification, and no
-        // plugin hears of the documents it puts on and takes off the views.
-        let moved = squash(fn_body(panes, "move_to_other_view"));
+        // A move or a clone: refused inside a document's own notification,
+        // and no plugin hears of the documents it puts on and takes off the
+        // views.
+        for (name, calls) in [
+            (
+                "move_to_other_view",
+                "Shell::can_move_to_other_pane,|shell,ui|{shell.move_to_other_pane(ui)}",
+            ),
+            (
+                "clone_to_other_view",
+                "Shell::can_clone_to_other_pane,|shell,ui|{shell.clone_to_other_pane(ui)}",
+            ),
+        ] {
+            assert!(squash(fn_body(panes, name)).contains(calls), "{name}");
+        }
+        let moved = squash(fn_body(panes, "put_in_other_view"));
         let mut from = 0;
         for step in [
             "ifcodepp_plugin_host::sci_relay::document_is_notifying(){return;}",
             "crate::capture_active_dirty();",
-            "st.shell.can_move_to_other_pane()",
+            "can(&st.shell)",
             "if!can||crate::plugin::ensure_second_view().is_null(){return;}",
             "letplumbing=codepp_editor::HostPlumbing::enter();",
-            "shell.move_to_other_pane(&mutui)",
+            "put(shell,&mutui)",
             "drop(plumbing);",
             "ifmoved{crate::refresh_tab_chrome();crate::drain_shell();}",
         ] {
             from += moved[from..]
                 .find(step)
                 .unwrap_or_else(|| panic!("`{step}` is gone or out of order"));
+        }
+    }
+
+    /// A tab cloned into the other view is in both, so what is done to one
+    /// of the two names its view as well as its tab.
+    #[test]
+    fn a_tab_in_both_views_is_told_apart_by_its_view() {
+        let squash = |body: String| code_only(&body).replace(char::is_whitespace, "");
+        let menu = include_str!("tab_menu.rs");
+        for (body, what) in [
+            (
+                fn_body(production_src(), "is_in_front"),
+                "with_state(|st|st.shell.front_pane()==pane).unwrap_or(false)&&active_tab_is(id)",
+            ),
+            (
+                fn_body(production_src(), "confirm_discard_active"),
+                "(live_dirty||t.dirty)&&worth_prompting&&!stays,",
+            ),
+            (
+                fn_body(include_str!("tabs.rs"), "make_close_button"),
+                "button.setTag(close_tag(pane,id));",
+            ),
+            (
+                fn_body(include_str!("plugin.rs"), "dispatch_nppm"),
+                "letneeds_rebind=shell.front()!=pre_front&&",
+            ),
+            (
+                fn_body(menu, "close_multiple"),
+                "if!crate::close_tab_in(close_in,target){",
+            ),
+            (
+                fn_body(menu, "run"),
+                "TabCommand::CloneToOtherView=>crate::panes::clone_to_other_view(),",
+            ),
+        ] {
+            assert!(squash(body).contains(what), "`{what}` is gone");
         }
     }
 
@@ -6431,8 +6521,8 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
         let body = fn_body(&code_only(src), "track");
         let thawed = statement_at(&body, "drop(freeze);", "track() no longer drops its freeze");
         let committed = body
-            .find("Some(Gesture::Select) => crate::select_tab_by_id(id),")
-            .expect("a click on a tab no longer selects through `select_tab_by_id`");
+            .find("Some(Gesture::Select) => crate::select_tab_in(pane, id),")
+            .expect("a click on a tab no longer selects through `select_tab_in`");
         let drained = statement_at(
             &body,
             "crate::drain_shell();",
@@ -6492,7 +6582,7 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
         let id = statement_at(&click, "letid=self.ivars().id.get();", "no id read");
         let shown = statement_at(
             &click,
-            "crate::tab_menu::show(id,event);",
+            "crate::tab_menu::show(pane,id,event);",
             "`context_click` no longer shows the menu",
         );
         assert!(
@@ -6503,15 +6593,15 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
         let menu = code_of(include_str!("tab_menu.rs"));
         let show = squash(&fn_body(&menu, "show"));
         let order = [
-            "crate::select_tab_by_id(id);",
+            "crate::select_tab_in(pane,id);",
             "crate::drain_shell();",
-            "if!crate::active_tab_is(id){",
+            "if!crate::is_in_front(pane,id){",
             "CHOSEN.with(|c|c.set(None));",
             "letfreeze=crate::DrainFreeze::new();",
             "NSMenu::popUpContextMenu_withEvent_forView(&menu,event,&anchor);",
             "drop(freeze);",
             "letchosen=CHOSEN.with(Cell::take);",
-            "ifcrate::active_tab_is(id){run(command,id);",
+            "ifcrate::is_in_front(pane,id){run(command,id);",
         ];
         let mut at = 0;
         for step in order {
@@ -6608,7 +6698,7 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
             .find("trashItemAtURL_resultingItemURL_error(")
             .expect("the file is no longer moved to the Trash");
         let closed = trash
-            .find("crate::action_close_tab()")
+            .find("crate::panes::leave_one_view();if!crate::active_tab_is(id)||!crate::action_close_tab()")
             .expect("the tab is no longer closed after the Trash");
         assert!(
             frozen < asked && asked < gate && gate < trashed && trashed < closed,
@@ -6656,8 +6746,8 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
             None => src,
         });
         for (handler, call) in [
-            ("track", "crate::select_tab_by_id(id)"),
-            ("other_mouse_down", "crate::close_tab_by_id("),
+            ("track", "crate::select_tab_in(pane, id)"),
+            ("other_mouse_down", "crate::close_tab_in("),
             ("mouse_down", "crate::toggle_pin_by_id("),
         ] {
             // `PinView`'s is the only `mouse_down` that is not a wrapper
