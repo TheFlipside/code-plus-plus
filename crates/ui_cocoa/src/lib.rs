@@ -85,7 +85,7 @@ use codepp_core::session::WindowGeometry;
 use codepp_editor::EditorHandle;
 use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_scintilla_sys::scintilla_cocoa_new;
-use codepp_shell::{Pane, PendingDialog, SessionRestoreEntry, Shell, UiPlatform};
+use codepp_shell::{Pane, PendingDialog, Shell, UiPlatform};
 use dispatch2::DispatchQueue;
 
 use objc2::rc::Retained;
@@ -2836,9 +2836,14 @@ fn apply_view_settings(editor: &EditorHandle, view: codepp_core::session::ViewSe
 /// struct. `ui_gtk` records the same trap.
 pub(crate) fn apply_saved_view_settings() {
     with_state(|st| {
-        let view = st.shell.saved_view_settings();
-        apply_view_settings(&st.main_editor, view);
-        clamp_scroll_width_to_viewport(&st.main_editor, &st.sci_view, &st.scroll_floor);
+        let saved = st.shell.saved_view_settings();
+        // Both, in a session that comes back with a second one.
+        for pane in Pane::BOTH {
+            if let Some((view, editor, floor)) = st.sci_view_of(pane) {
+                apply_view_settings(&editor, saved);
+                clamp_scroll_width_to_viewport(&editor, view, floor);
+            }
+        }
     });
     refresh_toolbar_toggles();
 }
@@ -3241,106 +3246,24 @@ pub(crate) fn recent_file_rows() -> Option<(Vec<String>, RecentFilesHistoryConfi
 /// Restore the previous session's buffers, then any path from the
 /// command line.
 fn restore_session(initial_path: Option<PathBuf>) {
+    // Every tab comes back in session order, a file's load landing later and
+    // a buffer's backup put in at once, and then goes to the view and the
+    // place it had.
     let entries = with_state(|st| st.shell.load_session_entries()).unwrap_or_default();
     for entry in entries {
-        match entry {
-            SessionRestoreEntry::OpenFile(path) => {
-                // Each normally queues an async load whose completion
-                // rebinds the view through `drain_shell` — but a
-                // duplicate path in session.xml dedupes to
-                // `SwitchedToExisting`, which has no load to wake. See
-                // `open_path`.
-                open_path(path);
-            }
-            // Re-create an untitled buffer from its backup text, seeded
-            // synchronously into a fresh Scintilla document. The shell
-            // helper does the work and every backend shares it.
-            //
-            // Restored in m2 rather than deferred: an untitled buffer
-            // with unsaved text exists in no file the user can reopen,
-            // so skipping it would leave their work recoverable only by
-            // finding the backup by hand. The tab strip is not needed —
-            // this function already restores several `OpenFile` tabs
-            // without one.
-            SessionRestoreEntry::UntitledFromBackup {
-                untitled_seq,
-                text,
-                view,
-                folds,
-                encoding,
-                eol,
-                backup_modified_externally,
-                custom_name,
-                lang,
-                pinned,
-                color,
-            } => {
-                with_state(|st| {
-                    let (shell, mut ui) = st.split();
-                    let idx = shell.restore_untitled_with_text(
-                        &mut ui,
-                        untitled_seq,
-                        text,
-                        view,
-                        folds,
-                        encoding,
-                        eol,
-                        backup_modified_externally,
-                        custom_name,
-                        lang,
-                        pinned,
-                    );
-                    shell.set_tab_color(idx, color);
-                });
-            }
-            // A path-bound tab whose backup holds the user's last
-            // unsaved edits: it opens associated with `path` but seeded
-            // with the backup text and left dirty, so Save flushes the
-            // recovered edits. The "changed externally" flags route
-            // their warnings through `deferred_dialogs`.
-            SessionRestoreEntry::DirtyFromBackup {
-                path,
-                text,
-                view,
-                folds,
-                encoding,
-                eol,
-                disk_changed_externally,
-                backup_modified_externally,
-                lang,
-                pinned,
-                color,
-            } => {
-                with_state(|st| {
-                    let (shell, mut ui) = st.split();
-                    let idx = shell.restore_dirty_with_text(
-                        &mut ui,
-                        path,
-                        text,
-                        view,
-                        folds,
-                        encoding,
-                        eol,
-                        disk_changed_externally,
-                        backup_modified_externally,
-                        lang,
-                        pinned,
-                    );
-                    shell.set_tab_color(idx, color);
-                });
-            }
-        }
-    }
-    // Restore which tab was in front. Every entry above pushes exactly
-    // one tab in session order, so the persisted index maps straight
-    // across. Done before the command-line path is opened, so an
-    // explicitly requested file still ends up active.
-    if let Some(Some(idx)) = with_state(|st| st.shell.session_active_index()) {
         with_state(|st| {
-            if idx < st.shell.tabs.len() {
-                st.shell.active_tab = Some(idx);
-            }
+            let (shell, mut ui) = st.split();
+            shell.restore_entry(&mut ui, entry);
         });
+    }
+    let second = with_state(|st| {
+        st.shell.arrange_restored();
+        panes::split_as(st.shell.view_split());
+        st.shell.pane_is_shown(Pane::Second)
+    })
+    .unwrap_or(false);
+    if second && plugin::ensure_second_view().is_null() {
+        with_state(|st| st.shell.leave_second_view());
     }
     if let Some(path) = initial_path {
         open_path(path);
@@ -3353,7 +3276,7 @@ fn restore_session(initial_path: Option<PathBuf>) {
         if empty {
             shell.new_untitled(&mut ui);
         } else {
-            shell.bind_active_view(&mut ui);
+            shell.bind_both_views(&mut ui);
         }
     });
     refresh_tab_chrome();
@@ -6092,6 +6015,37 @@ mod source_invariants {
         }
     }
 
+    /// A session comes back with both views: each tab in its place before
+    /// the file named at the start is opened, the second view made for what
+    /// is in it or given up, and both bound.
+    #[test]
+    fn the_startup_restore_puts_both_views_back() {
+        let squash = |body: String| code_only(&body).replace(char::is_whitespace, "");
+        let body = squash(fn_body(production_src(), "restore_session"));
+        let mut at = 0;
+        for step in [
+            "shell.restore_entry(&mutui,entry);",
+            "st.shell.arrange_restored();",
+            "st.shell.pane_is_shown(Pane::Second)",
+            "ifsecond&&plugin::ensure_second_view().is_null(){\
+             with_state(|st|st.shell.leave_second_view());}",
+            "ifletSome(path)=initial_path{open_path(path);}",
+            "shell.bind_both_views(&mutui);",
+        ] {
+            at += body[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("`{step}` is gone or out of order"));
+        }
+        assert!(body.contains("panes::split_as(st.shell.view_split());"));
+        let drag = squash(fn_body(include_str!("panes.rs"), "drag_splitter_to"));
+        assert!(drag.contains("with_state(|st|st.shell.set_view_split(kept_share(share)));"));
+        assert!(
+            squash(fn_body(production_src(), "apply_saved_view_settings"))
+                .contains("forpaneinPane::BOTH{"),
+            "the second view comes back without the View menu's toggles"
+        );
+    }
+
     /// The dirty marker must consult `Shell::is_unsaved_restore`, not
     /// `SCI_GETMODIFY` alone.
     ///
@@ -6411,7 +6365,6 @@ static E: Box<dyn Fn() -> Rc<ScrollFloor>> = todo();
             .matches("clamp_scroll_width_to_viewport(&")
             .count();
         let with_own_memory: usize = [
-            "clamp_scroll_width_to_viewport(&st.main_editor,&st.sci_view,&st.scroll_floor)",
             // As `sci_view_of` hands them out.
             "clamp_scroll_width_to_viewport(&editor,view,floor)",
         ]

@@ -1901,7 +1901,9 @@ pub(crate) fn ensure_second_view() -> *mut c_void {
     // ask for the state, so the column is built with no borrow held: adding
     // it to a realized window realizes it.
     let placed = with_state(|st| {
-        let hidden = !st.tabs.notebook.get_visible();
+        // Before the window is first shown, as a session is restored, nothing
+        // in it is visible and nobody has hidden the tab bar.
+        let hidden = st.window.get_visible() && !st.tabs.notebook.get_visible();
         (st.columns.paned.clone(), hidden)
     });
     if let Some((paned, strip_hidden)) = placed {
@@ -1914,7 +1916,9 @@ pub(crate) fn ensure_second_view() -> *mut c_void {
     crate::connect_sci_relay(&second_widget);
     crate::connect_view(&second_widget, editor, &strip, codepp_shell::Pane::Second);
     let styled = with_state(|st| {
-        editor.mirror_view_settings(&st.editor());
+        // From the main view, whichever is in front: a session can come back
+        // with the new one there.
+        editor.mirror_view_settings(&st.main_editor);
         let (shell, mut ui) = st.split();
         // The new view alone: styling the main one again would put its
         // whole document through the lexer.
@@ -5875,12 +5879,13 @@ mod sci_relay_guards {
             "HostPlumbing::enter();",
             "ifwith_state(|st|st.second_view=Some(kept)).is_none(){returnstd::ptr::null_mut();}",
             "SECOND_SCI.store(ptr,Ordering::Release);",
+            "lethidden=st.window.get_visible()&&!st.tabs.notebook.get_visible();",
             "second_column(&paned,&strip,&second_widget);",
             "seed_horizontal_scroll(&editor);",
             "prepare_new_document(&editor);",
             "connect_sci_relay(&second_widget);",
             "connect_view(&second_widget,editor,&strip,codepp_shell::Pane::Second);",
-            "editor.mirror_view_settings(&st.editor());",
+            "editor.mirror_view_settings(&st.main_editor);",
             "apply_default_style(&mutui,&shell.styles);",
             "shell.apply_vertical_edge(&mutui);",
             "shell.reapply_other_view_lang(&mutui);",

@@ -77,6 +77,8 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 
 use codepp_core::file::{DiskStamp, Loader, LoaderShutdown};
 use codepp_core::lang::L_TEXT;
+use codepp_core::npp_session::NppSessionDoc;
+use codepp_core::session::ClonedTab;
 use codepp_core::{
     kept_folds, Encoding, Eol, FindHistory, LangType, LoadResult, Preferences, RecentFiles,
     RequestId, Session, WindowGeometry, MAX_SESSION_FOLDS,
@@ -96,6 +98,7 @@ pub mod tab_menu;
 pub mod updater;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod updater_state;
+pub mod view_sessions;
 pub use codepp_core::colour::ColourScheme;
 pub use codepp_core::ViewPosition;
 pub use codepp_editor::CursorText;
@@ -109,6 +112,7 @@ pub use tab_menu::{
     TabColor, TabCommand, TabMenuItem, DEFAULT_TAB_BAR_RGB, NEW_INSTANCE_FLAG,
     OTHER_VIEW_TAB_BAR_RGB, RENAME_TAB_FIELD_LABEL, RENAME_TAB_TITLE,
 };
+pub use view_sessions::{read_npp_session, LoadSessionReport, NetworkPaths};
 
 /// Plugin-driven pre-fill for the next FIF dialog open. Populated
 /// by `NPPM_LAUNCHFINDINFILESDLG` and drained by the Win32 plugin
@@ -1651,6 +1655,9 @@ pub const DISPLAY_NAME_MAX_CHARS: usize = 260;
 // so there is still one list.
 use codepp_core::display::is_display_hostile;
 use panes::in_pane;
+use view_sessions::{
+    read_plugin_session, write_npp_session, RecordedFront, RestoredPlace, RestoringViews,
+};
 
 /// Replacement for a character [`is_display_hostile`] rejects.
 ///
@@ -2668,25 +2675,6 @@ enum BeforeSave {
     Delivered,
 }
 
-/// Counts from a [`Shell::load_npp_session`] run, for the UI to surface to
-/// the user (a dialog) and the log.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LoadSessionReport {
-    /// `<File>` entries handed to `open_file` (queued or switched-to).
-    pub opened: usize,
-    /// Entries dropped as non-local (UNC / device / verbatim) paths — a
-    /// Windows-only reject (see [`codepp_core::npp_session::is_non_local_windows_path`]).
-    pub rejected_nonlocal: usize,
-    /// Entries dropped because the list exceeded [`MAX_SESSION_TABS`].
-    pub dropped_over_cap: usize,
-    /// True iff the load needs a synchronous view rebind: an already-open
-    /// path was switched-to (no async wake fires for it), or the recorded
-    /// active tab overrode the last-opened one. When false, the async load
-    /// completions bind the view on their own — the UI can skip a redundant
-    /// rebind.
-    pub needs_rebind: bool,
-}
-
 /// Per-call platform handles the UI hands the dispatcher when
 /// routing an inbound NPPM_* message. The host crate is platform-
 /// agnostic; the UI fills these with whatever opaque pointer types
@@ -2928,6 +2916,9 @@ pub struct Shell {
     /// the restore and moves any that no tab took into
     /// [`Self::kept_backups`].
     restored_backups: Vec<(RestoredBackupKey, String)>,
+    /// Which view each tab of the session being restored goes to, from
+    /// [`Self::restore_entries`] until [`Self::arrange_restored`].
+    restoring: RestoringViews,
     /// Backups the restored session named that no tab took: refused at the
     /// restore (unreadable, too large, or past the restore's byte budget),
     /// named only by records past the tab cap, or handed to an entry no tab
@@ -3515,6 +3506,7 @@ impl Shell {
             last_backups: HashMap::new(),
             on_disk_backups: HashSet::new(),
             restored_backups: Vec::new(),
+            restoring: RestoringViews::default(),
             kept_backups: HashSet::new(),
             on_disk_known: false,
             kept_every_backup: false,
@@ -5965,15 +5957,17 @@ impl Shell {
         path: PathBuf,
         editor_is_pristine: bool,
     ) -> OpenFileOutcome {
-        self.open_file_with_record(path, editor_is_pristine, None)
+        self.open_file_with_record(None, path, editor_is_pristine, None)
     }
 
     /// [`Self::open_file_replacing_scratch`], with the record the open's
     /// first load is to apply: `given`, which Load Session builds from the
     /// file it reads, or else the one [`Self::session`] holds for the file
-    /// ([`Self::record_for_open`]).
+    /// ([`Self::record_for_open`]). A file that gets a tab gets it in `pane`,
+    /// or in the view in front for `None`.
     fn open_file_with_record(
         &mut self,
+        pane: Option<Pane>,
         path: PathBuf,
         editor_is_pristine: bool,
         given: Option<codepp_core::Tab>,
@@ -6086,7 +6080,9 @@ impl Shell {
         let replace_scratch = editor_is_pristine
             && self.active_is_lone_untitled_scratch()
             && !self.active().is_some_and(|t| CloseAnnounced::covers(t.id));
-        let target_idx = match self.active_tab {
+        let front = self.front_pane();
+        let pane = pane.unwrap_or(front);
+        let target_idx = match self.active_tab.filter(|_| pane == front) {
             Some(i)
                 if self.tabs.get(i).is_some_and(|t| {
                     t.path.is_none()
@@ -6100,14 +6096,14 @@ impl Shell {
             _ => {
                 let id = self.allocate_buffer_id();
                 let new_idx = self.add_tab(
-                    self.front_pane(),
+                    pane,
                     Tab {
                         id,
                         pending_load: Some(req_id),
                         ..Tab::default()
                     },
                 );
-                self.active_tab = Some(new_idx);
+                self.set_front(pane, new_idx);
                 self.announce_open(id);
                 return OpenFileOutcome::Loading;
             }
@@ -6811,7 +6807,8 @@ impl Shell {
         })
     }
 
-    /// The position a session saved now records for the tab at `idx`: the
+    /// The position a session saved now records for the tab at `idx` in
+    /// `pane`, one of the views it is in: the
     /// live one while the view holds the tab's document as its own
     /// ([`Self::view_holds_its_tab`]), and the one kept for the tab
     /// ([`Tab::view`]) otherwise.
@@ -6821,13 +6818,10 @@ impl Shell {
     /// so the tab in front can be one the view does not show. Until Phase 5
     /// the tab in front got the live caret, whichever document the view
     /// showed, and every other tab got 0, so each reopened at the top.
-    ///
-    /// For a tab in both views: the view in front's.
-    fn tab_position<U: UiPlatform>(&self, ui: &mut U, idx: usize) -> ViewPosition {
+    fn tab_position<U: UiPlatform>(&self, ui: &mut U, pane: Pane, idx: usize) -> ViewPosition {
         let Some(tab) = self.tabs.get(idx) else {
             return ViewPosition::default();
         };
-        let pane = self.pane_for(idx);
         in_pane(ui, pane, |ui| {
             self.view_holds_its_tab(ui, idx).then(|| ui.view_position())
         })
@@ -6836,12 +6830,11 @@ impl Shell {
     }
 
     /// The contracted folds a session saved now records for the tab at
-    /// `idx`, on [`Self::tab_position`]'s terms.
-    fn tab_folds<U: UiPlatform>(&self, ui: &mut U, idx: usize) -> Vec<u64> {
+    /// `idx` in `pane`, on [`Self::tab_position`]'s terms.
+    fn tab_folds<U: UiPlatform>(&self, ui: &mut U, pane: Pane, idx: usize) -> Vec<u64> {
         let Some(tab) = self.tabs.get(idx) else {
             return Vec::new();
         };
-        let pane = self.pane_for(idx);
         in_pane(ui, pane, |ui| {
             self.view_holds_its_tab(ui, idx)
                 .then(|| ui.contracted_folds())
@@ -6860,8 +6853,17 @@ impl Shell {
     /// them from when it was last shown. A document Code++ lexes itself, plain
     /// text or a User Defined Language, has no fold levels, so it never has
     /// folds to put back.
+    ///
+    /// The second place of a tab still waiting on its file stays owed: the
+    /// empty document it has meanwhile cannot hold a position the session
+    /// recorded for the file. The landing sets the first place from the
+    /// session's record ([`Self::apply_load_result`]), and so loses nothing
+    /// to it.
     fn show_kept_view<U: UiPlatform>(&mut self, ui: &mut U, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
+        let waits = self.tabs.get(idx).is_some_and(|tab| {
+            tab.is_cloned() && ui.pane() != tab.pane && self.first_load(tab).is_some()
+        });
+        let Some(tab) = self.tabs.get_mut(idx).filter(|_| !waits) else {
             return;
         };
         let shows = tab.scintilla_doc != 0 && ui.bound_doc() == tab.scintilla_doc;
@@ -7613,6 +7615,10 @@ impl Shell {
         kept.pending_load = None;
         if kept.untitled_seq.is_none() {
             kept.untitled_seq = Some(seq);
+        }
+        // What its other view was owed was a place in the file.
+        if let Some(twin) = &mut kept.twin {
+            twin.view_owed = false;
         }
         let lang = if kept.lang_requested_during_load == Some(loaded.id) {
             kept.lang
@@ -9156,9 +9162,9 @@ impl Shell {
         true
     }
 
-    /// Changes with every change of an untitled buffer's name, so that a
-    /// backend can tell after a plugin's message whether the tab strip
-    /// shows an old one.
+    /// Changes with every change of an untitled buffer's name and with every
+    /// session loaded, so that a backend can tell after a plugin's message
+    /// whether the tab strips, or the views shown, are out of date.
     #[must_use]
     pub fn label_revision(&self) -> u32 {
         self.label_revision
@@ -9794,245 +9800,6 @@ impl Shell {
         }
     }
 
-    /// File → Save Session: write a Notepad++-shape session XML at `path`
-    /// capturing every path-bound open tab (untitled buffers are skipped —
-    /// there is no path to record). Each `<File>` entry carries its tab's
-    /// selection and first visible line ([`Self::tab_position`]): the live
-    /// view's for the tab whose document the view shows, and the position
-    /// kept for every other tab. Until Phase 5 the UI handed in the live
-    /// caret for the tab in front, whichever document the view showed, and
-    /// every other entry carried zeros. Cross-platform: the UI picks the
-    /// path, this builds and writes the N++-shape document so the file is
-    /// reopenable by Notepad++ too.
-    ///
-    /// # Errors
-    ///
-    /// Returns the underlying [`NppSessionError`](codepp_core::npp_session::NppSessionError)
-    /// on serialisation / I/O failure (the UI surfaces it in an error dialog).
-    pub fn save_npp_session<U: UiPlatform>(
-        &self,
-        ui: &mut U,
-        path: &Path,
-    ) -> Result<(), codepp_core::npp_session::NppSessionError> {
-        use codepp_core::npp_session::{
-            npp_name_for_lang, NppFile, NppSession, NppSessionDoc, NppView, YesNo,
-        };
-        // `active_index` against the FILTERED (path-bound) list — count the
-        // path-bound tabs preceding the active one. Zero when there is no
-        // active tab or the active tab is untitled (no `<File>` of its own).
-        let active_index = self.active_tab.map_or(0, |ai| {
-            self.tabs
-                .iter()
-                .take(ai)
-                .filter(|t| t.path.is_some())
-                .count()
-        });
-        let files: Vec<NppFile> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| {
-                let filename = t.path.clone()?;
-                let pos = self.tab_position(ui, i);
-                let (start_pos, end_pos) = pos.selection();
-                Some(NppFile {
-                    filename,
-                    lang: npp_name_for_lang(t.lang).to_string(),
-                    first_visible_line: pos
-                        .top_line
-                        .map_or(0, |line| u32::try_from(line).unwrap_or(u32::MAX)),
-                    start_pos,
-                    end_pos,
-                    tab_pinned: YesNo::from_bool(t.pinned),
-                    encoding: -1,
-                    user_read_only: YesNo::No,
-                })
-            })
-            .collect();
-        let doc = NppSessionDoc {
-            session: NppSession {
-                active_view: 0,
-                main_view: NppView {
-                    active_index,
-                    files,
-                },
-                // Every file goes into the main view's list, the second
-                // view's after the main one's: Load Session opens all of
-                // them in one view.
-                sub_view: Some(NppView::default()),
-            },
-        };
-        // `save_to_xml` renames a temporary file over `path` with
-        // tempfile, as `replace_file` does, so a long path goes to it in
-        // the form Windows takes at any length.
-        doc.save_to_xml(&codepp_platform::long_path(path, TEMP_FILE_ROOM))
-    }
-
-    /// File → Load Session: parse a Notepad++-shape session XML at `path`
-    /// and open every path-bound `<File>` entry, applying its recorded
-    /// caret / language / pin. Each open hands its first load a record
-    /// built from the entry, which
-    /// [`apply_load_result`](Self::apply_load_result) applies on async load
-    /// completion — the record a startup restore's open takes from
-    /// [`Self::session`]. Already-open paths dedupe via `open_file`, and
-    /// the record replaces the one a first load still in flight carries.
-    /// The recorded active tab is restored by its stable `id` (positional
-    /// indices shift under the pin relocations below).
-    ///
-    /// Untrusted input: empty-`filename` entries are skipped, the list is
-    /// capped at [`MAX_SESSION_TABS`], and non-local paths are rejected on
-    /// Windows (UNC → SMB NTLM capture defence; a no-op on Unix, whose
-    /// paths have no such auto-auth vector). The [`LoadSessionReport`] the
-    /// UI surfaces carries the drop counts.
-    ///
-    /// The loads are asynchronous — the caller drains as usual after this
-    /// returns.
-    ///
-    /// `editor_is_pristine` is the editor half of
-    /// [`Self::open_file_replacing_scratch`]'s decision, measured by the
-    /// caller against the bound document *before* this call: a session
-    /// loaded into an otherwise-empty workspace consumes the untouched
-    /// `new 1` rather than opening beside it, exactly as a File → Open
-    /// would. Only the first entry can ever match — after one open the
-    /// workspace is no longer a lone untitled tab — and measuring once
-    /// is sound because nothing between the measurement and that first
-    /// open touches the editor. Retargeting rather than closing is what
-    /// makes `opened == 0` safe for every caller: the scratch is never
-    /// removed, so a session that resolves to nothing leaves the
-    /// workspace exactly as it found it. (Win32 used to close the
-    /// scratch *before* the parse and re-seed one afterwards when nothing
-    /// opened; that dance is gone.)
-    ///
-    /// Re-entrancy: the whole open loop runs under one `&mut self` borrow.
-    /// That is sound today because `open_file` only *queues* notifications —
-    /// it never dispatches a plugin callback that could re-enter the UI and
-    /// alias `self`. When the synchronous `NPPN_FILEBEFOREOPEN` hook tracked
-    /// in DESIGN.md §7.4 lands, this signature (and the per-file open) will
-    /// need a re-entry seam, the same way the pre-lift Win32 loop re-acquired
-    /// its `WindowState` on every iteration as a guard against exactly that.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`NppSessionError`](codepp_core::npp_session::NppSessionError)
-    /// when the file can't be read or parsed.
-    pub fn load_npp_session(
-        &mut self,
-        path: &Path,
-        editor_is_pristine: bool,
-    ) -> Result<LoadSessionReport, codepp_core::npp_session::NppSessionError> {
-        use codepp_core::npp_session::{
-            is_non_local_windows_path, lang_type_from_npp_name, NppSessionDoc,
-        };
-        // Opened so that a named pipe or a device the user picks is refused
-        // rather than waited on: this runs on the UI thread.
-        let file = codepp_platform::open_regular_file(path)
-            .map_err(codepp_core::npp_session::NppSessionError::Io)?
-            .ok_or_else(|| {
-                codepp_core::npp_session::NppSessionError::Io(codepp_platform::not_a_regular_file())
-            })?;
-        let doc = NppSessionDoc::read_from(file)?;
-
-        // Anchor the recorded active tab to its PATH before filtering shifts
-        // indices; resolved back to a live tab id after the opens.
-        let recorded_active_path: Option<PathBuf> = doc
-            .session
-            .main_view
-            .files
-            .get(doc.session.main_view.active_index)
-            .map(|f| f.filename.clone());
-
-        let raw_count = doc.session.main_view.files.len();
-        let mut rejected_nonlocal = 0usize;
-        // Cap BEFORE the per-entry clone so an adversarial n-way `<File>`
-        // list can't eat unbounded allocations before the truncation.
-        let entries: Vec<(PathBuf, u64, Option<String>, bool)> = doc
-            .session
-            .main_view
-            .files
-            .into_iter()
-            .take(MAX_SESSION_TABS)
-            .filter_map(|f| {
-                if f.filename.as_os_str().is_empty() {
-                    return None;
-                }
-                if is_non_local_windows_path(&f.filename) {
-                    tracing::warn!(
-                        path = ?f.filename,
-                        "load_npp_session: rejected non-local (UNC/device) path"
-                    );
-                    rejected_nonlocal += 1;
-                    return None;
-                }
-                // By name, as a session record keeps a language; one with
-                // no name (none of Notepad++'s menu names has none) is left
-                // to the file's extension.
-                let language = lang_type_from_npp_name(&f.lang)
-                    .and_then(LangType::session_name)
-                    .map(str::to_owned);
-                Some((f.filename, f.start_pos, language, f.tab_pinned.as_bool()))
-            })
-            .collect();
-        let dropped_over_cap = raw_count.saturating_sub(MAX_SESSION_TABS);
-
-        let mut opened = 0usize;
-        let mut deduped = false;
-        let mut recorded_active_target_id: Option<i32> = None;
-        for (file_path, cursor, language, pinned) in entries {
-            let is_recorded_active = recorded_active_path.as_deref() == Some(file_path.as_path());
-            // The record the open hands its first load, for the landing to
-            // apply the caret / lang / pin. Built fresh from the N++ file,
-            // which is the authority for it: one the session read at startup
-            // still holds for the file is dropped, not merged into, since
-            // its `@udl` would otherwise outrank the built-in language the
-            // N++ file names (its `lang` attribute can never name a UDL), and
-            // its scroll and folds belong to another session.
-            let record = codepp_core::session::Tab {
-                path: Some(file_path.clone()),
-                cursor,
-                language,
-                pinned,
-                ..codepp_core::session::Tab::default()
-            };
-            let outcome = self.open_file_with_record(file_path, editor_is_pristine, Some(record));
-            if matches!(outcome, OpenFileOutcome::SwitchedToExisting(_)) {
-                deduped = true;
-            }
-            if !matches!(outcome, OpenFileOutcome::Rejected) {
-                opened += 1;
-                // `open_file` leaves `active_tab` on the affected tab.
-                // Capture the recorded-active id BEFORE `set_pinned`
-                // relocates, then apply the pin.
-                if let Some(idx) = self.active_tab {
-                    if is_recorded_active {
-                        recorded_active_target_id = self.tabs.get(idx).map(|t| t.id);
-                    }
-                    let _ = self.set_pinned(idx, pinned);
-                }
-            }
-        }
-
-        // Restore the recorded active tab by its stable id (the loop above
-        // left the LAST opened file active). Making it active before its
-        // async load completes lets the paint land on the right buffer.
-        // A switch like any other, so plugins hear of it here: the UI's
-        // rebind after a load announces nothing, and Win32 once covered
-        // for that only because its tab-selection handler announced every
-        // rebind, the ones a shell operation had already announced too.
-        let mut active_overridden = false;
-        if let Some(target_id) = recorded_active_target_id {
-            if let Some(idx) = self.tabs.iter().position(|t| t.id == target_id) {
-                active_overridden = self.switch_to_tab(idx);
-            }
-        }
-
-        Ok(LoadSessionReport {
-            opened,
-            rejected_nonlocal,
-            dropped_over_cap,
-            needs_rebind: deduped || active_overridden,
-        })
-    }
-
     /// Persist the open-tab list to `session.xml`, with a recovery
     /// backup for every buffer holding work that is not on disk: an
     /// untitled buffer, or a file with unsaved edits. Called on clean
@@ -10174,6 +9941,10 @@ impl Shell {
         // fresh session carries it forward instead of resetting
         // to `ViewSettings::default()`.
         session.view = self.session.view;
+        // Where the splitter between the two views was left
+        // (`set_view_split`); the rest of the views is set below.
+        session.views.split = self.session.views.split;
+        session.views.second_in_front = self.front_pane() == Pane::Second;
 
         let mut pass = SavePass::new(backups_dir, timestamp);
         let mut backups = HashMap::new();
@@ -10187,16 +9958,22 @@ impl Shell {
         // How many records past one per tab the next start still reads.
         // Only a loading tab holding typed text writes a second.
         let mut room = MAX_SESSION_TABS.saturating_sub(self.tabs.len());
-        let mut active = None;
-        let mut active_file = None;
+        // The tab each view shows, the view in front's first. The same one
+        // for a tab cloned to the other view and in front in both.
+        let mut fronts = [
+            RecordedFront::of(self.active_tab),
+            RecordedFront::of(
+                self.active_tab
+                    .and_then(|_| self.front_of(self.front_pane().other())),
+            ),
+        ];
         for idx in 0..self.tabs.len() {
             let tab = &self.tabs[idx];
             let id = tab.id;
-            let is_active = self.active_tab == Some(idx);
             let Some(first) = self.first_load(tab) else {
                 if let Some(record) = self.tab_record(ui, idx, &mut pass) {
-                    if is_active {
-                        active = Some(session.tabs.len());
+                    for front in &mut fronts {
+                        front.recorded(idx, session.tabs.len());
                     }
                     if let Some(name) = &record.backup {
                         backups.insert(id, name.clone());
@@ -10211,8 +9988,8 @@ impl Shell {
             if let Some(work) = work {
                 // The landing keeps the front on the work, so the work
                 // record takes it.
-                if is_active {
-                    active = Some(session.tabs.len());
+                for front in &mut fronts {
+                    front.recorded(idx, session.tabs.len());
                 }
                 if let Some(name) = &work.backup {
                     backups.insert(id, name.clone());
@@ -10223,29 +10000,21 @@ impl Shell {
                 continue;
             }
             if held.contains(path) || !loading.insert(path) {
-                if is_active && active.is_none() {
-                    active_file = Some(path);
+                for front in &mut fronts {
+                    front.recorded_elsewhere(idx, path);
                 }
             } else {
                 if second_record {
                     room -= 1;
                 }
-                if is_active && active.is_none() {
-                    active = Some(session.tabs.len());
+                for front in &mut fronts {
+                    front.recorded(idx, session.tabs.len());
                 }
                 session.tabs.push(file);
             }
         }
-        // A tab in front whose file was recorded for another tab takes the
-        // front with that record, wherever it is.
-        session.active = active.or_else(|| {
-            active_file.and_then(|p| {
-                session
-                    .tabs
-                    .iter()
-                    .position(|t| t.path.as_deref() == Some(p))
-            })
-        });
+        [session.active, session.views.other_active] =
+            fronts.map(|front| front.record(&session.tabs));
         // Each tab may record `MAX_KEPT_FOLDS` folds, and a `session.xml`
         // over the reader's cap is one `save_to_xml` declines to write, so
         // folds enough would stop the whole session being saved.
@@ -10321,7 +10090,6 @@ impl Shell {
         idx: usize,
         pass: &mut SavePass<'_>,
     ) -> Option<codepp_core::Tab> {
-        let (view, folds) = (self.tab_position(ui, idx), self.tab_folds(ui, idx));
         let tab = self.tabs.get(idx)?;
         // Two cases write backups:
         //   1. Untitled buffer (`tab.path.is_none()`) — always
@@ -10395,11 +10163,30 @@ impl Shell {
             color: tab.color.map(TabColor::number),
             ..codepp_core::Tab::default()
         };
-        // Where the view stood and which folds were contracted, so the
-        // next start shows the tab as it was left.
-        record.set_view_position(view);
-        record.set_fold_lines(&folds);
+        self.record_views(ui, idx, &mut record);
         Some(record)
+    }
+
+    /// Record which view the tab at `idx` is in, where that view stood in it
+    /// and which folds were contracted there, and the same for the other
+    /// view of a cloned tab, so the next start shows the tab as it was left.
+    fn record_views<U: UiPlatform>(&self, ui: &mut U, idx: usize, record: &mut codepp_core::Tab) {
+        let pane = self.tabs[idx].pane;
+        record.set_view_position(self.tab_position(ui, pane, idx));
+        record.set_fold_lines(&self.tab_folds(ui, pane, idx));
+        self.record_places(ui, idx, record);
+    }
+
+    /// [`Self::record_views`] but for where the tab's own view stood.
+    fn record_places<U: UiPlatform>(&self, ui: &mut U, idx: usize, record: &mut codepp_core::Tab) {
+        let tab = &self.tabs[idx];
+        let other = tab.pane.other();
+        record.second_view = tab.pane == Pane::Second;
+        record.cloned = tab.twin.as_ref().map(|twin| {
+            let pos = self.tab_position(ui, other, idx);
+            let folds = self.tab_folds(ui, other, idx);
+            ClonedTab::new(twin.place, pos, &folds)
+        });
     }
 
     /// What a session saved now records for the tab at `idx`, whose first
@@ -10436,7 +10223,6 @@ impl Shell {
             let seq = tab
                 .untitled_seq
                 .unwrap_or_else(|| pass.give_untitled_number(&self.tabs));
-            let (view, folds) = (self.tab_position(ui, idx), self.tab_folds(ui, idx));
             let backup = pass
                 .write(tab, &format!("new {seq}"), || {
                     Self::backup_text_for(tab, ui)
@@ -10463,8 +10249,7 @@ impl Shell {
                     color: if color_moves { None } else { tab.color }.map(TabColor::number),
                     ..codepp_core::Tab::default()
                 };
-                record.set_view_position(view);
-                record.set_fold_lines(&folds);
+                self.record_views(ui, idx, &mut record);
                 record
             })
         } else {
@@ -10500,6 +10285,12 @@ impl Shell {
         if let Some(stored) = stored {
             file.set_view_position(stored.view_position());
             file.set_fold_lines(&stored.fold_lines());
+        }
+        // The landing puts the file beside the work, in the view that is the
+        // tab's own; the work keeps a clone's other place.
+        self.record_places(ui, idx, &mut file);
+        if work.is_some() {
+            file.cloned = None;
         }
         (work, file)
     }
@@ -10697,16 +10488,7 @@ impl Shell {
     ) -> Vec<SessionRestoreEntry> {
         dedupe_session_paths(&mut session);
         normalize_session_pinning(&mut session);
-        // Cap restored tabs at `MAX_SESSION_TABS` to prevent a
-        // tampered or runaway session.xml from queuing thousands
-        // of loads / backup reads at startup (local DoS).
-        if session.tabs.len() > MAX_SESSION_TABS {
-            tracing::warn!(
-                stored = session.tabs.len(),
-                cap = MAX_SESSION_TABS,
-                "session.xml exceeds tab cap; excess tabs not restored, their backups kept for this run",
-            );
-        }
+        warn_past_the_tab_cap(&session);
         // Resolve each tab's stored language here rather than handing the raw
         // attributes to the backends: the registry lives on the shell, and one
         // resolution site is what keeps the three UI crates from drifting on
@@ -10727,11 +10509,13 @@ impl Shell {
         // The files restored by opening them from disk, whose records their
         // opens are to take.
         let mut opened_from_disk: HashSet<PathBuf> = HashSet::new();
-        let entries: Vec<SessionRestoreEntry> = session
+        let (entries, places) = session
             .tabs
             .iter()
+            .enumerate()
             .take(MAX_SESSION_TABS)
-            .filter_map(|t| {
+            .filter_map(|(record, t)| {
+                let place = RestoredPlace::of(record, t);
                 // Three branches by the (path, backup) shape:
                 //   * (Some, Some) → saved file with unsaved
                 //     edits at last save; restore as dirty using
@@ -10756,7 +10540,7 @@ impl Shell {
                 // `parse_backup_timestamp` operates on.
                 let backup_filename = t.backup.clone();
                 let (lang, color) = Self::restored_lang_and_color(t, registry);
-                if let Some(path) = &t.path {
+                let entry = if let Some(path) = &t.path {
                     if let Some((text, backup_path)) = backup_loaded {
                         // Detect external edits during the
                         // recovery window: if the on-disk file
@@ -10825,9 +10609,11 @@ impl Shell {
                             color,
                         }
                     })
-                }
+                };
+                entry.map(|entry| (entry, place))
             })
-            .collect();
+            .unzip();
+        self.restoring = RestoringViews::new(places, &session);
         self.kept_backups = named
             .iter()
             .filter(|name| !reads.claimed.contains(*name))
@@ -10869,6 +10655,80 @@ impl Shell {
             let (_, name) = self.restored_backups.remove(pos);
             self.last_backups.insert(id, name);
         }
+    }
+
+    /// Bring back the tab `entry` describes: what each backend does with every
+    /// entry [`Self::load_session_entries`] gives it, in order. The tab goes
+    /// to the end of the main view and comes to the front;
+    /// [`Self::arrange_restored`] then puts each where it was.
+    pub fn restore_entry<U: UiPlatform>(&mut self, ui: &mut U, entry: SessionRestoreEntry) {
+        let idx = match entry {
+            SessionRestoreEntry::OpenFile(path) => {
+                let outcome = self.open_file(path);
+                self.active_tab
+                    .filter(|_| !matches!(outcome, OpenFileOutcome::Rejected))
+            }
+            SessionRestoreEntry::UntitledFromBackup {
+                untitled_seq,
+                text,
+                view,
+                folds,
+                encoding,
+                eol,
+                backup_modified_externally,
+                custom_name,
+                lang,
+                pinned,
+                color,
+            } => {
+                let idx = self.restore_untitled_with_text(
+                    ui,
+                    untitled_seq,
+                    text,
+                    view,
+                    folds,
+                    encoding,
+                    eol,
+                    backup_modified_externally,
+                    custom_name,
+                    lang,
+                    pinned,
+                );
+                self.set_tab_color(idx, color);
+                Some(idx)
+            }
+            SessionRestoreEntry::DirtyFromBackup {
+                path,
+                text,
+                view,
+                folds,
+                encoding,
+                eol,
+                disk_changed_externally,
+                backup_modified_externally,
+                lang,
+                pinned,
+                color,
+            } => {
+                let idx = self.restore_dirty_with_text(
+                    ui,
+                    path,
+                    text,
+                    view,
+                    folds,
+                    encoding,
+                    eol,
+                    disk_changed_externally,
+                    backup_modified_externally,
+                    lang,
+                    pinned,
+                );
+                self.set_tab_color(idx, color);
+                Some(idx)
+            }
+        };
+        let id = idx.and_then(|idx| self.tabs.get(idx)).map(|tab| tab.id);
+        self.restoring.restored(id);
     }
 
     /// Backwards-compatible wrapper that returns just the disk
@@ -11228,14 +11088,18 @@ impl Shell {
         new_idx
     }
 
-    /// Active tab index recorded in the most recently parsed
-    /// session.xml, or `None` if no session was loaded. Returned as
-    /// a separate accessor so the UI can read it after the
-    /// `load_session_paths` + `open_file` loop without keeping
-    /// `&self.session` borrowed across mutations.
+    /// The main view's share of the width while both views are shown, out of
+    /// [`codepp_core::session::WHOLE_SPLIT`], if the user has ever moved the
+    /// splitter: in the session read at startup or since.
     #[must_use]
-    pub fn session_active_index(&self) -> Option<usize> {
-        self.session.active
+    pub fn view_split(&self) -> Option<u32> {
+        self.session.views.main_share()
+    }
+
+    /// The user has moved the splitter between the two views. The next
+    /// session saved records it.
+    pub fn set_view_split(&mut self, main_share: u32) {
+        self.session.views.split = Some(main_share);
     }
 
     /// Window geometry recorded in the most recently parsed
@@ -12013,7 +11877,8 @@ fn is_disk_newer_than_backup(disk_path: &Path, backup_path: &Path) -> bool {
 ///
 /// The sort mutates the stored `Session` rather than a copy, so the
 /// entries the restore hands the UI come out in the sorted order and
-/// `session.active` still names the tab in front. Each open takes its
+/// `session.active` still names the tab in front. The main view's records
+/// go before the second's, each view's pinned ones first. Each open takes its
 /// file's record from it by path, which the order does not affect.
 ///
 /// `sort_by_key` with `Reverse(pinned)` is stable in Rust's stdlib
@@ -12028,10 +11893,11 @@ fn normalize_session_pinning(session: &mut Session) {
     // buffers with no number, and a buffer restored from a record
     // without one keeps writing one at every save.
     let mut order: Vec<usize> = (0..session.tabs.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(session.tabs[i].pinned));
-    session.active = session
-        .active
-        .and_then(|front| order.iter().position(|&i| i == front));
+    order.sort_by_key(|&i| {
+        let tab = &session.tabs[i];
+        (tab.second_view, std::cmp::Reverse(tab.pinned))
+    });
+    session.follow_tabs(|front| order.iter().position(|&i| i == front));
     let mut tabs: Vec<Option<codepp_core::Tab>> = std::mem::take(&mut session.tabs)
         .into_iter()
         .map(Some)
@@ -12048,9 +11914,9 @@ fn normalize_session_pinning(session: &mut Session) {
 /// text exists only in that backup, and the divert of a first load keeps
 /// such work the same way (`divert_first_load`). A later record with no
 /// backup is the file again, already open in the first record's tab, and
-/// is dropped. `session.active` follows its record, or, for a dropped
-/// one, the first record's, so it still names a record the restore turns
-/// into a tab at the same index.
+/// is dropped. The tab in front, and the one the other view showed, follow
+/// their records, or, for a dropped one, the first record's, so each still
+/// names a record the restore turns into a tab.
 ///
 /// Code++ wrote two records for one file only while two tabs could hold
 /// it, so this meets a session saved before that was closed, or a
@@ -12126,13 +11992,26 @@ fn dedupe_session_paths(session: &mut Session) {
         dropped,
         "session names a file more than once; each file goes to its first record"
     );
-    session.active = session.active.and_then(|front| {
+    session.follow_tabs(|front| {
         let stands_for = match fates.get(front)? {
             Fate::Drop(first) => *first,
             Fate::Keep | Fate::Untitle => front,
         };
         new_index.get(stands_for).copied().flatten()
     });
+}
+
+/// Say so when `session` has more tabs than the restore brings back:
+/// [`MAX_SESSION_TABS`], so that a tampered or runaway session.xml cannot
+/// queue thousands of loads and backup reads at startup.
+fn warn_past_the_tab_cap(session: &Session) {
+    if session.tabs.len() > MAX_SESSION_TABS {
+        tracing::warn!(
+            stored = session.tabs.len(),
+            cap = MAX_SESSION_TABS,
+            "session.xml exceeds tab cap; excess tabs not restored, their backups kept for this run",
+        );
+    }
 }
 
 /// Reject backup filenames that contain a path separator, parent-
@@ -13602,61 +13481,43 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
     }
 
     fn load_session(&mut self, path: PathBuf) -> bool {
-        // Read the foreign session-XML, then route every titled
-        // file through the regular open_file path — same as a user
-        // who manually re-opened each tab. The session's recorded
-        // active-tab is honoured (the *last* successful open
-        // becomes the active tab anyway, because each open_file
-        // promotes the new tab to active). Untitled-tab entries
-        // and `WindowGeometry` are ignored: those describe the
-        // *recording tool's* state, not state plugins are asking
-        // Code++ to adopt.
-        let session = match read_session_file(&path) {
-            Ok(s) => s,
+        let doc = match read_plugin_session(&path) {
+            Ok(doc) => doc,
             Err(e) => {
                 tracing::warn!(error = ?e, path = ?path,
                     "NPPM_LOADSESSION: failed to read session file");
                 return false;
             }
         };
-        for tab in &session.tabs {
-            if let Some(p) = tab.path.clone() {
-                // Return value discarded here: the plugin dispatch
-                // arm in `main_wnd_proc` snapshots `active_tab`
-                // around `dispatch_plugin_message` and fires the
-                // synchronous rebind on any net change — same hook
-                // that catches HostBridge::open_file's dedupe case and
-                // the switches NPPM_SWITCHTOFILE and NPPM_ACTIVATEDOC
-                // make through `activate_doc`.
-                let _ = self.shell.open_file(p);
-            }
-        }
+        // The second view was made before the first plugin was loaded. The
+        // plugin dispatch arm in each backend compares the front before and
+        // after and rebinds the view in front if it moved.
+        let pristine = self.shell.active_view_is_pristine(self.ui);
+        self.shell
+            .load_npp_session(self.ui, doc, pristine, NetworkPaths::Opened);
         true
     }
 
-    fn save_current_session(&self, path: PathBuf) -> bool {
-        let files: Vec<PathBuf> = self
-            .shell
-            .tabs
-            .iter()
-            .filter_map(|t| t.path.clone())
-            .collect();
-        write_session_files(&path, &files)
+    fn save_current_session(&mut self, path: PathBuf) -> bool {
+        session_written(&path, self.shell.save_npp_session(self.ui, &path))
     }
 
     fn save_session_with_files(&self, path: PathBuf, files: Vec<PathBuf>) -> bool {
-        write_session_files(&path, &files)
+        session_written(
+            &path,
+            write_npp_session(&NppSessionDoc::of_files(files), &path),
+        )
     }
 
     fn read_session_file_paths(&self, path: PathBuf) -> Option<Vec<PathBuf>> {
-        let session = read_session_file(&path)
+        let doc = read_plugin_session(&path)
             .map_err(|e| {
                 tracing::warn!(error = ?e, path = ?path,
                     "NPPM_GETSESSIONFILES: failed to read session file");
                 e
             })
             .ok()?;
-        Some(session.tabs.into_iter().filter_map(|t| t.path).collect())
+        Some(doc.files().map(|f| f.filename.clone()).collect())
     }
 
     fn set_clipboard(&mut self, payloads: &[(u32, Vec<u8>)]) -> bool {
@@ -13721,40 +13582,17 @@ fn read_session_file(path: &Path) -> Result<Session, codepp_core::session::Sessi
     }
 }
 
-/// Helper for the two `NPPM_SAVE`*SESSION paths. Builds a minimal
-/// `Session` with one `Tab` per file (no encoding / EOL / cursor
-/// metadata — plugins are saving a *file list*, not a fidelity-
-/// preserving snapshot of the editor state) and writes it via
-/// `Session::save_to_xml`. Returns `true` on success, `false` on
-/// any I/O / serialization failure (the dispatcher reports the
-/// boolean back to the plugin via the message return value).
-fn write_session_files(path: &Path, files: &[PathBuf]) -> bool {
-    let session = codepp_core::session::Session {
-        active: None,
-        window: None,
-        workspace: None,
-        docmap: None,
-
-        dock: None,
-        view: codepp_core::session::ViewSettings::default(),
-        tabs: files
-            .iter()
-            .map(|p| codepp_core::session::Tab {
-                path: Some(p.clone()),
-                ..Default::default()
-            })
-            .collect(),
-    };
-    // A long path in the form tempfile's rename needs, as for
-    // `save_npp_session`.
-    match session.save_to_xml(&codepp_platform::long_path(path, TEMP_FILE_ROOM)) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::warn!(error = ?e, path = ?path,
-                "NPPM_SAVE*SESSION: failed to write session file");
-            false
-        }
+/// Whether a plugin's session file was written, with a line in the log when
+/// it was not.
+fn session_written(
+    path: &Path,
+    result: Result<(), codepp_core::npp_session::NppSessionError>,
+) -> bool {
+    if let Err(e) = &result {
+        tracing::warn!(error = ?e, path = ?path,
+            "NPPM_SAVE*SESSION: failed to write session file");
     }
+    result.is_ok()
 }
 
 /// Spawn a forwarder thread that pumps items from `src` into `dst`
@@ -14813,6 +14651,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     mod panes;
+    mod view_sessions;
 
     /// Test `UiPlatform` that records calls — lets us assert the shell
     /// reaches the right operations without needing real Win32.
@@ -15299,7 +15138,13 @@ mod tests {
             self.view
         }
         fn set_view_position(&mut self, pos: ViewPosition) {
-            self.view = pos;
+            // Into the document, as Scintilla does.
+            let end = self.buffer_text.len() as u64;
+            self.view = ViewPosition {
+                anchor: pos.anchor.min(end),
+                caret: pos.caret.min(end),
+                ..pos
+            };
             self.view_position_calls.push((self.current_doc, pos));
         }
         fn contracted_folds(&mut self) -> Vec<u64> {
@@ -21502,8 +21347,8 @@ mod tests {
             )
         };
         assert_ne!(r, Some(0));
-        let tabs = read_session_file(&plugin).unwrap().tabs;
-        assert_eq!(tabs[0].path.as_deref(), Some(open.as_path()));
+        let doc = read_npp_session(&plugin).unwrap();
+        assert_eq!(doc.session.main_view.files[0].filename, open);
         assert_eq!(names_in(&folder), ["npp-session.xml", "plugin-session.xml"]);
     }
 
@@ -23229,6 +23074,7 @@ mod tests {
             window: None,
             workspace: None,
             docmap: None,
+            views: codepp_core::ViewsSession::default(),
 
             dock: None,
             view: codepp_core::session::ViewSettings::default(),
@@ -26760,9 +26606,8 @@ mod tests {
         record
     }
 
-    /// Restore `session` as a backend does: open each file from disk, and
-    /// put each file restored from its backup back. The loads are left in
-    /// flight.
+    /// Restore `session` as a backend does: bring each entry back, put each
+    /// in its view and bind both views. The loads are left in flight.
     fn restore_as_a_backend_does(
         shell: &mut Shell,
         ui: &mut FakeUi,
@@ -26770,43 +26615,22 @@ mod tests {
         backups: Option<&Path>,
     ) {
         for entry in shell.restore_entries(session, backups, MAX_RESTORED_BACKUP_BYTES) {
-            match entry {
-                SessionRestoreEntry::OpenFile(path) => {
-                    shell.open_file(path);
-                }
-                SessionRestoreEntry::DirtyFromBackup {
-                    path,
-                    text,
-                    view,
-                    folds,
-                    encoding,
-                    eol,
-                    disk_changed_externally,
-                    backup_modified_externally,
-                    lang,
-                    pinned,
-                    color,
-                } => {
-                    let idx = shell.restore_dirty_with_text(
-                        ui,
-                        path,
-                        text,
-                        view,
-                        folds,
-                        encoding,
-                        eol,
-                        disk_changed_externally,
-                        backup_modified_externally,
-                        lang,
-                        pinned,
-                    );
-                    shell.set_tab_color(idx, color);
-                }
-                SessionRestoreEntry::UntitledFromBackup { .. } => {
-                    panic!("these sessions name no untitled buffer")
-                }
-            }
+            shell.restore_entry(ui, entry);
         }
+        shell.arrange_restored();
+        shell.bind_both_views(ui);
+    }
+
+    /// Read the Notepad++ session file at `path` and load it, as File → Load
+    /// Session does.
+    fn load_npp(
+        shell: &mut Shell,
+        ui: &mut FakeUi,
+        path: &Path,
+        pristine: bool,
+    ) -> LoadSessionReport {
+        let doc = read_npp_session(path).unwrap();
+        shell.load_npp_session(ui, doc, pristine, NetworkPaths::Refused)
     }
 
     /// Close the tab holding or loading `path`, as the UI does.
@@ -26986,7 +26810,7 @@ mod tests {
         let (mut shell, mut ui, dir, paths) = open_settled(&["main.rs"]);
         let path = &paths[0];
         let session = npp_session_naming(dir.path(), path, 3);
-        shell.load_npp_session(&session, false).unwrap();
+        load_npp(&mut shell, &mut ui, &session, false);
         drain_until_loads_settle(&mut shell, &mut ui);
         assert!(shell.session.tabs.is_empty(), "no record was left");
 
@@ -27009,7 +26833,7 @@ mod tests {
         session.tabs.push(normal_text_pinned_record(&path));
         restore_as_a_backend_does(&mut shell, &mut ui, session, None);
         let npp = npp_session_naming(dir.path(), &path, 3);
-        shell.load_npp_session(&npp, false).unwrap();
+        load_npp(&mut shell, &mut ui, &npp, false);
         drain_until_loads_settle(&mut shell, &mut ui);
         let idx = shell.tab_for_path(&path).expect("landed");
         assert_eq!(shell.tabs[idx].lang, codepp_core::lang::L_PYTHON);
@@ -27543,7 +27367,7 @@ mod tests {
         let mut ui = FakeUi::default();
         shell.new_untitled(&mut ui);
         let (scratch_id, scratch_doc) = (shell.tabs[0].id, shell.tabs[0].scintilla_doc);
-        shell.load_npp_session(&sess_path, true).unwrap();
+        load_npp(&mut shell, &mut ui, &sess_path, true);
         assert!(
             shell.tabs[0].pinned,
             "precondition: Load Session pinned new 1"
@@ -29597,8 +29421,8 @@ mod tests {
         assert_eq!(doc.session.main_view.active_index, 2);
         // The active tab (index 2) carries the live caret; the others the
         // position kept for them, which for these tabs is the start.
-        assert_eq!(files[2].start_pos, 10);
-        assert_eq!(files[2].end_pos, 15);
+        assert_eq!(files[2].start_pos, 15, "the anchor");
+        assert_eq!(files[2].end_pos, Some(10), "the caret");
         assert_eq!(files[2].first_visible_line, 3);
         assert_eq!(files[0].start_pos, 0);
         // Pin state round-trips.
@@ -29645,7 +29469,8 @@ mod tests {
 
         let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
         let mut shell = Shell::new(wake).unwrap();
-        let report = shell.load_npp_session(&sess_path, false).unwrap();
+        let mut ui = FakeUi::default();
+        let report = load_npp(&mut shell, &mut ui, &sess_path, false);
 
         assert_eq!(report.opened, 2, "the empty-filename entry must be skipped");
         assert_eq!(report.rejected_nonlocal, 0);
@@ -29715,7 +29540,7 @@ mod tests {
         };
         let sess_path = dir.path().join("sess.xml");
         doc.save_to_xml(&sess_path).unwrap();
-        let report = shell.load_npp_session(&sess_path, false).unwrap();
+        let report = load_npp(&mut shell, &mut ui, &sess_path, false);
         assert!(report.needs_rebind);
 
         let front = shell.active().expect("a tab is in front");
@@ -29776,7 +29601,7 @@ mod tests {
         };
         let sess_path = dir.path().join("sess.xml");
         doc.save_to_xml(&sess_path).unwrap();
-        shell.load_npp_session(&sess_path, false).unwrap();
+        load_npp(&mut shell, &mut ui, &sess_path, false);
         assert!(
             shell.session.tabs.is_empty(),
             "the open took the old record, and none was added"
@@ -29832,7 +29657,7 @@ mod tests {
         shell.new_untitled(&mut ui);
         let before = shell.tabs.len();
         let scratch_id = shell.tabs[0].id;
-        let report = shell.load_npp_session(&sess_path, true).unwrap();
+        let report = load_npp(&mut shell, &mut ui, &sess_path, true);
         assert_eq!(report.opened, 0);
         assert_eq!(report.rejected_nonlocal, 0);
         assert_eq!(
@@ -29892,7 +29717,7 @@ mod tests {
             shell.new_untitled(&mut ui);
             let scratch_id = shell.tabs[0].id;
 
-            let report = shell.load_npp_session(&sess_path, pristine).unwrap();
+            let report = load_npp(&mut shell, &mut ui, &sess_path, pristine);
             assert_eq!(report.opened, 2);
             assert_eq!(
                 shell.tabs.len(),
@@ -30277,6 +30102,7 @@ mod tests {
             window: None,
             workspace: None,
             docmap: None,
+            views: codepp_core::ViewsSession::default(),
 
             dock: None,
             view: codepp_core::session::ViewSettings::default(),
@@ -30365,6 +30191,7 @@ mod tests {
             window: None,
             workspace: None,
             docmap: None,
+            views: codepp_core::ViewsSession::default(),
 
             dock: None,
             view: codepp_core::session::ViewSettings::default(),
@@ -34392,10 +34219,11 @@ mod tests {
         let pipe = dir.path().join("session.npp");
         mkfifo(&pipe);
         let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
-        let mut shell = Shell::new(wake).unwrap();
+        // First, so that its start does not eat into the pipe's five seconds.
+        let _shell = Shell::new(wake).unwrap();
         let _release = PipeRelease::after(&pipe, Duration::from_secs(5));
         let started = Instant::now();
-        let result = shell.load_npp_session(&pipe, false);
+        let result = read_npp_session(&pipe);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "Load Session waited on the pipe"
@@ -34462,10 +34290,9 @@ mod tests {
             }
         };
         let two = dir.path().join("two.xml");
-        assert!(write_session_files(
-            &two,
-            &[PathBuf::from("/a.txt"), PathBuf::from("/b.txt")]
-        ));
+        NppSessionDoc::of_files([PathBuf::from("/a.txt"), PathBuf::from("/b.txt")])
+            .save_to_xml(&two)
+            .unwrap();
         assert_eq!(send(NPPM_GETNBSESSIONFILES, &two), Some(2));
         let pipe = dir.path().join("pipe.xml");
         mkfifo(&pipe);
@@ -34755,7 +34582,7 @@ mod tests {
                 if text == "typed\n"
         ));
         assert!(matches!(&entries[1], SessionRestoreEntry::OpenFile(p) if p == &path));
-        assert_eq!(shell2.session_active_index(), Some(0));
+        assert_eq!(shell2.session.active, Some(0));
     }
 
     /// An `active` past the end of a hand-edited session becomes `None`.
@@ -34971,14 +34798,7 @@ mod tests {
         let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
         let mut shell = Shell::new(wake).unwrap();
         let mut ui = FakeUi::default();
-        for entry in shell.restore_entries(session, None, MAX_RESTORED_BACKUP_BYTES) {
-            let SessionRestoreEntry::OpenFile(path) = entry else {
-                panic!("a file with no backup is restored by opening it");
-            };
-            shell.open_file(path);
-        }
-        shell.active_tab = shell.session_active_index();
-        shell.bind_active_view(&mut ui);
+        restore_as_a_backend_does(&mut shell, &mut ui, session, None);
         (shell, ui)
     }
 
@@ -35031,7 +34851,7 @@ mod tests {
         assert_eq!(shell.active_tab, Some(1), "precondition: b.txt is in front");
         let in_b = ViewPosition {
             anchor: 2,
-            caret: 6,
+            caret: 5,
             top_line: Some(3),
             top_subline: 0,
             x_offset: 40,
@@ -35048,7 +34868,7 @@ mod tests {
         assert!(shell.switch_to_tab(0));
         shell.bind_active_view(&mut ui);
         assert_eq!(ui.view.caret, 4, "back in a.txt");
-        assert_eq!(saved_carets(&shell, &mut ui), [4, 6]);
+        assert_eq!(saved_carets(&shell, &mut ui), [4, 5]);
     }
 
     /// A reload keeps the caret where it was, in front and in the
@@ -35316,12 +35136,12 @@ mod tests {
                 .map(|f| (f.start_pos, f.end_pos, f.first_visible_line))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(saved(&shell, &mut ui), [(3, 8, 2), (5, 6, 1)]);
+        assert_eq!(saved(&shell, &mut ui), [(8, Some(3), 2), (5, Some(6), 1)]);
 
         // A plugin's switch to a.txt moves the front and leaves the view on
         // b.txt: the live selection is still b.txt's.
         assert!(shell.switch_to_tab(0));
-        assert_eq!(saved(&shell, &mut ui), [(3, 8, 2), (5, 6, 1)]);
+        assert_eq!(saved(&shell, &mut ui), [(8, Some(3), 2), (5, Some(6), 1)]);
     }
 
     /// A buffer restored from its backup is shown at its caret when it is in

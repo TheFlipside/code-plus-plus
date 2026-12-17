@@ -75,7 +75,7 @@ use codepp_core::perf::Perf;
 use codepp_editor::EditorHandle;
 use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_scintilla_sys::scintilla_new;
-use codepp_shell::{Pane, PendingDialog, SessionRestoreEntry, Shell};
+use codepp_shell::{Pane, PendingDialog, Shell};
 
 use state::with_state;
 use state::GtkUiState;
@@ -391,6 +391,9 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     connect_session_persistence(&window);
 
     window.show_all();
+    // The cell has its width now, for the splitter of a session that comes
+    // back with both views.
+    panes::sync_views();
     // Load the plugins whose dock panels the restored session had open
     // and bring those panels back by running their own commands, the way
     // Notepad++ restores a plugin panel. After the window is shown, as
@@ -400,7 +403,7 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     // Focus the editor so the first keystroke lands in the buffer rather
     // than on the menu bar — after the restore, since a plugin's command
     // may have focused its own panel.
-    sci_widget.grab_focus();
+    panes::focus_front();
 
     run_main_loop();
     // The session is saved: the next start may take over (`instance`).
@@ -2840,130 +2843,36 @@ fn centered_in(mon: (i32, i32, i32, i32), w: i32, h: i32) -> (i32, i32) {
     (mx + (mw - w).max(0) / 2, my + (mh - h).max(0) / 2)
 }
 
-/// Restore one entry of the saved session: open a file from disk, or
-/// re-create a buffer from its recovery backup, with its color.
-fn restore_entry(entry: SessionRestoreEntry) {
-    match entry {
-        SessionRestoreEntry::OpenFile(path) => {
-            // Fresh opens: each queues an async load whose completion
-            // rebinds the view. A duplicate path in session.xml would
-            // dedupe to `SwitchedToExisting`, with no load to wake, so
-            // rebind now — same as `on_open`.
-            if let Some(codepp_shell::OpenFileOutcome::SwitchedToExisting(_)) =
-                with_state(|st| st.shell.open_file(path))
-            {
-                rebind_active_view();
-            }
-        }
-        // Re-create an untitled buffer from its backup text, seeded
-        // synchronously into a fresh Scintilla document. Mirrors the
-        // Win32 restore loop; `Shell::restore_untitled_with_text`
-        // does the work and both backends share it.
-        SessionRestoreEntry::UntitledFromBackup {
-            untitled_seq,
-            text,
-            view,
-            folds,
-            encoding,
-            eol,
-            backup_modified_externally,
-            custom_name,
-            lang,
-            pinned,
-            color,
-        } => {
-            with_state(|st| {
-                let (shell, mut ui) = st.split();
-                let idx = shell.restore_untitled_with_text(
-                    &mut ui,
-                    untitled_seq,
-                    text,
-                    view,
-                    folds,
-                    encoding,
-                    eol,
-                    backup_modified_externally,
-                    custom_name,
-                    lang,
-                    pinned,
-                );
-                shell.set_tab_color(idx, color);
-            });
-        }
-        // Re-create a path-bound tab whose backup holds the user's
-        // last unsaved edits: the tab opens associated with `path`
-        // but seeded with the backup text and left dirty, so Save
-        // flushes the recovered edits. The two "changed externally"
-        // flags route their warnings through `deferred_dialogs`,
-        // surfaced by the `drain_shell` at the end of this function.
-        SessionRestoreEntry::DirtyFromBackup {
-            path,
-            text,
-            view,
-            folds,
-            encoding,
-            eol,
-            disk_changed_externally,
-            backup_modified_externally,
-            lang,
-            pinned,
-            color,
-        } => {
-            with_state(|st| {
-                let (shell, mut ui) = st.split();
-                let idx = shell.restore_dirty_with_text(
-                    &mut ui,
-                    path,
-                    text,
-                    view,
-                    folds,
-                    encoding,
-                    eol,
-                    disk_changed_externally,
-                    backup_modified_externally,
-                    lang,
-                    pinned,
-                );
-                shell.set_tab_color(idx, color);
-            });
-        }
-    }
-}
-
 /// Reopen last session's files, then the command-line path if given.
 ///
 /// A path on the command line is opened *after* the session so it ends
 /// up active — the same precedence Win32 uses, and what a user typing
 /// `codepp file.txt` expects.
 fn restore_session(initial_path: Option<PathBuf>) {
+    // Every tab comes back in session order, a file's load landing later and
+    // a buffer's backup put in at once, and then goes to the view and the
+    // place it had.
     let entries = with_state(|st| st.shell.load_session_entries()).unwrap_or_default();
     for entry in entries {
-        restore_entry(entry);
-    }
-    // Restore which tab was in front. Every entry now pushes exactly one
-    // tab in session order — `OpenFile` synchronously (its load lands
-    // later), the backup variants synchronously with their text — so the
-    // persisted active index maps straight across, the same resolution
-    // Win32 uses. (This backend previously matched by path because it
-    // skipped the backup variants and the resulting index shift was
-    // silent; with nothing skipped that workaround is gone, and it also
-    // never handled an untitled active tab, which has no path to match.)
-    // A rare unreadable-backup drop in `load_session_entries` can still
-    // shift it, so bounds-check and fall back to the last-restored tab,
-    // exactly as Win32 does.
-    if let Some(idx) = with_state(|st| st.shell.session_active_index()).flatten() {
         with_state(|st| {
-            if idx < st.shell.tabs.len() {
-                st.shell.active_tab = Some(idx);
-            } else {
-                tracing::warn!(
-                    session_active = idx,
-                    restored = st.shell.tabs.len(),
-                    "session.xml active index out of range; using last-restored tab"
-                );
-            }
+            let (shell, mut ui) = st.split();
+            shell.restore_entry(&mut ui, entry);
         });
     }
+    let second = with_state(|st| {
+        st.shell.arrange_restored();
+        st.shell.pane_is_shown(Pane::Second)
+    })
+    .unwrap_or(false);
+    if second && plugin::ensure_second_view().is_null() {
+        with_state(|st| st.shell.leave_second_view());
+    }
+    // `drain_shell` only rebinds for a load that completes onto a tab its
+    // view shows.
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        shell.bind_both_views(&mut ui);
+    });
 
     // `codepp file.txt`. Plain `open_file`, not the scratch-replacing
     // variant `menu::open_paths` uses — and that is not the inconsistency
@@ -2999,18 +2908,11 @@ fn restore_session(initial_path: Option<PathBuf>) {
     // arrive. Drain once now so anything already queued lands before
     // the first paint.
     drain_shell();
-    // And bind the view to whichever tab ended up active. `drain_shell`
-    // only rebinds for a load that completes *onto the active tab*, so
-    // a restore where the active tab's bytes arrived before the index
-    // above was applied would otherwise leave the view showing a
-    // different buffer than the strip highlights — the exact
-    // active-vs-bound split `Shell::bind_active_view` documents as the
-    // most damaging state this crate can produce. Idempotent, so
-    // running it when the drain already bound correctly costs nothing.
-    // When it does swap documents, the shell puts the view back at the
-    // position it kept for the tab (`Tab::view`), the caret the session
-    // recorded for a tab restored from a backup; until Phase 5 this
-    // backend re-seeded that caret here by hand, for the tab in front only.
+    // And what follows the tab in front beside its text: the title, the
+    // strips, the views shown. Binding the view again is idempotent, so it
+    // costs nothing where the drain already bound correctly; where it does
+    // swap documents, the shell puts the view back at the position it kept
+    // for the tab (`Tab::view`).
     rebind_active_view();
 }
 
@@ -3498,6 +3400,7 @@ fn capture_ui_state_to_shell() {
     dock::sync_to_shell();
     workspace::sync_to_shell();
     docmap::sync_to_shell();
+    panes::sync_to_shell();
     sync_window_geometry_to_shell();
 }
 

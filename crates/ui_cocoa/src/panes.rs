@@ -12,6 +12,7 @@
 use std::cell::Cell;
 
 use block2::RcBlock;
+use codepp_core::session::WHOLE_SPLIT;
 use codepp_editor::EditorHandle;
 use codepp_shell::{Pane, Shell};
 use objc2::rc::Retained;
@@ -38,6 +39,22 @@ thread_local! {
     /// as in Notepad++, until the user drags the splitter. A thread-local
     /// rather than a field of [`Columns`], which is cloned at every split.
     static SHARE: Cell<f64> = const { Cell::new(0.5) };
+}
+
+/// Share the width out as `main_share` says, out of [`WHOLE_SPLIT`]: what
+/// the session had it as, if the user had moved the splitter.
+pub(crate) fn split_as(main_share: Option<u32>) {
+    if let Some(share) = main_share {
+        SHARE.with(|c| c.set(f64::from(share) / f64::from(WHOLE_SPLIT)));
+    }
+}
+
+/// `share` as the session keeps it.
+fn kept_share(share: f64) -> u32 {
+    // In 0..=WHOLE_SPLIT, so neither cast loses anything.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let share = (share.clamp(0.0, 1.0) * f64::from(WHOLE_SPLIT)).round() as u32;
+    share
 }
 
 /// One view's place in the cell: its tab strip over its Scintilla, in a
@@ -313,6 +330,7 @@ fn drag_splitter_to(at: NSPoint) {
     });
     if let Some(share) = share {
         SHARE.with(|c| c.set(share));
+        with_state(|st| st.shell.set_view_split(kept_share(share)));
         // The strips lay their tabs out by their own width.
         crate::relayout_chrome_bands();
         crate::refresh_tab_chrome();
@@ -526,7 +544,8 @@ fn put_in_other_view(can: fn(&Shell) -> bool, put: fn(&mut Shell, &mut CocoaUi) 
 
 #[cfg(test)]
 mod tests {
-    use super::{share_at, split_widths, MIN_VIEW_WIDTH, SPLITTER_WIDTH};
+    use super::{kept_share, share_at, split_as, split_widths};
+    use super::{MIN_VIEW_WIDTH, SHARE, SPLITTER_WIDTH};
 
     fn points(have: (f64, f64), want: (f64, f64)) {
         assert!(
@@ -551,6 +570,22 @@ mod tests {
         // No room for two of the least: half each, and never below nothing.
         points(split_widths(86.0, 0.9), (40.0, 40.0));
         points(split_widths(3.0, 0.5), (0.0, 0.0));
+    }
+
+    /// What the session keeps of the splitter's place puts it back there.
+    #[test]
+    fn the_session_keeps_the_splitter() {
+        split_as(None);
+        points((SHARE.get(), 0.0), (0.5, 0.0));
+        for x in [200.0, 503.0, 800.0] {
+            let share = share_at(x, 1006.0);
+            split_as(Some(kept_share(share)));
+            let (was, is) = (
+                split_widths(1006.0, share),
+                split_widths(1006.0, SHARE.get()),
+            );
+            assert!((was.0 - is.0).abs() < 1.01, "{x}: {was:?}, {is:?}");
+        }
     }
 
     #[test]

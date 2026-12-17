@@ -175,8 +175,8 @@ use codepp_scintilla_sys::{
 };
 use codepp_shell::{
     pick_next_close_target, sanitize_filename_for_display, sanitize_path_for_display,
-    sanitize_str_for_display, tab_display_name, CloseMultiKind, HostHandles, OpenFileOutcome, Pane,
-    PendingDialog, SearchFlags, SessionRestoreEntry, Shell, Tab, UiPlatform, EOL_CONVERSION_ROWS,
+    sanitize_str_for_display, tab_display_name, CloseMultiKind, HostHandles, NetworkPaths,
+    OpenFileOutcome, Pane, PendingDialog, SearchFlags, Shell, Tab, UiPlatform, EOL_CONVERSION_ROWS,
     MAX_SESSION_TABS,
 };
 use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
@@ -1104,7 +1104,8 @@ fn configure_editor_view(editor: &EditorHandle) {
 /// the splitter between the views are made with it.
 ///
 /// Made right before the first plugin is loaded, or a tab is first moved to
-/// it, so a session that does neither goes without it (DESIGN.md §8). Null
+/// it, so a session that does neither goes without it (DESIGN.md §8); `run`
+/// makes it for a session that had a tab in it ([`make_second_view`]). Null
 /// if it cannot be made, logged, and tried again the next time.
 ///
 /// # Safety
@@ -1118,11 +1119,46 @@ unsafe fn ensure_second_view(hwnd: HWND) -> codepp_plugin_host::Hwnd {
     if let Some(view) = made {
         return view.hwnd();
     }
+    // SAFETY: the caller's contract.
+    let Some(made) = (unsafe { make_second_view(hwnd) }) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: the caller's contract.
+    let state = unsafe { state_from_hwnd(hwnd) };
+    let known = state.as_ref().and_then(|state| state.second_view);
+    if let Some(state) = state.filter(|_| known.is_none()) {
+        adopt_second_view(state, &made);
+        return made.view.hwnd();
+    }
+    // The state cannot be had, or a second view was made meanwhile.
+    for window in [HWND(made.view.hwnd()), made.strip, made.splitter] {
+        // SAFETY: windows just made here and handed to nobody.
+        let _ = unsafe { DestroyWindow(window) };
+    }
+    known.map_or(core::ptr::null_mut(), |view| view.hwnd())
+}
+
+/// The second view's windows, hidden: [`make_second_view`] makes them and
+/// [`adopt_second_view`] puts them to use.
+struct SecondView {
+    view: EditorHandle,
+    strip: HWND,
+    splitter: HWND,
+}
+
+/// Make the second view's windows ([`ensure_second_view`]). `None`, logged
+/// and with nothing left behind, if one cannot be made.
+///
+/// # Safety
+///
+/// Called on the UI thread with no `WindowState` borrow live that a window
+/// message could take a second time: none, or one `hwnd` does not hold yet.
+unsafe fn make_second_view(hwnd: HWND) -> Option<SecondView> {
     // The host's own work, no edit of anyone's.
     let _plumbing = codepp_editor::HostPlumbing::enter();
     let control = HWND(make_plugin_scintilla(core::ptr::null_mut(), hwnd));
     if control.is_invalid() {
-        return core::ptr::null_mut();
+        return None;
     }
     // SAFETY: the live control just made, on the UI thread. It goes with
     // the main window, after which nothing here runs.
@@ -1132,46 +1168,56 @@ unsafe fn ensure_second_view(hwnd: HWND) -> codepp_plugin_host::Hwnd {
             tracing::warn!(error = ?e, "the second view could not be used");
             // SAFETY: this function's own window, handed to nobody.
             let _ = unsafe { DestroyWindow(control) };
-            return core::ptr::null_mut();
+            return None;
         }
     };
     // SAFETY: the caller's contract.
-    let chrome = match unsafe { panes::create_second_chrome(hwnd) } {
+    let (strip, splitter) = match unsafe { panes::create_second_chrome(hwnd) } {
         Ok(chrome) => chrome,
         Err(e) => {
             tracing::warn!(error = ?e, "the second view has no tab strip");
             // SAFETY: as above.
             let _ = unsafe { DestroyWindow(control) };
-            return core::ptr::null_mut();
+            return None;
         }
     };
     configure_editor_view(&view);
-    dark_chrome::register(control, dark_chrome::Kind::Themed);
-    // SAFETY: the caller's contract.
-    let Some(state) = (unsafe { state_from_hwnd(hwnd) }) else {
-        return core::ptr::null_mut();
-    };
+    Some(SecondView {
+        view,
+        strip,
+        splitter,
+    })
+}
+
+/// Make `made` the second view: styled, and set as the View menu's toggles
+/// have the main one.
+fn adopt_second_view(state: &mut WindowState, made: &SecondView) {
+    // The host's own work, as above.
+    let _plumbing = codepp_editor::HostPlumbing::enter();
     // What follows can notify the window procedure while the state is held,
     // whose arms would take it a second time: the guard makes them decline,
     // as in `scheme::check`.
     let _call_guard = (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter);
-    state.second_view = Some(view);
-    (state.strip_mut(Pane::Second).hwnd, state.view_splitter_hwnd) = chrome;
-    state.other_view_follows();
+    state.second_view = Some(made.view);
+    state.strip_mut(Pane::Second).hwnd = made.strip;
+    state.view_splitter_hwnd = made.splitter;
+    dark_chrome::register(HWND(made.view.hwnd()), dark_chrome::Kind::Themed);
+    // From the main view, whichever is in front: a session can come back with
+    // the new one there.
+    made.view.mirror_view_settings(&state.main_editor);
     let (shell, mut ui) = state.split();
     // The new view alone: styling the main one again would put its whole
     // document through the lexer.
     let mut new_view = Win32Ui {
-        main_editor: view,
+        main_editor: made.view,
         second_view: None,
-        editor: view,
+        editor: made.view,
         ..ui
     };
     new_view.apply_default_style(&shell.styles);
     shell.apply_vertical_edge(&mut new_view);
     shell.reapply_other_view_lang(&mut ui);
     tracing::debug!("made the second view");
-    view.hwnd()
 }
 
 /// What each plugin's `setInfo` is handed: the main window and both editor
@@ -1860,8 +1906,6 @@ struct WindowState {
     /// The splitter between the two views; null until the second one is
     /// made.
     view_splitter_hwnd: HWND,
-    /// The main view's share of the editor cell ([`panes::columns`]).
-    view_split: i32,
     /// The splitter is being dragged.
     view_splitter_dragged: bool,
     /// Which views the window was last laid out with, and the view that was
@@ -9654,21 +9698,15 @@ fn handle_load_session(hwnd: HWND) {
         return;
     };
 
-    // 2. Parse + open via the shared shell method. It filters empty-name /
+    // 2. Parse, then open via the shared shell method. It filters empty-name /
     //    non-local / over-cap entries, hands each open its metadata,
     //    opens each file, restores pins, and re-activates the recorded tab.
     //    The pristine measurement is taken under the same borrow, right
     //    before the loop that consumes it, so nothing can touch the editor
     //    in between.
-    let report = unsafe {
-        state_from_hwnd(hwnd).map(|state| {
-            let pristine = active_buffer_is_pristine(state);
-            state.shell.load_npp_session(&load_path, pristine)
-        })
-    };
-    let report = match report {
-        Some(Ok(r)) => r,
-        Some(Err(e)) => {
+    let doc = match codepp_shell::read_npp_session(&load_path) {
+        Ok(doc) => doc,
+        Err(e) => {
             show_error_dialog(
                 hwnd,
                 "Load Session failed",
@@ -9680,7 +9718,21 @@ fn handle_load_session(hwnd: HWND) {
             );
             return;
         }
-        None => return,
+    };
+    if doc.uses_second_view() {
+        // Without it every file goes into the main view.
+        // SAFETY: the UI thread, with no borrow live.
+        unsafe { ensure_second_view(hwnd) };
+    }
+    // SAFETY: as above; the borrow ends with the statement.
+    let report = unsafe { state_from_hwnd(hwnd) }.map(|state| {
+        let pristine = active_buffer_is_pristine(state);
+        let _guard = panes::relexing();
+        let (shell, mut ui) = state.split();
+        shell.load_npp_session(&mut ui, doc, pristine, NetworkPaths::Refused)
+    });
+    let Some(report) = report else {
+        return;
     };
 
     // 3. Surface the drop counts. A session entirely UNC-rejected gets an
@@ -19250,7 +19302,6 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             ],
             tabbar_hidden: false,
             view_splitter_hwnd: HWND::default(),
-            view_split: panes::DEFAULT_VIEW_SPLIT,
             view_splitter_dragged: false,
             laid_out_panes: [true, false],
             focused_pane: Pane::Main,
@@ -19324,12 +19375,10 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         });
 
         // Resolve the initial files:
-        //   1. Restore *every* tab from session.xml in its stored
-        //      order, then override `active_tab` to the session's
-        //      recorded active index. Without the override
-        //      `open_file` would always end with the last-pushed tab
-        //      active, regardless of which one the user had focused
-        //      before shutdown.
+        //   1. Restore *every* tab from session.xml, then put each in
+        //      its view and place and the one the user had focused
+        //      before shutdown in front, where each `open_file`
+        //      leaves the last one opened.
         //   2. Then the file named on the command line, if any, so
         //      that it ends up in front: what `ui_gtk` and `ui_cocoa`
         //      do. Until "Edit with Code++" this backend opened that
@@ -19338,119 +19387,17 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         //      backups of every buffer the last session had left
         //      unsaved.
         {
-            // Load every restorable tab from session.xml and dispatch
-            // per variant: saved files are queued for async open via
-            // the loader (same path as user-initiated open); untitled
-            // buffers are recreated synchronously with their backup
-            // text already in place. Iterating entries in session
-            // order keeps the user's tab arrangement intact (saved
-            // files interleaved with untitled buffers).
-            let entries = state.shell.load_session_entries();
-            for entry in entries {
-                match entry {
-                    SessionRestoreEntry::OpenFile(p) => {
-                        state.shell.open_file(p);
-                    }
-                    SessionRestoreEntry::UntitledFromBackup {
-                        untitled_seq,
-                        text,
-                        view,
-                        folds,
-                        encoding,
-                        eol,
-                        backup_modified_externally,
-                        custom_name,
-                        lang,
-                        pinned,
-                        color,
-                    } => {
-                        // `restore_untitled_with_text` needs a
-                        // `&mut UiPlatform` to allocate the Scintilla
-                        // doc and seed it with the backup text.
-                        // Split off a fresh `Win32Ui` view here
-                        // exactly the way the wnd_proc dispatch
-                        // does — avoids holding both a `&mut Shell`
-                        // and a parallel `&mut WindowState` borrow.
-                        let (shell, mut ui) = state.split();
-                        let idx = shell.restore_untitled_with_text(
-                            &mut ui,
-                            untitled_seq,
-                            text,
-                            view,
-                            folds,
-                            encoding,
-                            eol,
-                            backup_modified_externally,
-                            custom_name,
-                            lang,
-                            pinned,
-                        );
-                        shell.set_tab_color(idx, color);
-                    }
-                    SessionRestoreEntry::DirtyFromBackup {
-                        path,
-                        text,
-                        view,
-                        folds,
-                        encoding,
-                        eol,
-                        disk_changed_externally,
-                        backup_modified_externally,
-                        lang,
-                        pinned,
-                        color,
-                    } => {
-                        // Same shape as the Untitled branch: split
-                        // off a UiPlatform handle, seed the new
-                        // tab with the backup text, leave the
-                        // buffer dirty so the user sees the
-                        // unsaved-edits glyph. The two flags
-                        // route independent warnings through
-                        // `Shell.deferred_dialogs` →
-                        // `Shell::drain` on the next pump
-                        // iteration: `disk_changed_externally`
-                        // triggers a reload prompt; the new
-                        // `backup_modified_externally` triggers
-                        // an Error dialog when the recovery file
-                        // itself was edited.
-                        let (shell, mut ui) = state.split();
-                        let idx = shell.restore_dirty_with_text(
-                            &mut ui,
-                            path,
-                            text,
-                            view,
-                            folds,
-                            encoding,
-                            eol,
-                            disk_changed_externally,
-                            backup_modified_externally,
-                            lang,
-                            pinned,
-                        );
-                        shell.set_tab_color(idx, color);
-                    }
-                }
+            // Load every restorable tab from session.xml: saved files
+            // are queued for async open via the loader, buffers with a
+            // backup are recreated synchronously with its text already
+            // in place, and each then goes to the place it had, in
+            // the view it was in. The second view itself is made
+            // below, if a tab is in it.
+            for entry in state.shell.load_session_entries() {
+                let (shell, mut ui) = state.split();
+                shell.restore_entry(&mut ui, entry);
             }
-            if let Some(idx) = state.shell.session_active_index() {
-                if idx < state.shell.tabs.len() {
-                    state.shell.active_tab = Some(idx);
-                } else {
-                    // Saved active index points outside the
-                    // restored tab range — happens if a tab
-                    // failed to push (e.g. `loader.open` returned
-                    // None for a path, or a backup file failed
-                    // to read) or if session.xml was tampered.
-                    // Fall back to the most-recently-pushed tab
-                    // and surface the rejection so the user has
-                    // a breadcrumb if their previously-active
-                    // buffer isn't the one focused.
-                    tracing::warn!(
-                        session_active = idx,
-                        restored = state.shell.tabs.len(),
-                        "session.xml active index out of range; using last-restored tab",
-                    );
-                }
-            }
+            state.shell.arrange_restored();
         }
         // `codepp file.txt`. The plain `open_file`, as for the session:
         // no `new 1` exists yet for the scratch-replacing open to
@@ -19521,7 +19468,18 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             .editor()
             .send(SCI_SETVIEWEOL, usize::from(saved_view.show_eol), 0);
 
-        // Bind the view to the tab that ended up in front, and seed
+        // A session that had tabs in the second view gets it back, with
+        // the toggles just applied. Nothing can reach the state through
+        // the window yet, so it is adopted directly. Where the view
+        // cannot be made, its tabs go into the main one.
+        if state.shell.pane_is_shown(Pane::Second) {
+            match make_second_view(main_hwnd) {
+                Some(made) => adopt_second_view(&mut state, &made),
+                None => state.shell.leave_second_view(),
+            }
+        }
+
+        // Bind each view to the tab that ended up in front of it, and seed
         // STYLE_DEFAULT from styles.xml (font face, size,
         // bold / italic / underline, fg, bg) and apply transparency
         // *after* session restore has populated tabs but *before*
@@ -19557,7 +19515,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
             shell.apply_vertical_edge(&mut ui);
             ui.apply_default_style(&shell.styles);
             if shell.active_tab.is_some() {
-                shell.bind_active_view(&mut ui);
+                shell.bind_both_views(&mut ui);
             } else {
                 // No tab yet: `ensure_one_tab` makes one below.
                 ui.apply_lang(codepp_core::lang::L_TEXT);
@@ -19667,7 +19625,10 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // fresh sync (though `apply_dock_layout` re-syncs
         // defensively either way; the redundant call is cheap).
         sync_docmap_to_active_tab(main_hwnd);
-        let _ = SetFocus(Some(scintilla_hwnd));
+        // The view in front. The keyboard decides which view is, so the
+        // other one would take the front with it.
+        let in_front = state_from_hwnd(main_hwnd).map_or(editor, |state| state.editor());
+        let _ = SetFocus(Some(HWND(in_front.hwnd())));
 
         // Initial toolbar-state sync. Without this the first paint
         // shows Undo/Redo enabled (TBSTATE_ENABLED is the default
@@ -19675,7 +19636,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         // neither undo nor redo — flip them to the correct greyed
         // state up front. SCN_UPDATEUI will keep them in sync from
         // the next user action onwards.
-        toolbar::refresh_state(toolbar_hwnd, &editor);
+        toolbar::refresh_state(toolbar_hwnd, &in_front);
 
         // First-run / empty-session fallback: if neither a CLI path
         // nor a stored session populated any tabs, pop a fresh
@@ -29477,6 +29438,11 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // this dispatch runs is declined
                         // (`NppmDispatchUnderWay`).
                         let _dispatching = NppmDispatchUnderWay::enter();
+                        // A session a plugin loads binds and fills the views
+                        // inside this borrow.
+                        let _guard = (m == codepp_plugin_host::dispatch::NPPM_LOADSESSION)
+                            .then(panes::relexing)
+                            .flatten();
                         shell.dispatch_plugin_message(&mut ui, handles, m, wparam.0, lparam.0)
                     };
                     // After the dispatch borrow ends, drain any
@@ -33435,20 +33401,20 @@ mod scratch_replacement_guards {
 
     use super::plugin_reentry_guards::{code_only, fn_body, production_src};
 
-    /// The plain `open_file` survives at exactly the three sites that
-    /// must not consume a buffer: the CLI-path open and the
-    /// `session.xml` loop in `run` (replaying a saved workspace), and
-    /// the FIF result jump (navigation). A fourth
-    /// is a user-initiated open that quietly stopped opting in; a
-    /// missing one means a restore or a jump started discarding.
+    /// The plain `open_file` survives at exactly the two sites that
+    /// must not consume a buffer: the CLI-path open in `run` and the FIF
+    /// result jump (navigation). The session's files are opened by the
+    /// shell, the same way. A third is a user-initiated open that quietly
+    /// stopped opting in; a missing one means one of them started
+    /// discarding.
     #[test]
-    fn only_session_restore_and_the_fif_jump_keep_the_plain_open() {
+    fn only_the_named_file_and_the_fif_jump_keep_the_plain_open() {
         let src = code_only(production_src());
         let plain = src.matches(".open_file(").count();
         assert_eq!(
-            plain, 3,
-            "expected exactly three plain `shell.open_file(` call sites \
-             (startup CLI path, startup session loop, FIF result jump); \
+            plain, 2,
+            "expected exactly two plain `shell.open_file(` call sites \
+             (startup CLI path, FIF result jump); \
              a user-initiated open must go through `open_user_path` and a \
              restore or jump must not consume the scratch"
         );
@@ -33460,8 +33426,8 @@ mod scratch_replacement_guards {
         let session = code_only(&fn_body(production_src(), "run"));
         assert_eq!(
             session.matches(".open_file(").count(),
-            2,
-            "`run` should hold the two startup opens (CLI path, session loop)"
+            1,
+            "`run` should hold one startup open (the CLI path), beside the session's"
         );
         assert!(
             !session.contains("open_user_path(") && !session.contains("replacing_scratch("),
@@ -33558,9 +33524,24 @@ mod scratch_replacement_guards {
         let body = code_only(&fn_body(production_src(), "handle_load_session"));
         assert!(
             body.contains("let pristine = active_buffer_is_pristine(state);")
-                && body.contains(".load_npp_session(&load_path, pristine)"),
+                && body.contains(
+                    "shell.load_npp_session(&mut ui, doc, pristine, NetworkPaths::Refused)"
+                ),
             "`handle_load_session` no longer hands a fresh pristine measurement \
-             to `Shell::load_npp_session`"
+             to `Shell::load_npp_session`, or opens what is on other machines"
+        );
+        let squashed: String = body.split_whitespace().collect();
+        let at = |needle: &str| {
+            squashed
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is gone from `handle_load_session`"))
+        };
+        assert!(
+            at("ifdoc.uses_second_view(){") < at("ensure_second_view(hwnd)")
+                && at("ensure_second_view(hwnd)") < at("let_guard=panes::relexing();")
+                && at("let_guard=panes::relexing();") < at("shell.load_npp_session("),
+            "a session's second view is not there for its files, or its documents go on \
+             the views with nothing holding their notifications back"
         );
         assert!(
             !body.contains("ensure_one_tab("),
@@ -34298,6 +34279,8 @@ mod drain_freeze_guards {
         assert!(
             src.contains(
                 "letrouted={let_dispatching=NppmDispatchUnderWay::enter();\
+                 let_guard=(m==codepp_plugin_host::dispatch::NPPM_LOADSESSION)\
+                 .then(panes::relexing).flatten();\
                  shell.dispatch_plugin_message(&mutui,handles,m,wparam.0,lparam.0)};"
             ),
             "the NPPM dispatch is no longer marked as under way while it runs"
@@ -36233,28 +36216,50 @@ mod view_binding_guards {
             run.find(needle)
                 .unwrap_or_else(|| panic!("`{needle}` is gone from `run`"))
         };
-        let front = at("state.shell.active_tab = Some(idx);");
+        let front = at("state.shell.arrange_restored();");
         let named = at("state.shell.open_file(path);");
-        let bind = at("shell.bind_active_view(&mut ui);");
+        // Made once the View toggles it copies are on the main view, and
+        // styled with it.
+        let toggles = at("SCI_SETVIEWEOL");
+        let second = at("if state.shell.pane_is_shown(Pane::Second) {");
+        let bind = at("shell.bind_both_views(&mut ui);");
         let shown = at("ShowWindow(main_hwnd, show_cmd)");
         assert!(
-            front < named && named < bind && bind < shown,
-            "the view is bound before the front has settled, or after the window is shown"
+            at("shell.restore_entry(&mut ui, entry);") < front && front < named,
+            "the named file is opened before the session is in place"
+        );
+        assert!(
+            named < toggles && toggles < second && second < bind && bind < shown,
+            "the views are bound before the front has settled, or after the window is shown"
         );
         let squashed: String = run.split_whitespace().collect();
         assert!(
             squashed.contains(
                 "ui.apply_default_style(&shell.styles);ifshell.active_tab.is_some()\
-                 {shell.bind_active_view(&mutui);}else{"
+                 {shell.bind_both_views(&mutui);}else{"
             ),
             "the bind no longer runs whenever there is a tab, or no longer follows the \
              default style, which wipes the language's colours"
         );
+        assert!(
+            squashed.contains(
+                "{matchmake_second_view(main_hwnd){\
+                 Some(made)=>adopt_second_view(&mutstate,&made),\
+                 None=>state.shell.leave_second_view(),}}"
+            ),
+            "a session with a tab in the second view no longer gets it, or is left \
+             with tabs in a view that could not be made"
+        );
+        assert!(
+            squashed.contains("SetFocus(Some(HWND(in_front.hwnd())));")
+                && !squashed.contains("SetFocus(Some(scintilla_hwnd))"),
+            "the keyboard goes to the main view whichever is in front"
+        );
         for moves_the_front in [
             "active_tab = ",
             ".open_file(",
-            "restore_untitled_with_text(",
-            "restore_dirty_with_text(",
+            ".restore_entry(",
+            ".arrange_restored(",
         ] {
             assert!(
                 !run[bind..].contains(moves_the_front),
@@ -38926,23 +38931,43 @@ mod plugin_scintilla_tests {
             "the second view is made with no plugin to load"
         );
         let panes = squashed(crate::panes::tests::production_src());
-        for call in ["plugin_npp_data(hwnd)", "ensure_second_view(hwnd)"] {
-            assert_eq!(src.matches(call).count(), 1, "`{call}` elsewhere");
+        // `ensure_second_view` for a plugin, and for a session file with a
+        // file in that view.
+        for (call, places) in [
+            ("plugin_npp_data(hwnd)", 1),
+            ("ensure_second_view(hwnd)", 2),
+            ("make_second_view(hwnd)", 1),
+            ("make_second_view(main_hwnd)", 1),
+            ("adopt_second_view(state,&made)", 1),
+            ("adopt_second_view(&mutstate,&made)", 1),
+        ] {
+            assert_eq!(src.matches(call).count(), places, "`{call}` elsewhere");
         }
         assert_eq!(panes.matches("ensure_second_view(hwnd)").count(), 1);
         // Made once, set up and styled as the main view is, with the window
         // procedure declining for as long as the state is held.
-        let made = squashed(&fn_body(production_src(), "ensure_second_view"));
+        let made: String = [
+            "ensure_second_view",
+            "make_second_view",
+            "adopt_second_view",
+        ]
+        .iter()
+        .map(|f| squashed(&fn_body(production_src(), f)))
+        .collect();
         let mut at = 0;
         for step in [
             "ifletSome(view)=made{returnview.hwnd();}",
+            "make_second_view(hwnd)",
+            "adopt_second_view(state,&made);",
             "HostPlumbing::enter();",
             "panes::create_second_chrome(hwnd)",
             "configure_editor_view(&view);",
+            "HostPlumbing::enter();",
             "PluginCallGuard::enter);",
-            "state.second_view=Some(view);",
-            "state.strip_mut(Pane::Second).hwnd,state.view_splitter_hwnd)=chrome;",
-            "state.other_view_follows();",
+            "state.second_view=Some(made.view);",
+            "state.strip_mut(Pane::Second).hwnd=made.strip;",
+            "state.view_splitter_hwnd=made.splitter;",
+            "made.view.mirror_view_settings(&state.main_editor);",
             "new_view.apply_default_style(&shell.styles);",
             "shell.apply_vertical_edge(&mutnew_view);",
             "shell.reapply_other_view_lang(&mutui);",

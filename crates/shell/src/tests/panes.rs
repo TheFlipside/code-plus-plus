@@ -7,7 +7,7 @@ use codepp_plugin_host::dispatch as npp;
 
 /// A shell with `texts.len()` untitled tabs in the main view, each holding
 /// its text as typed, the last in front, and nothing left to deliver.
-fn tabs_holding(texts: &[&str]) -> (Shell, FakeUi) {
+pub(super) fn tabs_holding(texts: &[&str]) -> (Shell, FakeUi) {
     let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
     let mut shell = Shell::new(wake).unwrap();
     let mut ui = FakeUi::with_second_view();
@@ -20,7 +20,7 @@ fn tabs_holding(texts: &[&str]) -> (Shell, FakeUi) {
 }
 
 /// Type `text` into the view in front.
-fn type_text(ui: &mut FakeUi, text: &str) {
+pub(super) fn type_text(ui: &mut FakeUi, text: &str) {
     ui.buffer_text = text.to_string();
     ui.doc_text.insert(ui.current_doc, text.to_string());
     if let Some(other) = ui.view_on_the_same_document() {
@@ -31,13 +31,13 @@ fn type_text(ui: &mut FakeUi, text: &str) {
 }
 
 /// Bring the tab at `idx` to the front, as a click on it does.
-fn click(shell: &mut Shell, ui: &mut FakeUi, idx: usize) {
+pub(super) fn click(shell: &mut Shell, ui: &mut FakeUi, idx: usize) {
     shell.switch_to_tab(idx);
     shell.bind_active_view(ui);
 }
 
 /// Check what must hold whenever the shell is at rest.
-fn assert_at_rest(shell: &Shell, ui: &FakeUi) {
+pub(super) fn assert_at_rest(shell: &Shell, ui: &FakeUi) {
     ui.assert_documents_accounted_for(shell);
     assert!(shell.tabs.iter().map(|t| t.pane.index()).is_sorted());
     let shown = Pane::BOTH.map(|pane| shell.strip(pane));
@@ -61,7 +61,7 @@ fn assert_at_rest(shell: &Shell, ui: &FakeUi) {
     assert_eq!(shell.active_tab.is_none(), shell.tabs.is_empty());
 }
 
-fn ids(shell: &Shell, pane: Pane) -> Vec<i32> {
+pub(super) fn ids(shell: &Shell, pane: Pane) -> Vec<i32> {
     shell.strip_tabs(pane).iter().map(|t| t.id).collect()
 }
 
@@ -402,8 +402,8 @@ fn each_view_keeps_where_it_stood_in_a_tab_behind() {
     click(&mut shell, &mut ui, 0);
     assert!(shell.clone_to_other_pane(&mut ui));
     let at = shell.index_of(two).unwrap();
-    assert_eq!(shell.tab_position(&mut ui, at).caret, 1);
-    assert_eq!(shell.tab_folds(&mut ui, at), [4]);
+    assert_eq!(shell.tab_position(&mut ui, Pane::Second, at).caret, 1);
+    assert_eq!(shell.tab_folds(&mut ui, Pane::Second, at), [4]);
     assert!(shell.switch_to_tab_in(Pane::Main, at));
     shell.bind_active_view(&mut ui);
     let closed = shell.close_active_tab().unwrap();
@@ -411,7 +411,7 @@ fn each_view_keeps_where_it_stood_in_a_tab_behind() {
     assert_at_rest(&shell, &ui);
     let at = shell.index_of(two).unwrap();
     assert_eq!(shell.tabs[at].pane, Pane::Second);
-    assert_eq!(shell.tab_position(&mut ui, at).caret, 1);
+    assert_eq!(shell.tab_position(&mut ui, Pane::Second, at).caret, 1);
     assert!(shell.switch_to_tab(at));
     shell.bind_active_view(&mut ui);
     assert_eq!((ui.view.caret, &ui.folds[..]), (1, &[4][..]));

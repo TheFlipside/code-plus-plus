@@ -8,6 +8,7 @@
 //! (`crate::plugin::ensure_second_view`), so a session that never uses it
 //! makes none of it.
 
+use codepp_core::session::WHOLE_SPLIT;
 use codepp_editor::EditorHandle;
 use codepp_shell::{Pane, Shell};
 use gtk::glib;
@@ -18,6 +19,9 @@ use crate::tabs::TabStrip;
 
 /// The narrowest the splitter makes a view.
 const MIN_VIEW_PX: i32 = 60;
+/// How far two shares of the width, out of [`WHOLE_SPLIT`], may lie apart
+/// and be one place of the splitter: a few pixels.
+const SAME_SPLIT: u32 = 50;
 
 /// The editor cell's two columns.
 pub struct Columns {
@@ -28,8 +32,8 @@ pub struct Columns {
     pub main: gtk::Box,
     /// The second view's, once it is made.
     pub second: Option<gtk::Box>,
-    /// The splitter has been put in the middle once. From then on it stays
-    /// where the user leaves it.
+    /// The splitter has been put where the session had it, or in the
+    /// middle, once. From then on it stays where the user leaves it.
     centred: bool,
     /// The view the keyboard was last given to with the front.
     focused: Pane,
@@ -129,6 +133,39 @@ impl GtkUiState {
     }
 }
 
+/// The splitter's place, of a cell `width` wide, for the main view's `share`
+/// of it out of [`WHOLE_SPLIT`]; and the share for a place.
+fn position_for(share: u32, width: i32) -> i32 {
+    let at = i64::from(width) * i64::from(share) / i64::from(WHOLE_SPLIT);
+    i32::try_from(at).unwrap_or(width)
+}
+
+fn share_for(position: i32, width: i32) -> u32 {
+    let share = i64::from(position) * i64::from(WHOLE_SPLIT) / i64::from(width.max(1));
+    u32::try_from(share).unwrap_or_default().min(WHOLE_SPLIT)
+}
+
+/// Tell the shell where the splitter is, for the session: before each save,
+/// and before a view is hidden. Only once it has left the middle, or the
+/// place the session had it in, which a resize of the window rounds.
+pub(crate) fn sync_to_shell() {
+    with_state(|st| {
+        let paned = &st.columns.paned;
+        let width = paned.allocated_width();
+        let both = Pane::BOTH
+            .into_iter()
+            .all(|pane| st.columns.of(pane).is_some_and(gtk::Box::get_visible));
+        if !st.columns.centred || !both || width <= 1 {
+            return;
+        }
+        let share = share_for(paned.position(), width);
+        let known = st.shell.view_split().unwrap_or(WHOLE_SPLIT / 2);
+        if share.abs_diff(known) > SAME_SPLIT {
+            st.shell.set_view_split(share);
+        }
+    });
+}
+
 /// Show the views the shell has tabs in, and give the keyboard to the one
 /// in front, if the front has moved and the other view or a tab strip had
 /// it. Cheap while neither changed, so it is called after anything that may
@@ -137,6 +174,7 @@ impl GtkUiState {
 /// Called with no borrow of the state held: hiding a widget and moving the
 /// focus run signal handlers on the spot.
 pub(crate) fn sync_views() {
+    sync_to_shell();
     let Some((wanted, centre, front, refocus)) = with_state(|st| {
         let shown = |pane| st.shell.pane_is_shown(pane);
         let wanted: Vec<(gtk::Box, bool)> = Pane::BOTH
@@ -144,8 +182,10 @@ pub(crate) fn sync_views() {
             .filter_map(|pane| Some((st.columns.of(pane)?.clone(), shown(pane))))
             .filter(|(column, show)| column.get_visible() != *show)
             .collect();
-        let centre =
-            (st.shell.both_panes_shown() && !st.columns.centred).then(|| st.columns.paned.clone());
+        let centre = (st.shell.both_panes_shown() && !st.columns.centred).then(|| {
+            let share = st.shell.view_split().unwrap_or(WHOLE_SPLIT / 2);
+            (st.columns.paned.clone(), share)
+        });
         let front = st.shell.front_pane();
         let refocus = front != st.columns.focused;
         st.columns.focused = front;
@@ -170,18 +210,40 @@ pub(crate) fn sync_views() {
     for (column, show) in wanted.iter().filter(|(_, show)| !*show) {
         column.set_visible(*show);
     }
-    if let Some(paned) = centre {
-        // Half each, as in Notepad++, but for the splitter's few pixels.
+    if let Some((paned, share)) = centre {
+        // Half each unless the session says otherwise, as in Notepad++, but
+        // for the splitter's few pixels.
         let width = paned.allocated_width();
         if width > 1 {
-            paned.set_position(width / 2);
+            paned.set_position(position_for(share, width));
             with_state(|st| st.columns.centred = true);
+            repaint_window();
         }
     }
     if !wanted.is_empty() {
         crate::menu::refresh_focus_other();
     }
     if refocus {
+        front.grab_focus();
+    }
+}
+
+/// Draw the main window again, once what is due has been drawn. Where the
+/// pointer is over the splitter as the window of a session with both views
+/// comes up, GTK leaves the menu bar and the toolbar undrawn until something
+/// draws all of the window (measured, GTK 3.24.52 under X11).
+fn repaint_window() {
+    glib::idle_add_local_full(glib::Priority::LOW, || {
+        crate::at_callback_boundary("panes:repaint_window", glib::ControlFlow::Break, || {
+            with_state(|st| st.window.queue_draw());
+            glib::ControlFlow::Break
+        })
+    });
+}
+
+/// Give the keyboard to the view in front.
+pub(crate) fn focus_front() {
+    if let Some(front) = with_state(|st| st.editor_widget()) {
         front.grab_focus();
     }
 }
@@ -325,13 +387,41 @@ fn put_in_other_view(can: fn(&Shell) -> bool, put: fn(&mut Shell, &mut GtkUi) ->
 }
 
 #[cfg(test)]
+mod tests {
+    use super::{position_for, share_for, SAME_SPLIT, WHOLE_SPLIT};
+
+    /// The place a session had the splitter in is the place it comes back
+    /// to, at another width too, and reads as the same one.
+    #[test]
+    fn a_place_of_the_splitter_survives_its_share() {
+        for width in [200, 1_021, 3_840] {
+            for at in [0, 1, width / 3, width / 2, width - 1, width] {
+                let share = share_for(at, width);
+                assert!(share <= WHOLE_SPLIT);
+                assert!(
+                    (position_for(share, width) - at).abs() <= 1,
+                    "{at} of {width}"
+                );
+                let wider = position_for(share, width * 2);
+                assert!(share_for(wider, width * 2).abs_diff(share) <= SAME_SPLIT);
+            }
+        }
+        assert_eq!(share_for(-4, 100), 0);
+        assert_eq!(share_for(400, 100), WHOLE_SPLIT);
+    }
+}
+
+#[cfg(test)]
 mod source_guards {
     use crate::source_scan::code_only;
 
     /// The code of `fn name` of this module, strings and white space gone.
     fn body(name: &str) -> String {
-        let src = include_str!("panes.rs");
-        let src = &src[..src.find("#[cfg(test)]").expect("the tests")];
+        body_in(include_str!("panes.rs"), name)
+    }
+
+    fn body_in(src: &str, name: &str) -> String {
+        let src = src.replace("\r\n", "\n");
         let from = src.find(&format!("fn {name}(")).expect("the function");
         let end = src[from..].find("\n}\n").expect("its end") + from;
         code_only(&src[from..end])
@@ -349,12 +439,66 @@ mod source_guards {
         }
     }
 
+    /// A session comes back with both views: each tab in its place before
+    /// the file named at the start is opened, the second view made for what
+    /// is in it or given up, and both bound. Load Session makes it for a
+    /// file in it, and keeps the binding from the plugins.
+    #[test]
+    fn sessions_put_both_views_back() {
+        let lib = include_str!("lib.rs");
+        in_order(
+            &body_in(lib, "restore_session"),
+            &[
+                "shell.restore_entry(&mutui,entry);",
+                "st.shell.arrange_restored();",
+                "st.shell.pane_is_shown(Pane::Second)",
+                "ifsecond&&plugin::ensure_second_view().is_null(){\
+                 with_state(|st|st.shell.leave_second_view());}",
+                "shell.bind_both_views(&mutui);",
+                "ifletSome(path)=initial_path{",
+            ],
+        );
+        in_order(
+            &body_in(lib, "run"),
+            &[
+                "menu::apply_saved_view_settings();",
+                "window.show_all();",
+                "panes::sync_views();",
+                "plugin::restore_panel_plugins();",
+                "panes::focus_front();",
+            ],
+        );
+        in_order(
+            &body_in(include_str!("menu.rs"), "on_load_session"),
+            &[
+                "ifdoc.uses_second_view(){crate::plugin::ensure_second_view();}",
+                "crate::capture_active_dirty();",
+                "shell.load_npp_session(&mutui,doc,pristine,codepp_shell::NetworkPaths::Refused)",
+                "rebind_active_view();",
+            ],
+        );
+        assert!(body_in(lib, "capture_ui_state_to_shell").contains("panes::sync_to_shell();"));
+        assert!(
+            body("sync_to_shell")
+                .contains("ifshare.abs_diff(known)>SAME_SPLIT{st.shell.set_view_split(share);}"),
+            "a splitter nobody moved is recorded, or drifts"
+        );
+    }
+
     /// What no display test can see without a plugin, a dialog or a nested
     /// loop: a move refused inside a document's own notification and kept
     /// from the plugins, the front moved only where the host may act, the
     /// keyboard left to a dialog, and plugins told in the end.
     #[test]
     fn the_views_follow_the_shell() {
+        in_order(
+            &body("sync_views"),
+            &[
+                "sync_to_shell();",
+                "column.set_visible(",
+                "st.columns.centred=true);repaint_window();",
+            ],
+        );
         in_order(
             &body("put_in_other_view"),
             &[
@@ -429,7 +573,7 @@ mod source_guards {
             &[
                 "letrefocus=front!=st.columns.focused;",
                 "refocus&&was_here)})else{return;};",
-                "ifwidth>1{paned.set_position(width/2);with_state(|st|st.columns.centred=true);}",
+                "ifwidth>1{paned.set_position(position_for(share,width));with_state(|st|st.columns.centred=true);repaint_window();}",
                 "if!wanted.is_empty(){crate::menu::refresh_focus_other();}",
                 "ifrefocus{front.grab_focus();}",
             ],
@@ -660,6 +804,53 @@ pub(crate) mod display_tests {
         crate::state::uninstall();
     }
 
+    /// With both views shown: the splitter in the middle is nothing to keep,
+    /// and one moved is put back there by the next start.
+    fn the_session_keeps_the_splitter() {
+        let split = || with_state(|st| st.shell.view_split()).expect("the state");
+        let paned = with_state(|st| st.columns.paned.clone()).expect("the state");
+        let width = paned.allocated_width();
+        sync_to_shell();
+        assert_eq!(split(), None, "never moved");
+        paned.set_position(width / 4);
+        pump();
+        sync_to_shell();
+        let share = split().expect("moved");
+        assert!(share.abs_diff(2_500) <= SAME_SPLIT, "{share}");
+        // As a start finds it.
+        paned.set_position(width / 2);
+        with_state(|st| st.columns.centred = false);
+        sync_views();
+        pump();
+        assert!((paned.position() - width / 4).abs() <= 2);
+        assert_eq!(split(), Some(share));
+    }
+
+    /// The View menu's toggles a session had on are on in both views.
+    fn both_views_have_the_saved_settings() {
+        let wrap = || {
+            with_state(|st| {
+                Pane::BOTH.map(|p| st.view(p).expect("a view").send(SCI_GETWRAPMODE, 0, 0))
+            })
+            .expect("the state")
+        };
+        let save = |word_wrap| {
+            with_state(|st| {
+                let mut view = st.shell.saved_view_settings();
+                view.word_wrap = word_wrap;
+                st.shell.set_view_settings(view);
+            });
+            crate::menu::apply_saved_view_settings();
+        };
+        let was = wrap();
+        save(false);
+        assert_eq!(wrap(), [0, 0]);
+        save(true);
+        assert!(wrap().iter().all(|&mode| mode != 0), "{:?}", wrap());
+        save(was[0] != 0);
+        assert_eq!(wrap(), was);
+    }
+
     /// The tab in front shown in both views: what is typed into one is in
     /// the other, a press on either strip goes to that view's, and a close
     /// asks nothing and leaves the other.
@@ -682,6 +873,8 @@ pub(crate) mod display_tests {
             })
             .expect("the state")
         };
+        the_session_keeps_the_splitter();
+        both_views_have_the_saved_settings();
         let before = docs()[0].1;
         type_text(Pane::Second, "typed");
         let now = docs();

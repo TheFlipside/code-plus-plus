@@ -336,7 +336,7 @@ impl ViewWindows {
                 .map(|pane| HWND(state.view(pane).map_or(std::ptr::null_mut(), |v| v.hwnd()))),
             splitter: state.view_splitter_hwnd,
             shown: state.shown_panes(),
-            split: state.view_split,
+            split: view_split(&state.shell),
             strips_hidden: state.tabbar_hidden,
         }
     }
@@ -529,7 +529,7 @@ fn host_may_act() -> bool {
 /// While a view is bound, filled and lexed under the state's borrow, what it
 /// notifies finds no state: each arm would otherwise take it a second time.
 /// `front_moved` refreshes afterwards what those arms would have.
-fn relexing() -> Option<PluginCallGuard> {
+pub(crate) fn relexing() -> Option<PluginCallGuard> {
     (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter)
 }
 
@@ -759,16 +759,27 @@ unsafe fn drag_splitter(hwnd: HWND) -> Option<()> {
         let right = on_screen(windows.views[1])?.right + EDITOR_BORDER_PX;
         let split = split_for(right - left, cursor.x - left);
         let state = state_from_hwnd(main)?;
-        if state.view_split == split {
+        if view_split(&state.shell) == split {
             return Some(());
         }
-        state.view_split = split;
+        state
+            .shell
+            .set_view_split(u32::try_from(split).unwrap_or_default());
         let _redraw = windows
             .views
             .map(|view| crate::ScintillaRedrawGuard::enter(view));
         relayout_now(main);
         Some(())
     }
+}
+
+/// The main view's share of the editor cell ([`columns`]): where the user
+/// left the splitter, in this session or an earlier one.
+fn view_split(shell: &Shell) -> i32 {
+    shell
+        .view_split()
+        .and_then(|share| i32::try_from(share).ok())
+        .unwrap_or(DEFAULT_VIEW_SPLIT)
 }
 
 /// The split that puts the middle of the splitter at `at` in a cell `w`

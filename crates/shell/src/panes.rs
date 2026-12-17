@@ -81,7 +81,7 @@ impl Pane {
 pub(crate) struct Panes {
     /// The tab in front of the view that is not in front, by its id, so
     /// that nothing that moves tabs has to keep an index right.
-    other_front: Option<i32>,
+    pub(crate) other_front: Option<i32>,
     /// The view in front, read only while the tab in front is in both:
     /// otherwise that tab's own view is ([`Shell::front_pane`]). So
     /// [`Shell::set_front`] sets it with the tab. A save that visits tabs
@@ -346,7 +346,11 @@ impl Shell {
     ///
     /// The one place the list is reordered, so that its order, the twins'
     /// places and the index of the tab in front cannot drift apart.
-    fn lay_out(&mut self, strips: &[Vec<usize>; 2], active: Option<(Pane, usize)>) -> Option<Tab> {
+    pub(crate) fn lay_out(
+        &mut self,
+        strips: &[Vec<usize>; 2],
+        active: Option<(Pane, usize)>,
+    ) -> Option<Tab> {
         let mut old: Vec<Option<Tab>> = std::mem::take(&mut self.tabs)
             .into_iter()
             .map(Some)
@@ -550,12 +554,23 @@ impl Shell {
         if self.tabs[idx].is_cloned() {
             return Ok(None);
         }
+        let tab = &self.tabs[idx];
+        let (view, folds) = (tab.view, tab.folds.clone());
+        self.add_twin(idx, view, folds);
+        Ok(scratch)
+    }
+
+    /// Give the tab at `idx`, which is in one view, a place in the other's
+    /// strip too, at its end or behind the pinned ones there if it is
+    /// pinned, standing at `view` with `folds` contracted there.
+    pub(crate) fn add_twin(&mut self, idx: usize, view: ViewPosition, folds: Vec<u64>) {
+        let to = self.tabs[idx].pane.other();
         let end = self.strip(to).len();
         let tab = &mut self.tabs[idx];
         tab.twin = Some(Twin {
             place: end,
-            view: tab.view,
-            folds: tab.folds.clone(),
+            view,
+            folds,
             view_owed: true,
         });
         if tab.pinned {
@@ -563,7 +578,6 @@ impl Shell {
             let slot = slot_behind_pinned_tabs(&strip, end);
             self.move_place(to, end, slot);
         }
-        Ok(scratch)
     }
 
     /// Show the tab in front in the other view too, and go there: Clone to
@@ -697,7 +711,7 @@ impl Shell {
 
     /// Remove the untouched buffer `id`, whose place another tab has taken.
     /// No plugin is told, as in Notepad++.
-    fn drop_scratch<U: UiPlatform>(&mut self, ui: &mut U, id: i32) {
+    pub(crate) fn drop_scratch<U: UiPlatform>(&mut self, ui: &mut U, id: i32) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };

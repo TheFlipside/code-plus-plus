@@ -195,18 +195,20 @@ typedef struct sessionInfo_ {
 
 /* Session ----------------------------------------------------------- */
 
-/* v2: count of files in a session-XML at lParam.
+/* v2: count of files in the Notepad++ session file at lParam: those of
+ *     the main view and of the second, one that was in both counted
+ *     twice, as Notepad++ counts them (measured, 8.9.9.1).
  *     wParam: unused. lParam: TCHAR* path to a session file.
  *     Returns: file count, or 0 on parse failure (or for an empty
- *     session). The session schema is Code++'s `core::session`
- *     format; cross-tool reads of N++'s session.xml schema are
- *     Phase 5 polish. Untitled tabs are excluded — the message
- *     contract is "files," and untitled has no on-disk file. */
+ *     session). A file an earlier Code++ wrote in its own format for
+ *     these messages is still read; that format was the only one until
+ *     Phase 5. */
 #define NPPM_GETNBSESSIONFILES            (NPPMSG + 13)
 /* v2: write file paths from a session-XML into a plugin-allocated
  *     TCHAR** array.
  *     wParam: TCHAR** array of plugin-allocated buffers, each at
- *             least MAX_PATH wide chars.
+ *             least MAX_PATH wide chars. The main view's files come
+ *             first, then the second's.
  *     lParam: TCHAR* path to the session file.
  *     Returns: 1 on success, 0 on bad arguments (a NULL or
  *     negative wParam or lParam among them) / parse failure.
@@ -214,7 +216,8 @@ typedef struct sessionInfo_ {
  *     array. A path too long for MAX_PATH, or not valid Unicode, is
  *     written as an empty string, never cut short. */
 #define NPPM_GETSESSIONFILES              (NPPMSG + 14)
-/* v2: write a session-XML containing the supplied file list.
+/* v2: write a Notepad++ session file containing the supplied file
+ *     list, all in the main view.
  *     wParam: unused.
  *     lParam: pointer to a `sessionInfo` struct (path + count +
  *             TCHAR** array of file paths).
@@ -223,12 +226,14 @@ typedef struct sessionInfo_ {
  *     args or write failure. The host enforces a count cap of
  *     1024 to bound the per-call allocation. */
 #define NPPM_SAVESESSION                  (NPPMSG + 15)
-/* v2: write a session-XML at lParam containing every currently-
- *     open titled buffer. Untitled tabs are excluded.
+/* v2: write a Notepad++ session file at lParam with every file open
+ *     in each view, one in both views in both lists, and with each
+ *     view's caret and the tab in front. Untitled tabs are excluded, as
+ *     in Notepad++. `activeIndex` counts the files written; Notepad++
+ *     counts its untitled tabs too (measured, 8.9.9.1).
  *     wParam: unused. lParam: TCHAR* destination path.
- *     Returns: 1 on success, 0 on I/O failure. Foreign-tool
- *     readers (N++) won't pick the file up until cross-tool
- *     schema support lands as Phase 5 polish. */
+ *     Returns: 1 on success, 0 on I/O failure. Notepad++ returns lParam
+ *     on success. */
 #define NPPM_SAVECURRENTSESSION           (NPPMSG + 16)
 
 /* Multi-view (split-view) — primary / secondary --------------------- */
@@ -505,15 +510,15 @@ typedef struct sessionInfo_ {
  *     Docking.h for those contracts and for how the DMN_*
  *     notifications reach the plugin there. */
 #define NPPM_DMMREGASDCKDLG               (NPPMSG + 33)
-/* v2: open every titled file listed in a session-XML at lParam,
- *     in the order they appear. The recorded active-tab is
- *     honoured implicitly (each open promotes the new tab to
- *     active). `WindowGeometry` and untitled-tab entries are
- *     ignored — those describe the recording tool's state, not
- *     state plugins are asking Code++ to adopt.
+/* v2: open every file of the Notepad++ session file at lParam, each
+ *     in the view it is listed in and with its caret, language and pin,
+ *     and bring the tab in front of each view to the front. As in
+ *     Notepad++ (measured, 8.9.9.1), the tabs already open stay, a file
+ *     that is open stays in its view, and one listed for the second view
+ *     that is open in the main one alone is then in both.
  *     wParam: unused. lParam: TCHAR* session path.
- *     Returns: 1 on a successful parse, 0 on read / parse
- *     failure. */
+ *     Returns: 1 on a successful parse, 0 on read / parse failure, where
+ *     Notepad++ shows a message or answers 1. */
 #define NPPM_LOADSESSION                  (NPPMSG + 34)
 /* v3: bring the dock panel named at lParam to the front of
  *     whatever container it shares (wParam unused). The name is

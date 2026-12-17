@@ -598,7 +598,7 @@ impl HostServices for Bridge<'_> {
         false
     }
 
-    fn save_current_session(&self, path: PathBuf) -> bool {
+    fn save_current_session(&mut self, path: PathBuf) -> bool {
         self.0
             .rec
             .request(format!("save session {}", path.display()));

@@ -1589,36 +1589,32 @@ pub trait HostServices {
     /// is no active buffer.
     fn save_current_as(&mut self, path: PathBuf, as_copy: bool) -> bool;
 
-    /// Open every file listed in the session-XML at `path`, in
-    /// order. Untitled tabs and the saved active-tab index inside
-    /// the session file are honoured exactly as the file-watcher /
-    /// menu-driven session restore would. Drives
+    /// Open every file of the Notepad++ session file at `path`, each in
+    /// the view it is listed in, as File → Load Session does. Drives
     /// [`NPPM_LOADSESSION`]. Returns `true` on a successful parse
     /// (even for an empty session — that's "load nothing"),
     /// `false` on I/O / parse failure.
     fn load_session(&mut self, path: PathBuf) -> bool;
 
-    /// Write the currently-open titled tabs to a session-XML at
-    /// `path`. Untitled tabs are excluded — they have no
-    /// reproducible on-disk path and the foreign-session protocol
-    /// has no slot for them. Drives [`NPPM_SAVECURRENTSESSION`].
+    /// Write the files open in each view to a Notepad++ session file at
+    /// `path`. Untitled tabs are excluded: they have no path to record.
+    /// Drives [`NPPM_SAVECURRENTSESSION`].
     /// Returns `true` on a successful write, `false` on I/O
     /// failure.
-    fn save_current_session(&self, path: PathBuf) -> bool;
+    fn save_current_session(&mut self, path: PathBuf) -> bool;
 
-    /// Write a session-XML at `path` containing the supplied
+    /// Write a Notepad++ session file at `path` containing the supplied
     /// `files`. Used by [`NPPM_SAVESESSION`], where the plugin
     /// supplies the file list rather than the host's current state.
     /// Returns `true` on success, `false` on I/O failure.
     fn save_session_with_files(&self, path: PathBuf, files: Vec<PathBuf>) -> bool;
 
-    /// Read the session-XML at `path` and return its file list.
-    /// `None` when the file can't be read or doesn't parse as
-    /// Code++'s session schema. Drives both
+    /// Read the Notepad++ session file at `path` and return its files, the
+    /// main view's before the second's, one in both views twice. `None`
+    /// when the file can't be read or is no session. Drives both
     /// [`NPPM_GETNBSESSIONFILES`] (count returned) and
     /// [`NPPM_GETSESSIONFILES`] (paths written into the plugin's
-    /// TCHAR** array). Untitled tabs (no on-disk path) are filtered
-    /// out — the message contracts both expect file paths only.
+    /// TCHAR** array).
     fn read_session_file_paths(&self, path: PathBuf) -> Option<Vec<PathBuf>>;
 
     /// `true` when the host supports `NPPM_ALLOCATECMDID` /
@@ -2943,12 +2939,7 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
 
         NPPM_LOADSESSION => {
             // wparam: unused.
-            // lparam: TCHAR* path to a session-XML file.
-            //
-            // The session schema is Code++'s `core::session::Session`
-            // (not Notepad++'s session.xml format). A session file
-            // written by N++ won't load until cross-tool schema
-            // support lands as Phase 5 polish. The path is read whole
+            // lparam: TCHAR* path to a session file, read whole
             // (`plugin_path`).
             // SAFETY: plugin promises lparam is a valid wide path.
             let Some(path) = (unsafe { plugin_path(lparam) }) else {
@@ -2959,10 +2950,8 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
 
         NPPM_SAVECURRENTSESSION => {
             // wparam: unused.
-            // lparam: TCHAR* destination path. Code++ writes its own
-            // session schema; foreign-tool readers (N++) will not
-            // pick the file up until cross-tool schema support
-            // lands. The path is read whole (`plugin_path`).
+            // lparam: TCHAR* destination path, read whole
+            // (`plugin_path`).
             // SAFETY: plugin promises lparam is a valid wide path.
             let Some(path) = (unsafe { plugin_path(lparam) }) else {
                 return Some(0);
@@ -2972,12 +2961,10 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
 
         NPPM_GETNBSESSIONFILES => {
             // wparam: unused.
-            // lparam: TCHAR* path to a session-XML file.
-            // Returns the number of titled files in the session, or
-            // 0 on read / parse failure (or for an empty session).
-            // Untitled tabs are not counted — the message contract
-            // is "files," and untitled has no on-disk file. The path is
-            // read whole (`plugin_path`).
+            // lparam: TCHAR* path to a session file, read whole
+            // (`plugin_path`).
+            // Returns the number of files in the session, or 0 on read /
+            // parse failure (or for an empty session).
             // SAFETY: plugin promises lparam is a valid wide path.
             let Some(path) = (unsafe { plugin_path(lparam) }) else {
                 return Some(0);
@@ -5172,7 +5159,7 @@ mod tests {
             self.record(format!("load_session={}", path.display()));
             true
         }
-        fn save_current_session(&self, path: PathBuf) -> bool {
+        fn save_current_session(&mut self, path: PathBuf) -> bool {
             self.record(format!("save_current_session={}", path.display()));
             true
         }

@@ -3280,7 +3280,9 @@ pub(crate) fn ensure_second_view() -> *mut c_void {
         with_state(|st| st.columns = columns);
     }
     let styled = with_state(|st| {
-        editor.mirror_view_settings(&st.editor());
+        // From the main view, whichever is in front: a session can come back
+        // with the new one there.
+        editor.mirror_view_settings(&st.main_editor);
         let (shell, mut ui) = st.split();
         // The new view alone: styling the main one again would put its
         // whole document through the lexer.
@@ -4636,7 +4638,7 @@ mod sci_relay_guards {
             "prepare_new_document(&editor);",
             "connect_view(ptr,codepp_shell::Pane::Second)",
             "columns.add_second(&cell,&second_sci_view,mtm);",
-            "editor.mirror_view_settings(&st.editor());",
+            "editor.mirror_view_settings(&st.main_editor);",
             "apply_default_style(&mutui,&shell.styles);",
             "shell.apply_vertical_edge(&mutui);",
             "shell.reapply_other_view_lang(&mutui);",

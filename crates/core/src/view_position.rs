@@ -75,17 +75,6 @@ impl ViewPosition {
             x_offset: 0,
         }
     }
-
-    /// The selection's start and end, lower first: the `startPos` and
-    /// `endPos` a Notepad++ session file records.
-    #[must_use]
-    pub const fn selection(&self) -> (u64, u64) {
-        if self.anchor <= self.caret {
-            (self.anchor, self.caret)
-        } else {
-            (self.caret, self.anchor)
-        }
-    }
 }
 
 /// `lines` as a set of contracted fold headers to keep: in order, each
@@ -113,22 +102,6 @@ mod tests {
         assert_eq!(pos.top_subline, 0);
         assert_eq!(pos.x_offset, 0);
         assert_eq!(ViewPosition::default(), ViewPosition::at(0));
-    }
-
-    #[test]
-    fn the_selection_runs_lower_first_whichever_end_the_caret_is() {
-        let forward = ViewPosition {
-            anchor: 3,
-            caret: 9,
-            ..ViewPosition::default()
-        };
-        let backward = ViewPosition {
-            anchor: 9,
-            caret: 3,
-            ..ViewPosition::default()
-        };
-        assert_eq!(forward.selection(), (3, 9));
-        assert_eq!(backward.selection(), (3, 9));
     }
 
     #[test]

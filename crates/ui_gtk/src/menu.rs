@@ -3099,12 +3099,30 @@ pub(crate) fn on_load_session() {
     let Some(path) = choose_open_paths().into_iter().next() else {
         return;
     };
+    let doc = match codepp_shell::read_npp_session(&path) {
+        Ok(doc) => doc,
+        Err(err) => {
+            crate::message_dialog(
+                gtk::MessageType::Error,
+                gtk::ButtonsType::Ok,
+                "Load Session failed",
+                &codepp_shell::sanitize_str_for_display(&err.to_string()),
+            );
+            return;
+        }
+    };
+    if doc.uses_second_view() {
+        // Without it every file goes into the main view.
+        crate::plugin::ensure_second_view();
+    }
+    crate::capture_active_dirty();
     let report = with_state(|st| {
         let pristine = editor_is_pristine(&st.editor());
-        st.shell.load_npp_session(&path, pristine)
+        let (shell, mut ui) = st.split();
+        shell.load_npp_session(&mut ui, doc, pristine, codepp_shell::NetworkPaths::Refused)
     });
     match report {
-        Some(Ok(r)) => {
+        Some(r) => {
             // A session that was *entirely* rejected opened nothing; say
             // so rather than let it vanish silently. (Non-local paths are
             // only rejected on Windows; on Linux this count is always 0.)
@@ -3128,15 +3146,6 @@ pub(crate) fn on_load_session() {
                     "Load Session: entries exceed cap; excess dropped",
                 );
             }
-        }
-        Some(Err(err)) => {
-            crate::message_dialog(
-                gtk::MessageType::Error,
-                gtk::ButtonsType::Ok,
-                "Load Session failed",
-                &codepp_shell::sanitize_str_for_display(&err.to_string()),
-            );
-            return;
         }
         None => return,
     }
@@ -3469,12 +3478,18 @@ fn apply_view_settings(
 /// Safe to run before `restore_session`'s async `OpenFile` loads land: wrap
 /// mode, whitespace, EOL and indent guides are Scintilla *view* properties,
 /// not per-document, so the `SCI_SETDOCPOINTER` rebinds those loads perform
-/// later do not reset them — one application covers every tab. The second view
-/// takes them over as it is made.
+/// later do not reset them — one application covers every tab. A second view
+/// made later takes them over from the main one.
 pub(crate) fn apply_saved_view_settings() {
     with_state(|st| {
-        let view = st.shell.saved_view_settings();
-        apply_view_settings(&st.editor(), view);
+        let saved = st.shell.saved_view_settings();
+        // Both, in a session that comes back with a second one.
+        for view in codepp_shell::Pane::BOTH
+            .into_iter()
+            .filter_map(|p| st.view(p))
+        {
+            apply_view_settings(&view, saved);
+        }
     });
     refresh_view_indicators();
 }

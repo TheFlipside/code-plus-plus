@@ -219,6 +219,83 @@ pub struct Tab {
     /// child each. Read back through [`Self::fold_lines`], which bounds them.
     #[serde(rename = "fold", default, skip_serializing_if = "Vec::is_empty")]
     pub folds: Vec<Fold>,
+    /// `true` for a tab of the second editor view, beside the main one. The
+    /// main view's tabs are written before the second's. Absent in a session
+    /// written before views were recorded, whose tabs were all in the main
+    /// one; a Code++ from before it shows every tab there.
+    #[serde(rename = "@second_view", default, skip_serializing_if = "is_false")]
+    pub second_view: bool,
+    /// The tab's place in the other view, for a tab that was cloned there.
+    #[serde(rename = "clone", default, skip_serializing_if = "Option::is_none")]
+    pub cloned: Option<ClonedTab>,
+}
+
+/// Where a tab that is in both editor views stands in the view that
+/// [`Tab::second_view`] does not name. The buffer itself is recorded once.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClonedTab {
+    /// Its place in that view's tab strip, counted from 0. One past the end
+    /// is read as the end.
+    #[serde(rename = "@place", default)]
+    pub place: usize,
+    /// As [`Tab::cursor`], for that view, and so on below.
+    #[serde(rename = "@cursor", default)]
+    pub cursor: u64,
+    /// [`Tab::anchor`].
+    #[serde(rename = "@anchor", skip_serializing_if = "Option::is_none", default)]
+    pub anchor: Option<u64>,
+    /// [`Tab::top_line`].
+    #[serde(rename = "@top_line", skip_serializing_if = "Option::is_none", default)]
+    pub top_line: Option<u64>,
+    /// [`Tab::top_subline`].
+    #[serde(rename = "@top_subline", default, skip_serializing_if = "is_zero")]
+    pub top_subline: u64,
+    /// [`Tab::x_offset`].
+    #[serde(rename = "@x_offset", default, skip_serializing_if = "is_zero")]
+    pub x_offset: u64,
+    /// [`Tab::folds`].
+    #[serde(rename = "fold", default, skip_serializing_if = "Vec::is_empty")]
+    pub folds: Vec<Fold>,
+}
+
+impl ClonedTab {
+    /// The record of a tab at `place` of the other view's strip, standing at
+    /// `pos` with the fold headers `folds` contracted.
+    #[must_use]
+    pub fn new(place: usize, pos: ViewPosition, folds: &[u64]) -> Self {
+        Self {
+            place,
+            cursor: pos.caret,
+            anchor: anchor_of(pos),
+            top_line: pos.top_line,
+            top_subline: pos.top_subline,
+            x_offset: pos.x_offset,
+            folds: folds.iter().map(|&line| Fold { line }).collect(),
+        }
+    }
+
+    /// Where that view stood in the tab's document, as recorded.
+    #[must_use]
+    pub fn view_position(&self) -> ViewPosition {
+        ViewPosition {
+            anchor: self.anchor.unwrap_or(self.cursor),
+            caret: self.cursor,
+            top_line: self.top_line,
+            top_subline: self.top_subline,
+            x_offset: self.x_offset,
+        }
+    }
+
+    /// As [`Tab::fold_lines`].
+    #[must_use]
+    pub fn fold_lines(&self) -> Vec<u64> {
+        kept_folds(self.folds.iter().map(|f| f.line).collect())
+    }
+}
+
+/// The anchor a record keeps: only of a selection that holds something.
+fn anchor_of(pos: ViewPosition) -> Option<u64> {
+    (pos.anchor != pos.caret).then_some(pos.anchor)
 }
 
 /// An optional small number read from an attribute's text, `None` for
@@ -257,7 +334,7 @@ impl Tab {
     /// the anchor only when something is selected, and the scroll.
     pub fn set_view_position(&mut self, pos: ViewPosition) {
         self.cursor = pos.caret;
-        self.anchor = (pos.anchor != pos.caret).then_some(pos.anchor);
+        self.anchor = anchor_of(pos);
         self.top_line = pos.top_line;
         self.top_subline = pos.top_subline;
         self.x_offset = pos.x_offset;
@@ -568,6 +645,48 @@ pub struct ViewSettings {
     pub show_eol: bool,
 }
 
+/// The whole of the width the two editor views share, in the unit
+/// [`ViewsSession::split`] is written in.
+pub const WHOLE_SPLIT: u32 = 10_000;
+
+/// The two editor views beside their tabs: the `<views>` element, absent
+/// where there is nothing to say, as in every session with one view whose
+/// splitter was never moved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewsSession {
+    /// Whether the second view was the one in front. Says something only for
+    /// a tab in front that is in both; any other is in front in its own.
+    #[serde(rename = "@second_in_front", default, skip_serializing_if = "is_false")]
+    pub second_in_front: bool,
+    /// Index into [`Session::tabs`] of the tab the view not in front showed.
+    #[serde(
+        rename = "@other_active",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub other_active: Option<usize>,
+    /// The main view's share of the width, out of [`WHOLE_SPLIT`], once the
+    /// user has moved the splitter. Read through [`Self::main_share`].
+    #[serde(rename = "@split", skip_serializing_if = "Option::is_none", default)]
+    pub split: Option<u32>,
+}
+
+impl ViewsSession {
+    /// The main view's recorded share of the width, out of [`WHOLE_SPLIT`]:
+    /// `None` for none, and for one that leaves a view no width at all. How
+    /// narrow a view may get is the backend's to say.
+    #[must_use]
+    pub fn main_share(&self) -> Option<u32> {
+        self.split.filter(|s| (1..WHOLE_SPLIT).contains(s))
+    }
+}
+
+/// [`is_default_view`] for [`Session::views`].
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_views(v: &ViewsSession) -> bool {
+    *v == ViewsSession::default()
+}
+
 /// The whole session. The active-tab index is `Option<usize>` rather
 /// than `usize` so an empty session round-trips cleanly (no spurious
 /// `active="0"` when there are no tabs).
@@ -607,7 +726,12 @@ pub struct Session {
     /// default.
     #[serde(rename = "view", default, skip_serializing_if = "is_default_view")]
     pub view: ViewSettings,
-    /// All open tabs, in the order they appear in the tab strip.
+    /// Which of the two editor views was in front, what the other showed,
+    /// and how they shared the width.
+    #[serde(rename = "views", default, skip_serializing_if = "is_default_views")]
+    pub views: ViewsSession,
+    /// All open tabs, in the order they appear in the tab strip, the main
+    /// view's before the second's ([`Tab::second_view`]).
     #[serde(rename = "tab", default)]
     pub tabs: Vec<Tab>,
 }
@@ -819,33 +943,46 @@ impl Session {
     /// Keep at most `budget` contracted folds across every tab, the first
     /// tabs' first, and drop the rest; returns how many were dropped. A tab
     /// over what is left keeps the folds nearest its start, since a tab's
-    /// are recorded in line order. See [`crate::MAX_SESSION_FOLDS`].
+    /// are recorded in line order. A cloned tab's other view counts as a tab
+    /// right after it. See [`crate::MAX_SESSION_FOLDS`].
     pub fn limit_folds(&mut self, budget: usize) -> usize {
         let mut left = budget;
         let mut dropped = 0;
         for tab in &mut self.tabs {
-            let keep = tab.folds.len().min(left);
-            dropped += tab.folds.len() - keep;
-            tab.folds.truncate(keep);
-            left -= keep;
+            let other = tab.cloned.as_mut().map(|clone| &mut clone.folds);
+            for folds in std::iter::once(&mut tab.folds).chain(other) {
+                let keep = folds.len().min(left);
+                dropped += folds.len() - keep;
+                folds.truncate(keep);
+                left -= keep;
+            }
         }
         dropped
+    }
+
+    /// Point everything that names a tab by its index at where `to` says the
+    /// tab is now, or at nothing where it is gone: for whatever leaves out or
+    /// reorders [`Self::tabs`].
+    pub fn follow_tabs(&mut self, to: impl Fn(usize) -> Option<usize>) {
+        self.active = self.active.and_then(&to);
+        self.views.other_active = self.views.other_active.and_then(&to);
     }
 
     /// Take out of the session every path `retire` answers true for, and
     /// return them with what became of each. A tab with a recovery backup is
     /// kept as an untitled buffer named after its file, so its text comes
     /// back; one with none is left out, the file on disk holding what it
-    /// holds; a workspace folder is dropped. [`Self::active`] follows its
-    /// tab, and is `None` when that tab was left out.
+    /// holds; a workspace folder is dropped. [`Self::active`] and the tab
+    /// the other view showed follow their tabs, and are `None` when that tab
+    /// was left out.
     ///
     /// The shell retires a path `session.xml` cannot hold before it saves;
     /// [`Self::clamp`] retires one longer than any file system opens as it
     /// reads.
     pub fn retire_paths(&mut self, retire: impl Fn(&Path) -> bool) -> Vec<(PathBuf, RetiredPath)> {
         let mut retired = Vec::new();
-        let active = self.active.take();
         let tabs = std::mem::take(&mut self.tabs);
+        let mut now = vec![None; tabs.len()];
         for (idx, mut tab) in tabs.into_iter().enumerate() {
             if let Some(path) = tab.path.take_if(|p| retire(p)) {
                 if tab.backup.is_none() {
@@ -859,11 +996,10 @@ impl Session {
                 tab.custom_name = name;
                 retired.push((path, RetiredPath::Untitled));
             }
-            if active == Some(idx) {
-                self.active = Some(self.tabs.len());
-            }
+            now[idx] = Some(self.tabs.len());
             self.tabs.push(tab);
         }
+        self.follow_tabs(|idx| now.get(idx).copied().flatten());
         if let Some(workspace) = &mut self.workspace {
             if let Some(root) = workspace.root.take_if(|r| retire(r)) {
                 retired.push((root, RetiredPath::Workspace));
@@ -1148,6 +1284,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![
                 Tab {
                     path: Some(PathBuf::from(r"C:\users\alice\hello.txt")),
@@ -1261,6 +1398,131 @@ mod tests {
         assert_eq!(folds.last(), Some(&(crate::MAX_KEPT_FOLDS as u64 - 1)));
     }
 
+    /// The two views round-trip: which one a tab is in, a cloned tab's place
+    /// and position in the other, the tab each shows and the splitter. A
+    /// session with one view writes none of it.
+    #[test]
+    fn the_two_views_round_trip() {
+        let (_dir, path) = temp_session_path();
+        let there = ViewPosition {
+            anchor: 5,
+            caret: 9,
+            top_line: Some(3),
+            top_subline: 1,
+            x_offset: 2,
+        };
+        let mut cloned = Tab {
+            path: Some(PathBuf::from("/a.txt")),
+            cursor: 20,
+            cloned: Some(ClonedTab::new(1, there, &[4, 8])),
+            ..Tab::default()
+        };
+        cloned.set_fold_lines(&[6]);
+        let second = Tab {
+            path: Some(PathBuf::from("/b.md")),
+            second_view: true,
+            ..Tab::default()
+        };
+        let session = Session {
+            active: Some(0),
+            views: ViewsSession {
+                second_in_front: true,
+                other_active: Some(0),
+                split: Some(3_000),
+            },
+            tabs: vec![cloned, second],
+            ..Session::default()
+        };
+        session.save_to_xml(&path).unwrap();
+        let read = read_file(&path).unwrap();
+        assert_eq!(read, session);
+        let clone = read.tabs[0].cloned.as_ref().unwrap();
+        assert_eq!(clone.view_position(), there);
+        assert_eq!(clone.fold_lines(), [4, 8]);
+        assert_eq!(read.tabs[0].view_position(), ViewPosition::at(20));
+        assert_eq!(read.tabs[0].fold_lines(), [6]);
+
+        let one = Session {
+            active: Some(0),
+            tabs: vec![Tab::default()],
+            ..Session::default()
+        };
+        one.save_to_xml(&path).unwrap();
+        let xml = std::fs::read_to_string(&path).unwrap();
+        for absent in ["<views", "second_view", "<clone"] {
+            assert!(!xml.contains(absent), "{absent} in {xml}");
+        }
+        assert_eq!(read_file(&path).unwrap(), one);
+    }
+
+    /// A clone that says nothing is at the start of everything, and a share
+    /// that would leave a view no width is none.
+    #[test]
+    fn hand_edited_views_are_read_as_far_as_they_go() {
+        let xml = r#"<session active="0"><views split="10000" other_active="7"/>
+            <tab path="/a"><clone/></tab></session>"#;
+        let read = Session::read_from(xml.as_bytes()).unwrap();
+        let clone = read.tabs[0].cloned.as_ref().unwrap();
+        assert_eq!(
+            (clone.place, clone.view_position()),
+            (0, ViewPosition::at(0))
+        );
+        assert!(clone.fold_lines().is_empty());
+        assert_eq!(read.views.main_share(), None);
+        let share = |split| {
+            let views = ViewsSession {
+                split,
+                ..ViewsSession::default()
+            };
+            views.main_share()
+        };
+        assert_eq!(
+            [None, Some(0), Some(1), Some(9_999), Some(u32::MAX)].map(share),
+            [None, None, Some(1), Some(9_999), None]
+        );
+    }
+
+    /// The tab the other view showed follows its tab as the one in front
+    /// does, and a cloned tab's folds count towards the session's.
+    #[test]
+    fn the_other_view_follows_what_a_session_drops() {
+        let tab = |path: &str| Tab {
+            path: Some(PathBuf::from(path)),
+            ..Tab::default()
+        };
+        let mut session = Session {
+            active: Some(2),
+            views: ViewsSession {
+                other_active: Some(1),
+                ..ViewsSession::default()
+            },
+            tabs: vec![tab("/gone"), tab("/b"), tab("/c")],
+            ..Session::default()
+        };
+        session.retire_paths(|p| p == Path::new("/gone"));
+        assert_eq!(
+            (session.active, session.views.other_active),
+            (Some(1), Some(0))
+        );
+        session.retire_paths(|p| p == Path::new("/b"));
+        assert_eq!(
+            (session.active, session.views.other_active),
+            (Some(0), None)
+        );
+
+        session.tabs[0].set_fold_lines(&[1, 2]);
+        session.tabs[0].cloned = Some(ClonedTab::new(0, ViewPosition::at(0), &[3, 4, 5]));
+        session.tabs.push(tab("/d"));
+        session.tabs[1].set_fold_lines(&[6]);
+        assert_eq!(session.limit_folds(4), 2);
+        assert_eq!(session.tabs[0].fold_lines(), [1, 2]);
+        assert_eq!(
+            session.tabs[0].cloned.as_ref().unwrap().fold_lines(),
+            [3, 4]
+        );
+        assert!(session.tabs[1].fold_lines().is_empty());
+    }
+
     /// The folds a session records are bounded across its tabs: the first
     /// tabs keep theirs, a tab over what is left keeps the ones nearest its
     /// start, and the tabs after keep none.
@@ -1309,6 +1571,8 @@ mod tests {
                     .map(|l| crate::MAX_FOLD_LINE - l)
                     .collect();
                 tab.set_fold_lines(&lines);
+                tab.second_view = true;
+                tab.cloned = Some(ClonedTab::new(usize::MAX, tab.view_position(), &lines));
                 tab
             })
             .collect();
@@ -1324,7 +1588,10 @@ mod tests {
             .unwrap()
             .tabs
             .iter()
-            .map(|t| t.fold_lines().len())
+            .map(|t| {
+                let clone = t.cloned.as_ref().map_or(0, |c| c.fold_lines().len());
+                t.fold_lines().len() + clone
+            })
             .sum();
         assert_eq!(folds, crate::MAX_SESSION_FOLDS);
     }
@@ -1373,6 +1640,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![Tab {
                 path: Some(PathBuf::from("legacy.txt")),
                 cursor: 0,
@@ -1439,6 +1707,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![Tab {
                 path: None,
                 cursor: 17,
@@ -1473,6 +1742,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![
                 Tab {
                     path: Some(PathBuf::from("/tmp/a.txt")),
@@ -1536,6 +1806,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![Tab {
                 path: None,
                 cursor: 0,
@@ -1572,6 +1843,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![Tab {
                 path: Some(PathBuf::from("notes.txt")),
                 cursor: 0,
@@ -1680,6 +1952,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![Tab {
                 path: Some(PathBuf::from("pinned.txt")),
                 cursor: 42,
@@ -1755,6 +2028,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![Tab {
                 path: Some(PathBuf::from("plain.txt")),
                 cursor: 0,
@@ -1885,6 +2159,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![],
         };
         session.save_to_xml(&path).unwrap();
@@ -1909,6 +2184,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![],
         };
         session.save_to_xml(&path).unwrap();
@@ -1968,6 +2244,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![],
         };
         session.save_to_xml(&path).unwrap();
@@ -1995,6 +2272,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![],
         };
         session.save_to_xml(&path).unwrap();
@@ -2029,6 +2307,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![],
         };
         session.save_to_xml(&path).unwrap();
@@ -2060,6 +2339,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![],
         };
         session.save_to_xml(&path).unwrap();
@@ -2103,6 +2383,7 @@ mod tests {
 
             dock: None,
             view: ViewSettings::default(),
+            views: ViewsSession::default(),
             tabs: vec![],
         };
         session.save_to_xml(&path).unwrap();
@@ -2538,6 +2819,7 @@ mod tests {
         let at = |n: usize| "a".repeat(n);
         let session = Session {
             active: Some(3),
+            views: ViewsSession::default(),
             tabs: vec![
                 // 0: untitled, a backup one unit past the cap: dropped.
                 Tab {

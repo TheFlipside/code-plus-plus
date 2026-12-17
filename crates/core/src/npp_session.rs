@@ -27,9 +27,14 @@
 //! so a user pointing Code++ at an N++ session that carries extra
 //! attributes (the map* dozen, `tabColourId`, `RTL`, …) parses cleanly
 //! and only the attributes we care about (`filename`, `lang`,
-//! `firstVisibleLine`, `startPos`, `tabPinned`) contribute to the
+//! `firstVisibleLine`, `startPos`, `endPos`, `tabPinned`) contribute to the
 //! reconstructed [`NppFile`]. Unknown attributes on the wire are
 //! ignored by quick-xml at parse time.
+//!
+//! The two lists are Notepad++'s two editor views, each in its strip's
+//! order. A file cloned to the other view is in both, each time with that
+//! view's caret (measured, 8.9.9.1). A plugin's session messages
+//! (`NPPM_LOADSESSION` and its siblings) use this format too.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -55,23 +60,18 @@ pub struct NppFile {
     /// to resolve back to a Code++ `LangType`.
     #[serde(rename = "@lang", default)]
     pub lang: String,
-    /// First display line visible in the editor when the session
-    /// was saved. Not consumed by the current load path (which only
-    /// restores the caret via `apply_load_result`'s `SCI_GOTOPOS`
-    /// call) — kept for round-trip fidelity with the on-disk N++
-    /// shape, and so a future Load Session that also drives
-    /// `SCI_SETFIRSTVISIBLELINE` has the value already parsed.
+    /// The document line at the top of the view when the session was saved.
     #[serde(rename = "@firstVisibleLine", default)]
     pub first_visible_line: u32,
-    /// Selection anchor / caret byte position at save time. Used
-    /// to restore the caret via `SCI_GOTOPOS` on load.
+    /// The selection's anchor, in bytes: past [`Self::end_pos`] for a
+    /// selection made backwards (measured, 8.9.9.1).
     #[serde(rename = "@startPos", default)]
     pub start_pos: u64,
-    /// Selection tail. Same as `start_pos` when no selection is
-    /// active. Not consumed by the current load path (which only
-    /// restores the caret), kept for round-trip fidelity.
-    #[serde(rename = "@endPos", default)]
-    pub end_pos: u64,
+    /// The caret, the same as [`Self::start_pos`] when nothing was
+    /// selected. `None` in a file that does not say: the caret is then at
+    /// the anchor.
+    #[serde(rename = "@endPos", default, skip_serializing_if = "Option::is_none")]
+    pub end_pos: Option<u64>,
     /// N++-shape "yes"/"no" flag for the tab pin state. Round-trips
     /// via [`YesNo`] so parsing / emitting stays symmetric.
     #[serde(rename = "@tabPinned", default)]
@@ -95,9 +95,8 @@ fn default_encoding() -> i32 {
 }
 
 /// `<mainView>` or `<subView>` — a container of `<File>` entries plus
-/// the tab index that was active in that view. Code++ only uses one
-/// view today; `sub_view` on [`NppSession`] is written as an empty
-/// element for N++ shape compatibility.
+/// the tab index that was active in that view. A view with no files is
+/// written as an empty element, as Notepad++ writes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NppView {
     /// Zero-based index into `files` of the active tab in this view.
@@ -111,15 +110,13 @@ pub struct NppView {
 /// `<Session>` — the payload N++ writes inside `<NotepadPlus>`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NppSession {
-    /// `0` = main view active, `1` = sub view active. Code++ only
-    /// uses the main view, so on save this is always `0`.
+    /// `0` = main view active, `1` = sub view active.
     #[serde(rename = "@activeView", default)]
     pub active_view: u8,
     #[serde(rename = "mainView")]
     pub main_view: NppView,
-    /// Sub view. Optional on parse (older / minimal files elide
-    /// it). Emitted as `<subView activeIndex="0"/>` for N++ shape
-    /// compatibility.
+    /// The second view. Optional on parse (older / minimal files elide
+    /// it).
     #[serde(rename = "subView", default, skip_serializing_if = "Option::is_none")]
     pub sub_view: Option<NppView>,
 }
@@ -219,6 +216,49 @@ impl From<std::io::Error> for NppSessionError {
 }
 
 impl NppSessionDoc {
+    /// A session that names `files` and nothing else about them, in the
+    /// main view.
+    #[must_use]
+    pub fn of_files(files: impl IntoIterator<Item = PathBuf>) -> Self {
+        let files = files
+            .into_iter()
+            .map(|filename| NppFile {
+                filename,
+                encoding: default_encoding(),
+                end_pos: Some(0),
+                ..NppFile::default()
+            })
+            .collect();
+        Self {
+            session: NppSession {
+                main_view: NppView {
+                    files,
+                    ..NppView::default()
+                },
+                sub_view: Some(NppView::default()),
+                ..NppSession::default()
+            },
+        }
+    }
+
+    /// The files the session names, the main view's before the second's. One
+    /// that was in both is there twice, as Notepad++ counts it (measured,
+    /// 8.9.9.1). An entry with no file name is none.
+    pub fn files(&self) -> impl Iterator<Item = &NppFile> {
+        let second = self.session.sub_view.iter().flat_map(|v| &v.files);
+        let all = self.session.main_view.files.iter().chain(second);
+        all.filter(|f| !f.filename.as_os_str().is_empty())
+    }
+
+    /// Whether the session has a file in the second view.
+    #[must_use]
+    pub fn uses_second_view(&self) -> bool {
+        self.session
+            .sub_view
+            .as_ref()
+            .is_some_and(|v| !v.files.is_empty())
+    }
+
     /// Read an N++ session XML document from `reader`, which holds the
     /// session file the user picked. Opening that file is the caller's.
     /// The shell opens it with `codepp_platform::open_regular_file`,
@@ -406,7 +446,7 @@ mod tests {
             lang: "Rust".into(),
             first_visible_line: 12,
             start_pos: 100,
-            end_pos: 100,
+            end_pos: Some(100),
             tab_pinned: YesNo::No,
             encoding: -1,
             user_read_only: YesNo::No,
