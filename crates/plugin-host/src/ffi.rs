@@ -261,8 +261,9 @@ pub struct ToolbarIconsWithDarkMode {
 
 /// Mirror of Notepad++'s `CommunicationInfo` struct used by
 /// `NPPM_MSGTOPLUGIN` for inter-plugin messaging. The source
-/// plugin populates this and passes a pointer to it in `lParam`;
-/// the host forwards it to the target plugin's `messageProc`.
+/// plugin fills this and passes a pointer to it in `lParam`; the
+/// target plugin's `messageProc` gets the same pointer as its
+/// `lParam`.
 ///
 /// Layout matches the upstream C struct verbatim:
 ///   `long internalMsg; const TCHAR* srcModuleName; void* info;`
@@ -272,22 +273,16 @@ pub struct ToolbarIconsWithDarkMode {
 /// size differs across architectures (12 bytes on x86, 24 bytes on
 /// x64 due to alignment padding after the 4-byte `internal_msg`).
 ///
-/// The host doesn't dereference `src_module_name` or `info` — they
-/// are forwarded verbatim through the target plugin's `messageProc`
-/// in the `wParam` slot. Only `internal_msg` is read host-side, to
-/// pick the message number the target's `messageProc` receives.
+/// The host reads none of it: the target does.
 #[repr(C)]
 pub struct CommunicationInfo {
-    /// Custom message code the source plugin chose for this
-    /// communication. The host calls
-    /// `target.messageProc(internal_msg, wparam = info_ptr, 0)`.
+    /// Custom message code the source plugin chose, which the target
+    /// reads; its `messageProc` is called with `NPPM_MSGTOPLUGIN`.
     pub internal_msg: i32,
-    /// Wide-char name of the source plugin. Forwarded to the
-    /// target plugin via the `info_ptr` (which points at this
-    /// struct) — the host does not dereference it.
+    /// Wide-char name of the source plugin, by convention its file
+    /// name.
     pub src_module_name: *const u16,
-    /// Opaque payload pointer the source plugin chose. Same
-    /// "host doesn't dereference" rule applies.
+    /// Opaque payload pointer the source plugin chose.
     pub info: *mut c_void,
 }
 

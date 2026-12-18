@@ -5177,10 +5177,11 @@ unsafe fn save_announced(
 /// unwind included.
 ///
 /// The dispatch holds the window's state, split, for the whole of it, and
-/// some messages run plugin code from inside it: `NPPM_MSGTOPLUGIN` runs
-/// the target's `messageProc`, and a message that moves a plugin's window
-/// runs that window's procedure. No `PluginCallGuard` is armed there, so
-/// that such code can still query the host. A save sent from it would be
+/// some messages run plugin code from inside it: a message that moves a
+/// plugin's window runs that window's procedure. (`NPPM_MSGTOPLUGIN` is
+/// relayed before the dispatch, with no state held, and is relayed to
+/// nobody when it is sent from inside one.) No `PluginCallGuard` is armed
+/// there, so that such code can still query the host. A save sent from it would be
 /// made, announced to every plugin and written, with the outer dispatch's
 /// state still borrowed. So no save is made from there: [`save_announced`]
 /// answers as it does where the state is out of reach, whichever command
@@ -29415,6 +29416,26 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // whatever the id.
                     plugin_command::run_menu_command(hwnd, message.id());
                     LRESULT(1)
+                } else if let Some(message) =
+                    codepp_plugin_host::plugin_relay(m, wparam.0, lparam.0)
+                {
+                    // An inter-plugin message is relayed here too, so the
+                    // target runs with no borrow of the state held and its
+                    // own messages to the host are answered, as in
+                    // Notepad++. Sent from inside a dispatch, which holds
+                    // the state, it is relayed to nobody.
+                    let target = if NppmDispatchUnderWay::active() {
+                        None
+                    } else {
+                        message.target_module().and_then(|module| {
+                            state_from_hwnd(hwnd)
+                                .and_then(|s| s.shell.plugin_message_target_by_module(module))
+                        })
+                    };
+                    // The borrow that found the target has ended: that is
+                    // `deliver`'s contract, and `plugin_relay`'s is the
+                    // plugin's message as it sent it.
+                    LRESULT(message.deliver(target))
                 } else if let Some(state) = state_from_hwnd(hwnd) {
                     // Snapshot the active tab before dispatch so
                     // we can detect plugin-driven flips
@@ -34252,10 +34273,15 @@ mod drain_freeze_guards {
                  LRESULT(answer_plugin_save(hwnd,message.save()))}\
                  elseifletSome(message)=codepp_plugin_host::plugin_command(m,wparam.0,lparam.0){\
                  plugin_command::run_menu_command(hwnd,message.id());LRESULT(1)}\
+                 elseifletSome(message)=codepp_plugin_host::plugin_relay(m,wparam.0,lparam.0){\
+                 lettarget=ifNppmDispatchUnderWay::active(){None}else{\
+                 message.target_module().and_then(|module|{state_from_hwnd(hwnd)\
+                 .and_then(|s|s.shell.plugin_message_target_by_module(module))})};\
+                 LRESULT(message.deliver(target))}\
                  elseifletSome(state)=state_from_hwnd(hwnd){"
             ),
-            "the NPPM arm no longer asks for a plugin's save, then its menu command, before it \
-             takes the state"
+            "the NPPM arm no longer asks for a plugin's save, then its menu command, then its \
+             inter-plugin message, before it takes the state"
         );
         let body: String = code_only(&fn_body(production_src(), "answer_plugin_save"))
             .split_whitespace()

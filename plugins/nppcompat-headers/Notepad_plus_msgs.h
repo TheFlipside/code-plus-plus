@@ -577,11 +577,7 @@ typedef struct sessionInfo_ {
  *     still on the stack, as in Notepad++. A plugin that saves from
  *     those handlers needs a guard of its own there; the host stops
  *     announcing eight saves deep, and refuses a buffer's 17th save
- *     from inside one delivery of notifications (FALSE).
- *     Sent from a messageProc while another plugin's NPPM_MSGTOPLUGIN
- *     is being answered, this and the three other save messages
- *     answer FALSE and save nothing: save once that message has
- *     returned. */
+ *     from inside one delivery of notifications (FALSE). */
 #define NPPM_SAVECURRENTFILE              (NPPMSG + 38)
 /* v2: save every buffer that has a file, in tab order, before the
  *     message returns. Each is announced as NPPM_SAVECURRENTFILE's is,
@@ -690,30 +686,43 @@ typedef struct toolbarIcons_ {
  *     directory of MAX_PATH TCHARs or more, and left an empty
  *     string when it refused a write. */
 #define NPPM_GETPLUGINSCONFIGDIR          (NPPMSG + 46)
-/* v3: forward an inter-plugin message to a named target.
- *     wParam: TCHAR* target plugin name (the value the target's
- *             getName() returned).
- *     lParam: pointer to a `CommunicationInfo` struct (path
- *             defined below). The host reads `internal_msg` and
- *             calls `target.messageProc(internal_msg, info_ptr, 0)`,
- *             returning the LRESULT verbatim.
- *     Returns: target's messageProc return value, or 0 if the
- *             target plugin is not loaded / name doesn't match. */
+/* v3: send another plugin a message.
+ *     wParam: TCHAR* the target's file name, "NppExec.dll": compared
+ *             exactly, its case included.
+ *     lParam: pointer to a `CommunicationInfo` struct (defined below).
+ *     The target's messageProc is called with NPPM_MSGTOPLUGIN and
+ *     both arguments as they came; it reads the struct.
+ *     Returns: 1 when a loaded plugin has that file name, whatever its
+ *             messageProc answered, and 0 when none has, or lParam is
+ *             NULL. As in Notepad++ (measured, 8.9.9.1). It also
+ *             reaches nobody, and answers 0, when it is sent from where
+ *             the host's state is out of reach: from inside another
+ *             NPPM message's handling, or a call the host makes into
+ *             a plugin with its state held, as Code++ on Windows
+ *             holds it across the shutdown notifications. A plugin
+ *             Code++ has not loaded yet, which it loads when first
+ *             needed, is not found; Notepad++ loads every plugin at
+ *             startup. The target's own messages to the host, from
+ *             inside its messageProc, are answered as they are in
+ *             Notepad++. Relays inside one another stop 8 deep: the
+ *             ninth answers 0 and reaches nobody, where Notepad++
+ *             recurses until the stack runs out. Until Phase 5 Code++
+ *             found the target by its getName() value and called its
+ *             messageProc with internalMsg. */
 #define NPPM_MSGTOPLUGIN                  (NPPMSG + 47)
 
 /*
  * Plugin-to-plugin messaging payload. Used by NPPM_MSGTOPLUGIN.
- * The source plugin populates the three fields and passes a
- * pointer to this struct in lParam; the host reads only
- * `internalMsg` and forwards the struct pointer to the target's
- * messageProc as wParam. Layout matches Notepad++'s upstream
- * `CommunicationInfo` verbatim.
+ * The source plugin fills the three fields and passes a pointer to
+ * this struct in lParam; the host reads none of it, and the target's
+ * messageProc gets the pointer as its lParam. Layout matches
+ * Notepad++'s upstream `CommunicationInfo` verbatim.
  */
 #ifndef NPP_COMMUNICATION_INFO_DEFINED
 #define NPP_COMMUNICATION_INFO_DEFINED
 typedef struct CommunicationInfo_ {
     long         internalMsg;     /* custom message code chosen by sender */
-    const TCHAR* srcModuleName;   /* sender's getName() value */
+    const TCHAR* srcModuleName;   /* the sender's file name, by convention */
     void*        info;            /* sender-defined opaque payload */
 } CommunicationInfo;
 #endif
@@ -876,9 +885,9 @@ typedef struct CommunicationInfo_ {
  *     it. So it is for a reload, and for NPPM_LOADSESSION. Not for one
  *     that takes longer than ten seconds to read, or the ninth opened
  *     from inside the notifications of the one before, or asked for from
- *     where the host may not change the document in the view (inside
- *     NPPM_MSGTOPLUGIN, or a notification of the document's own such as
- *     SCN_MODIFIED): it then lands after the message. */
+ *     where the host may not change the document in the view (inside a
+ *     notification of the document's own such as SCN_MODIFIED): it then
+ *     lands after the message. */
 #define NPPM_DOOPEN                       (NPPMSG + 77)
 /* v2: save the active buffer to a new path.
  *     wParam: BOOL — TRUE writes a copy without re-pointing the

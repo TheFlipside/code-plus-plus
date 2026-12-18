@@ -1976,9 +1976,14 @@ mod gesture_delivery_guard {
                 "{ifletSome(message)=unsafe{codepp_plugin_host::plugin_save(msg,wparam,lparam)}{\
                   returncrate::menu::answer_plugin_save(message.save());}\
                   ifletSome(message)=codepp_plugin_host::plugin_command(msg,wparam,lparam){\
-                  returncrate::command::answer(message.id());}letrouted=with_state(|st|{"
+                  returncrate::command::answer(message.id());}\
+                  ifletSome(message)=unsafe{codepp_plugin_host::plugin_relay(msg,wparam,lparam)}{\
+                  lettarget=message.target_module().and_then(|module|{\
+                  with_state(|st|st.shell.plugin_message_target_by_module(module)).flatten()});\
+                  returnunsafe{message.deliver(target)};}letrouted=with_state(|st|{"
             ),
-            "`dispatch_nppm` no longer asks for a plugin's save, then its menu command, before it takes the state"
+            "`dispatch_nppm` no longer asks for a plugin's save, then its menu command, then its \
+             inter-plugin message, before it takes the state"
         );
         // And the opens it asked for are finished before it is answered,
         // with no borrow held, where a drain would do anything.

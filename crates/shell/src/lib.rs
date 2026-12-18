@@ -4418,6 +4418,36 @@ impl Shell {
         notify_all(&self.plugins, &notification, npp_hwnd);
     }
 
+    /// The `messageProc` of the loaded plugin whose file name is exactly
+    /// `module` (`NppExec.dll`, its case included): the target of an
+    /// `NPPM_MSGTOPLUGIN` naming it, found as Notepad++ finds it.
+    /// Discovery keeps one plugin to a name, so there is at most one. A
+    /// plugin not loaded yet is not found, where Notepad++, which loads
+    /// every plugin at startup, has none such.
+    ///
+    /// A backend asks this under a borrow of its state and relays the
+    /// message once the borrow has ended
+    /// ([`codepp_plugin_host::PluginRelayMessage::deliver`]), so the
+    /// target's own messages to the host are answered.
+    #[must_use]
+    pub fn plugin_message_target_by_module(
+        &self,
+        module: &str,
+    ) -> Option<codepp_plugin_host::PluginMessageProc> {
+        let target = self
+            .plugins
+            .iter()
+            .position(|p| p.is_loaded() && p.filename() == module)
+            .and_then(|idx| self.plugins.message_target(idx));
+        if target.is_none() {
+            tracing::trace!(
+                target = module,
+                "NPPM_MSGTOPLUGIN: no loaded plugin of that file name"
+            );
+        }
+        target
+    }
+
     /// Snapshot the loaded plugins' `beNotified` entry points so the UI
     /// can deliver notifications **after** dropping its `Shell` borrow.
     ///
@@ -13334,48 +13364,18 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
 
     fn forward_plugin_message(
         &mut self,
-        target_name: &str,
-        internal_msg: i32,
-        info_ptr: usize,
-    ) -> isize {
-        // Look up the target plugin by name. `name()` returns the
-        // cached `getName()` value, which is the wire-format name
-        // plugins use to identify each other (the value that
-        // appears in the Plugins menu). An unloaded or panicked
-        // plugin returns `None` here and the lookup misses — the
-        // upstream contract says "0 when target isn't loaded."
-        let Some(target) = self
-            .shell
-            .plugins
-            .iter()
-            .position(|p| p.name.as_deref() == Some(target_name))
-            .and_then(|idx| self.shell.plugins.message_target(idx))
-        else {
-            tracing::trace!(
-                target = target_name,
-                msg = internal_msg,
-                "NPPM_MSGTOPLUGIN: target plugin not found",
-            );
-            return 0;
+        target_module: &str,
+        wparam: usize,
+        lparam: isize,
+    ) -> bool {
+        let Some(target) = self.shell.plugin_message_target_by_module(target_module) else {
+            return false;
         };
-        // SAFETY: `target` is the loaded plugin's exported
-        // `messageProc`, and `send` runs it marked as the target — as
-        // itself, not as the plugin that sent it the message. The plugin
-        // contract is to read `info_ptr` as a `CommunicationInfo*`; the
-        // dispatcher null-checked it before calling here, and the plugin
-        // that sent it keeps it live for the length of its
-        // `SendMessage`. Nothing here contains a panic in the target: it
-        // cannot unwind out of its `extern "C"` entry point, and aborts
-        // there — see `PluginMessageProc::send`.
-        //
-        // The `i32 -> u32` cast preserves the bit pattern. A plugin
-        // sending a negative `long` for `internal_msg` (legal upstream)
-        // sees the same `0xFFFF_FFFF`-style value the equivalent N++
-        // relay produces — N++'s call site
-        // `target->messageProc(info->internalMsg, …)` applies the same
-        // implicit cast since the `messageProc` signature's first
-        // parameter is `UINT`.
-        unsafe { target.send(internal_msg as u32, info_ptr, 0) }
+        // SAFETY: the sender keeps `wparam` and `lparam` live for its
+        // `SendMessage`. Only a host that hands the message to the
+        // dispatcher reaches this; Code++'s backends relay it before the
+        // dispatch takes their state (`plugin_relay`).
+        unsafe { codepp_plugin_host::relay_to(target, wparam, lparam) }
     }
 
     fn save_all_files(&mut self) {
@@ -18910,35 +18910,40 @@ mod tests {
         );
     }
 
-    /// `NPPM_MSGTOPLUGIN` runs the target's `messageProc` marked as the
-    /// target rather than as the plugin that sent the message, so a dock
-    /// panel the target registers from it is its own. The mark lives in
-    /// `PluginMessageProc::send`, whose fields are private precisely so
-    /// that it is the only way to reach a plugin's `messageProc` (tested
-    /// in `codepp_plugin_host::caller`); what is left to pin here is that
-    /// the forwarder goes through it rather than the raw function
-    /// pointer. A source check, because a `messageProc` that reports its
-    /// caller needs a plugin built for it.
+    /// `NPPM_MSGTOPLUGIN` reaches the plugin Notepad++ reaches: the loaded
+    /// one whose file name is exactly the one given. And the forwarder
+    /// relays through `codepp_plugin_host::relay_to`, which runs the
+    /// target marked as itself and bounds the depth (both tested in
+    /// `codepp_plugin_host::dispatch`), rather than the raw function
+    /// pointer. A source check, because a `messageProc` that reports what
+    /// it was sent needs a plugin built for it.
     #[test]
     fn an_inter_plugin_message_runs_as_its_target() {
-        // LF only, because the end of the body is found by `"\n    }\n"`.
-        // `.gitattributes` checks `*.rs` out as LF, but a working copy
-        // checked out before the rule arrived keeps its CRLF files until
-        // they change.
-        let src = include_str!("lib.rs").replace("\r\n", "\n");
-        let body = &src[src
-            .find("    fn forward_plugin_message(")
-            .expect("forward_plugin_message")..];
-        let body = &body[..body
-            .find("\n    }\n")
-            .expect("end of forward_plugin_message")];
+        let src: String = include_str!("lib.rs").split_whitespace().collect();
+        let body_of = |name: &str| {
+            let at = src.find(name).unwrap_or_else(|| panic!("{name}"));
+            let rest = &src[at..];
+            rest[..rest
+                .find("}fn")
+                .or_else(|| rest.find("}pubfn"))
+                .unwrap_or(rest.len())]
+                .to_owned()
+        };
+        let lookup = body_of("pubfnplugin_message_target_by_module(&self,module:&str)");
         assert!(
-            body.contains(".message_target(idx)") && body.contains("target.send("),
-            "the target's messageProc no longer runs through the marking wrapper"
+            lookup.contains(".position(|p|p.is_loaded()&&p.filename()==module)")
+                && lookup.contains(".and_then(|idx|self.plugins.message_target(idx))"),
+            "the target is no longer the loaded plugin of exactly that file name"
+        );
+        let forward = body_of("fnforward_plugin_message(&mutself,");
+        assert!(
+            forward.contains("self.shell.plugin_message_target_by_module(target_module)")
+                && forward.contains("codepp_plugin_host::relay_to(target,wparam,lparam)"),
+            "the forwarder no longer relays through the bounded, marking relay"
         );
         assert!(
-            !body.contains("message_proc_fn("),
-            "the forwarder reaches for the raw messageProc, which runs unmarked"
+            !forward.contains(".send(") && !forward.contains("message_proc_fn("),
+            "the forwarder calls the target's messageProc itself"
         );
     }
 

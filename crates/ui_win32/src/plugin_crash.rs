@@ -6,9 +6,9 @@
 //! window's procedure once the window is free ([`show_pending`]). Where
 //! the plugin was called, the host can be inside a notification of
 //! Scintilla's document, or inside an `NPPM_*` dispatch that holds the
-//! window's state (`NPPM_MSGTOPLUGIN` runs the target's `messageProc`
-//! so). A box's message loop there would dispatch messages that take
-//! the state a second time.
+//! window's state (a dispatch that moves a plugin's window runs its
+//! procedure so). A box's message loop there would dispatch messages
+//! that take the state a second time.
 //!
 //! One box at a time: a crash while one is waiting or up is only
 //! logged, so that a plugin that crashes on every paint cannot stack one

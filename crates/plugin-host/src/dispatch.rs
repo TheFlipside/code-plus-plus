@@ -1695,32 +1695,18 @@ pub trait HostServices {
     /// approximately `[-10, 20]` (Scintilla's documented bounds).
     fn editor_zoom_level(&self) -> i32;
 
-    /// Forward an inter-plugin message (`NPPM_MSGTOPLUGIN`) to
-    /// the target plugin named `target_name`. The host calls
-    /// `target.messageProc(internal_msg, info_ptr, 0)` and
-    /// returns the LRESULT. Returns 0 if the target plugin is not
-    /// loaded (or the name does not match any known plugin) — the
-    /// upstream contract.
+    /// Relay an inter-plugin message (`NPPM_MSGTOPLUGIN`) to the loaded
+    /// plugin whose file name is exactly `target_module` (`NppExec.dll`,
+    /// its case included), as Notepad++ relays it: the target's
+    /// `messageProc(NPPM_MSGTOPLUGIN, wparam, lparam)`, with the two
+    /// arguments the sender passed, the name and its `CommunicationInfo`.
+    /// `true` when there was such a plugin, whatever its `messageProc`
+    /// answered; `false` when there was none.
     ///
-    /// `internal_msg` is the value the source plugin set on
-    /// `CommunicationInfo.internal_msg` (`long` upstream → `i32`
-    /// in the LLP64 ABI). Kept signed in the trait so the
-    /// `i32 → u32` cast that hands the value to the FFI
-    /// `messageProc(UINT, WPARAM, LPARAM)` happens at exactly one
-    /// site (the impl). A plugin using a negative `long` for the
-    /// message code sees the same bit pattern it would in N++ —
-    /// both hosts perform the same implicit signed-to-unsigned
-    /// cast at the messageProc call.
-    ///
-    /// `info_ptr` is the verbatim `CommunicationInfo` pointer the
-    /// source plugin supplied; the host does not dereference it
-    /// past reading `internal_msg`.
-    fn forward_plugin_message(
-        &mut self,
-        target_name: &str,
-        internal_msg: i32,
-        info_ptr: usize,
-    ) -> isize;
+    /// The host reads nothing through `lparam`: the target reads the
+    /// struct, which the sender keeps live for its `SendMessage`.
+    fn forward_plugin_message(&mut self, target_module: &str, wparam: usize, lparam: isize)
+        -> bool;
 
     /// Default foreground colour of the active editor. Drives
     /// [`NPPM_GETEDITORDEFAULTFOREGROUNDCOLOR`]. Returns Win32
@@ -2112,8 +2098,8 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
     // The last NPPM_GETFULLPATHFROMBUFFERID probe on this thread holds
     // for this message only. The next message finds the probe this one
     // leaves when it ends, which is none unless this one is a probe, so a
-    // probe sent from plugin code this message runs (a target's
-    // messageProc under NPPM_MSGTOPLUGIN, say) does not outlive it.
+    // probe sent from plugin code this message runs (a moved plugin
+    // window's procedure, say) does not outlive it.
     let full_path_probe = FULL_PATH_PROBE.take();
     let mut next_probe = NextProbe(None);
 
@@ -2628,49 +2614,36 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         }
 
         NPPM_MSGTOPLUGIN => {
-            // wparam: TCHAR* target plugin name (the one that
-            //         appears in the Plugins menu — the value the
-            //         target's `getName()` returned).
-            // lparam: pointer to a `CommunicationInfo` struct.
-            // Returns: the target plugin's `messageProc` return
-            // value, or 0 when the target isn't loaded / name
-            // doesn't match — the upstream contract.
+            // For a host that hands the message here. Code++'s backends
+            // relay it before the dispatch takes their state
+            // (`plugin_relay`), so the target's own messages are answered.
             //
-            // The host reads only `internal_msg` from the struct
-            // (to pick the message number the target's messageProc
-            // receives); `src_module_name` and `info` are
-            // forwarded verbatim through the wParam pointer slot.
-            // Reject the obvious-bug pointers up front: NULL on
-            // either arg, and a negative `lparam` (which casts to a
-            // high-address kernel-mode pointer on x64 Windows
-            // reserves bit 47+ for the kernel). A buggy source
-            // plugin sending a negative struct address would
-            // otherwise pass the null check, and the target's
-            // `messageProc` would deref into kernel space and
-            // SEGV. N++ inherits the same crash mode; the explicit
-            // guard turns it into a clean reject.
-            if wparam == 0 || lparam <= 0 {
+            // wparam: the target plugin's file name, `NppExec.dll`.
+            // lparam: a `CommunicationInfo*`, which the target reads.
+            // Relayed as Notepad++ relays it (measured, 8.9.9.1): the
+            // target is the plugin whose file name is exactly the one
+            // given, its case included, and its `messageProc` gets
+            // `NPPM_MSGTOPLUGIN` with both arguments as they came. The
+            // answer is TRUE when there was such a plugin, whatever its
+            // `messageProc` answered, and FALSE otherwise; a NULL
+            // `lparam` is relayed to nobody. Until Phase 5 Code++ found
+            // the target by its menu name and handed its `messageProc`
+            // `internalMsg`, so no plugin written for Notepad++ reached
+            // another.
+            //
+            // A negative `lparam` is a kernel-mode pointer on x64, which
+            // the target would read; refused, as a NULL one is.
+            if lparam <= 0 {
                 return Some(0);
             }
-            // SAFETY: plugin promises `wparam` is a valid wide
-            // null-terminated string and `lparam` is a valid
-            // CommunicationInfo it owns for the duration of the
-            // call. The MAX_PATH_TCHARS bound on
-            // `wide_ptr_to_string` keeps a missing terminator
-            // from running off into arbitrary memory.
-            let target_name = unsafe { wide_ptr_to_string(wparam as *const u16) };
-            if target_name.is_empty() {
+            // SAFETY: the plugin's contract: `wparam` names a
+            // NUL-terminated wide string. Read whole, so a name cut short
+            // cannot match another plugin's; NULL, a kernel-range pointer
+            // and the empty name are refused.
+            let Some(target) = (unsafe { plugin_string(wparam.cast_signed()) }) else {
                 return Some(0);
-            }
-            let info = lparam as *const crate::ffi::CommunicationInfo;
-            // SAFETY: `info` is the plugin's struct; we read only
-            // the `internal_msg` field, which is the first 4 bytes
-            // (`i32` per the upstream `long` ABI). `addr_of!` +
-            // `read_unaligned` is the explicit form that handles
-            // a packed plugin allocation safely.
-            let internal_msg =
-                unsafe { core::ptr::read_unaligned(core::ptr::addr_of!((*info).internal_msg)) };
-            services.forward_plugin_message(&target_name, internal_msg, lparam as usize)
+            };
+            isize::from(services.forward_plugin_message(&target, wparam, lparam))
         }
 
         NPPM_MENUCOMMAND => {
@@ -4419,6 +4392,160 @@ pub fn plugin_command(msg: u32, wparam: usize, lparam: isize) -> Option<PluginCo
     }
 }
 
+/// The most `NPPM_MSGTOPLUGIN` relays inside one another on a thread.
+///
+/// Two plugins that answer each other's message with one of their own
+/// would otherwise recurse until the stack ran out, which ends the
+/// process, as it does in Notepad++, where nothing bounds it (read from
+/// its source).
+pub const MAX_RELAY_DEPTH: usize = 8;
+
+thread_local! {
+    /// The relays under way on this thread ([`PluginRelayMessage::deliver`]).
+    static RELAY_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The inter-plugin message `(msg, wparam, lparam)` is, when it is
+/// `NPPM_MSGTOPLUGIN`: one a host relays itself, before [`dispatch_nppm`]
+/// and outside the borrow of its state that a dispatch holds.
+///
+/// The target's `messageProc` runs inside the relay, and a plugin
+/// written for Notepad++ answers it by sending the host messages of its
+/// own; inside a dispatch, those would find the host's state borrowed.
+/// So a host asks this first and, for `Some`, finds the target by
+/// [`PluginRelayMessage::target_module`] under a borrow that has ended
+/// by the time it calls [`PluginRelayMessage::deliver`]. Handed to
+/// [`dispatch_nppm`] instead, the message still reaches
+/// [`HostServices::forward_plugin_message`].
+///
+/// `None` for every other message.
+///
+/// # Safety
+///
+/// As for [`dispatch_nppm`]: `wparam` is the plugin's pointer for the
+/// message `msg`.
+#[must_use]
+pub unsafe fn plugin_relay(msg: u32, wparam: usize, lparam: isize) -> Option<PluginRelayMessage> {
+    if msg != NPPM_MSGTOPLUGIN {
+        return None;
+    }
+    // As `dispatch_nppm` does for the messages it is handed: the probe
+    // before this message does not hold through it.
+    FULL_PATH_PROBE.set(None);
+    // A NULL or negative `lparam` names no struct the target could read,
+    // and is relayed to nobody, as `dispatch_nppm` refuses it.
+    let target = if lparam <= 0 {
+        None
+    } else {
+        // SAFETY: the caller's contract: `wparam` names a NUL-terminated
+        // wide string, read whole.
+        unsafe { plugin_string(wparam.cast_signed()) }
+    };
+    Some(PluginRelayMessage {
+        target,
+        wparam,
+        lparam,
+        _ends_the_probe: NextProbe(None),
+    })
+}
+
+/// A plugin's `NPPM_MSGTOPLUGIN` while its host relays it
+/// ([`plugin_relay`]).
+///
+/// It ends the `NPPM_GETFULLPATHFROMBUFFERID` probe on its thread as
+/// every NPPM message does, for the reason [`PluginSaveMessage`] gives:
+/// once as it arrives, and again when this is dropped, since the target
+/// is plugin code.
+#[must_use = "relay it with deliver"]
+pub struct PluginRelayMessage {
+    target: Option<String>,
+    wparam: usize,
+    lparam: isize,
+    _ends_the_probe: NextProbe,
+}
+
+impl PluginRelayMessage {
+    /// The file name of the plugin the message is for, to be compared
+    /// exactly with each loaded plugin's: `None` when it names none, or
+    /// carries no struct to relay.
+    #[must_use]
+    pub fn target_module(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
+    /// Relay the message to `target`, the loaded plugin the host found
+    /// by [`Self::target_module`], and answer it as Notepad++ does
+    /// (measured, 8.9.9.1): 1 when it was relayed, whatever the target's
+    /// `messageProc` answered, and 0 when there was no target. Past
+    /// [`MAX_RELAY_DEPTH`] relays inside one another on the thread it is
+    /// not relayed, and answers 0.
+    ///
+    /// # Safety
+    ///
+    /// The host holds no borrow of its state that the target's messages
+    /// would take again; the sender keeps both arguments live for its
+    /// `SendMessage`, which is the plugins' contract with each other.
+    ///
+    /// `target` is what the host found for [`Self::target_module`], and
+    /// `None` when it found nothing, or could not look, its state being
+    /// out of reach where the message was sent; the message then reaches
+    /// nobody, with a line in the log.
+    #[must_use = "the answer to the plugin's message"]
+    pub unsafe fn deliver(&self, target: Option<crate::PluginMessageProc>) -> isize {
+        match (target, &self.target) {
+            // SAFETY: the caller's contract.
+            (Some(target), Some(_)) => {
+                isize::from(unsafe { relay_to(target, self.wparam, self.lparam) })
+            }
+            (None, Some(module)) => {
+                // Debug-escaped: the name is the plugin's.
+                tracing::debug!(
+                    target = ?module,
+                    "NPPM_MSGTOPLUGIN reached nobody: no such plugin loaded, or the host's \
+                     state out of reach where it was sent",
+                );
+                0
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// Call `target`'s `messageProc` with `NPPM_MSGTOPLUGIN` and the sender's
+/// two arguments, as Notepad++ relays the message, unless
+/// [`MAX_RELAY_DEPTH`] relays are already under way inside one another on
+/// this thread. `true` when it was called; the target's own answer is not
+/// passed on, as Notepad++ answers TRUE whatever it is.
+///
+/// Every relay goes through here, [`PluginRelayMessage::deliver`] and a
+/// host's [`HostServices::forward_plugin_message`] alike, so one depth
+/// bounds them all.
+///
+/// # Safety
+///
+/// The sender keeps both arguments live for its `SendMessage`, which is
+/// the plugins' contract with each other; and the caller holds no borrow
+/// of its state that the target's messages would take again.
+#[must_use = "whether the target was called"]
+pub unsafe fn relay_to(target: crate::PluginMessageProc, wparam: usize, lparam: isize) -> bool {
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            RELAY_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    if RELAY_DEPTH.with(Cell::get) >= MAX_RELAY_DEPTH {
+        tracing::warn!("NPPM_MSGTOPLUGIN not relayed: {MAX_RELAY_DEPTH} relays inside one another");
+        return false;
+    }
+    RELAY_DEPTH.with(|d| d.set(d.get() + 1));
+    let _depth = Depth;
+    // SAFETY: the caller's contract; `send` runs the target marked as
+    // itself, behind the crash guard.
+    let _ = unsafe { target.send(NPPM_MSGTOPLUGIN, wparam, lparam) };
+    true
+}
+
 /// A plugin's command message while its host carries the command out: the
 /// id it asks for ([`plugin_command`]).
 ///
@@ -4724,10 +4851,8 @@ mod tests {
         /// Scintilla zoom range is approximately `[-10, 20]`;
         /// tests pin specific values.
         zoom_level: i32,
-        /// LRESULT the mock returns from `forward_plugin_message`.
-        /// Defaults to 0 (the "target plugin not found" sentinel),
-        /// matching the upstream contract.
-        forward_plugin_return: isize,
+        /// Whether `forward_plugin_message` finds its target.
+        forward_plugin_found: bool,
         /// Run inside `forward_plugin_message`, as the target plugin's
         /// `messageProc` runs inside `NPPM_MSGTOPLUGIN`, with the mock to
         /// send messages of its own through.
@@ -5266,17 +5391,17 @@ mod tests {
         }
         fn forward_plugin_message(
             &mut self,
-            target_name: &str,
-            internal_msg: i32,
-            info_ptr: usize,
-        ) -> isize {
+            target_module: &str,
+            wparam: usize,
+            lparam: isize,
+        ) -> bool {
             self.record(format!(
-                "forward_plugin_message[name={target_name},msg={internal_msg},info=0x{info_ptr:x}]"
+                "forward_plugin_message[module={target_module},wparam=0x{wparam:x},lparam=0x{lparam:x}]"
             ));
             if let Some(hook) = self.forward_hook {
                 hook(self);
             }
-            self.forward_plugin_return
+            self.forward_plugin_found
         }
         fn editor_default_fg_color(&self) -> i32 {
             self.editor_default_fg_color
@@ -6173,7 +6298,7 @@ mod tests {
         let long = "z".repeat(1000);
         let mut s = MockServices {
             buffer_paths: vec![(7, PathBuf::from(&long))],
-            forward_plugin_return: 1,
+            forward_plugin_found: true,
             forward_hook: Some(|s| {
                 let r = unsafe { dispatch_nppm(s, NPPM_GETFULLPATHFROMBUFFERID, 7, 0) };
                 assert_eq!(r, Some(1000), "the target's probe");
@@ -6218,7 +6343,7 @@ mod tests {
         let long = "z".repeat(1000);
         let mut s = MockServices {
             buffer_paths: vec![(7, PathBuf::from(&long))],
-            forward_plugin_return: 1,
+            forward_plugin_found: true,
             forward_hook: Some(|s| {
                 // Room past `MAX_PATH` for the whole path, so a host that
                 // handed over the probe shows it by writing here.
@@ -10955,29 +11080,130 @@ mod tests {
 
     // --- NPPM_MSGTOPLUGIN ---
 
+    /// Relayed as Notepad++ relays it (measured, 8.9.9.1): the target's
+    /// file name and both arguments as they came, answered TRUE when
+    /// there was such a plugin, whatever its `messageProc` answered, and
+    /// FALSE when there was none.
     #[test]
-    fn msgtoplugin_routes_name_and_internal_msg() {
+    fn msgtoplugin_relays_both_arguments_to_the_named_module() {
         use crate::ffi::CommunicationInfo;
-        let mut s = MockServices {
-            forward_plugin_return: 42,
-            ..Default::default()
-        };
-        let target = make_wide("My Plugin");
-        let mut src = make_wide("source plugin");
+        let target = make_wide("NppExec.dll");
+        let mut src = make_wide("Source.dll");
         let info = CommunicationInfo {
             internal_msg: 1234,
             src_module_name: src.as_mut_ptr(),
             info: core::ptr::null_mut(),
         };
-        let info_ptr = &raw const info as isize;
-        let r =
-            unsafe { dispatch_nppm(&mut s, NPPM_MSGTOPLUGIN, target.as_ptr() as usize, info_ptr) };
-        assert_eq!(r, Some(42));
-        // Mock recorded the forward call with the right args.
-        assert_eq!(s.calls().len(), 1);
-        let call = &s.calls()[0];
-        assert!(call.contains("name=My Plugin"));
-        assert!(call.contains("msg=1234"));
+        let wparam = target.as_ptr() as usize;
+        let lparam = &raw const info as isize;
+        let mut s = MockServices {
+            forward_plugin_found: true,
+            ..Default::default()
+        };
+        let r = unsafe { dispatch_nppm(&mut s, NPPM_MSGTOPLUGIN, wparam, lparam) };
+        assert_eq!(r, Some(1));
+        assert_eq!(
+            s.calls(),
+            [format!(
+                "forward_plugin_message[module=NppExec.dll,wparam=0x{wparam:x},lparam=0x{lparam:x}]"
+            )]
+        );
+        let mut s = MockServices::default();
+        let r = unsafe { dispatch_nppm(&mut s, NPPM_MSGTOPLUGIN, wparam, lparam) };
+        assert_eq!(r, Some(0), "no such plugin");
+        assert_eq!(s.calls().len(), 1, "asked, and not found");
+    }
+
+    /// A host's own relay ([`plugin_relay`]): delivered and answered 1
+    /// whatever the target answered, 0 with no target or no struct, and a
+    /// target that answers each relay with another is stopped
+    /// [`MAX_RELAY_DEPTH`] deep, the innermost answered 0.
+    #[test]
+    fn a_relay_is_answered_as_notepad_plus_plus_answers_and_bounded() {
+        use crate::ffi::CommunicationInfo;
+        thread_local! {
+            static CALLS: Cell<usize> = const { Cell::new(0) };
+            static ANSWERS: std::cell::RefCell<Vec<isize>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        extern "C" fn target(msg: u32, wparam: usize, lparam: isize) -> isize {
+            assert_eq!(msg, NPPM_MSGTOPLUGIN);
+            assert_eq!(crate::calling_plugin(), Some(3), "run marked as the target");
+            CALLS.with(|c| c.set(c.get() + 1));
+            // SAFETY: the test's own name and struct, passed on as they came.
+            let again = unsafe { plugin_relay(msg, wparam, lparam) }.expect("a relay");
+            let answer = unsafe {
+                again.deliver(Some(crate::PluginMessageProc {
+                    owner: 3,
+                    func: target,
+                }))
+            };
+            ANSWERS.with(|a| a.borrow_mut().push(answer));
+            0
+        }
+        let name = make_wide("Target.dll");
+        let mut src = make_wide("Source.dll");
+        let info = CommunicationInfo {
+            internal_msg: 1,
+            src_module_name: src.as_mut_ptr(),
+            info: core::ptr::null_mut(),
+        };
+        let lparam = &raw const info as isize;
+        // SAFETY: a live name and struct.
+        let relay = unsafe { plugin_relay(NPPM_MSGTOPLUGIN, name.as_ptr() as usize, lparam) }
+            .expect("NPPM_MSGTOPLUGIN is relayed by its host");
+        assert_eq!(relay.target_module(), Some("Target.dll"));
+        // SAFETY: as above; no state is borrowed in a test.
+        assert_eq!(unsafe { relay.deliver(None) }, 0, "no such plugin");
+        let target_proc = crate::PluginMessageProc {
+            owner: 3,
+            func: target,
+        };
+        // SAFETY: as above.
+        assert_eq!(unsafe { relay.deliver(Some(target_proc)) }, 1);
+        assert_eq!(CALLS.with(Cell::get), MAX_RELAY_DEPTH);
+        let answers = ANSWERS.with(std::cell::RefCell::take);
+        assert_eq!(answers.len(), MAX_RELAY_DEPTH);
+        assert_eq!(answers[0], 0, "the innermost is refused");
+        assert!(answers[1..].iter().all(|&a| a == 1), "{answers:?}");
+        // The depth is given back as each relay returns: the next one goes
+        // as deep again.
+        CALLS.with(|c| c.set(0));
+        // SAFETY: as above.
+        assert_eq!(unsafe { relay.deliver(Some(target_proc)) }, 1);
+        assert_eq!(
+            CALLS.with(Cell::get),
+            MAX_RELAY_DEPTH,
+            "the depth was given back"
+        );
+        ANSWERS.with(std::cell::RefCell::take);
+        // Nothing is relayed without a struct, and other messages are not
+        // the relay's.
+        // SAFETY: as above.
+        let bare = unsafe { plugin_relay(NPPM_MSGTOPLUGIN, name.as_ptr() as usize, 0) }
+            .expect("still the relay's");
+        assert_eq!(bare.target_module(), None);
+        assert_eq!(unsafe { bare.deliver(Some(target_proc)) }, 0);
+        assert_eq!(CALLS.with(Cell::get), MAX_RELAY_DEPTH, "not delivered");
+        // SAFETY: as above.
+        assert!(unsafe { plugin_relay(NPPM_MENUCOMMAND, 0, 0) }.is_none());
+    }
+
+    /// A kernel-range name pointer is refused before anything reads it.
+    #[test]
+    fn msgtoplugin_negative_wparam_returns_zero() {
+        let mut s = MockServices::default();
+        let dummy_info = make_wide("ignored");
+        let r = unsafe {
+            dispatch_nppm(
+                &mut s,
+                NPPM_MSGTOPLUGIN,
+                usize::MAX - 7,
+                dummy_info.as_ptr() as isize,
+            )
+        };
+        assert_eq!(r, Some(0));
+        assert!(s.calls().is_empty());
     }
 
     #[test]
@@ -10999,9 +11225,8 @@ mod tests {
 
     #[test]
     fn msgtoplugin_empty_name_returns_zero() {
-        // A legitimate empty wide string (just the NUL terminator)
-        // is rejected the same way an out-of-band name would be —
-        // the dispatcher treats `"" == empty` as "no target named".
+        // The empty name names no plugin, and is not asked about, as
+        // Notepad++ answers it (measured).
         let mut s = MockServices::default();
         let empty = make_wide("");
         let dummy_info = make_wide("ignored");
@@ -11033,11 +11258,9 @@ mod tests {
 
     #[test]
     fn msgtoplugin_bad_surrogate_name_returns_zero() {
-        // A lone high surrogate without its low pair is rejected by
-        // `wide_ptr_to_string`'s U+FFFD-substitution check (it
-        // refuses to silently turn a malformed name into a
-        // different valid string). The dispatcher then sees an
-        // empty decoded name and rejects.
+        // A lone high surrogate without its low pair is a name that
+        // does not decode, refused rather than turned into another
+        // name that could match a plugin.
         let mut s = MockServices::default();
         let bad: Vec<u16> = vec![0xD800, 0]; // lone high surrogate, NUL-terminated
         let dummy_info = make_wide("ignored");

@@ -421,6 +421,20 @@ fn dispatch_nppm(msg: u32, wparam: usize, lparam: isize) -> isize {
     if let Some(message) = codepp_plugin_host::plugin_command(msg, wparam, lparam) {
         return crate::command::answer(message.id());
     }
+    // An inter-plugin message is relayed here too, so the target runs with
+    // no borrow of the state held and its own messages to the host are
+    // answered, as in Notepad++. Sent from inside a borrow, the target is
+    // not found, and it is relayed to nobody.
+    //
+    // SAFETY: the plugin's message as it sent it, which is
+    // `plugin_relay`'s contract.
+    if let Some(message) = unsafe { codepp_plugin_host::plugin_relay(msg, wparam, lparam) } {
+        let target = message.target_module().and_then(|module| {
+            with_state(|st| st.shell.plugin_message_target_by_module(module)).flatten()
+        });
+        // SAFETY: the borrow that found the target has ended.
+        return unsafe { message.deliver(target) };
+    }
     let routed = with_state(|st| {
         let handles = HostHandles {
             npp_hwnd: npp_sentinel(),

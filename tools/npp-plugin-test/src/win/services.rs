@@ -683,33 +683,26 @@ impl HostServices for Bridge<'_> {
 
     fn forward_plugin_message(
         &mut self,
-        target_name: &str,
-        internal_msg: i32,
-        info_ptr: usize,
-    ) -> isize {
+        target_module: &str,
+        wparam: usize,
+        lparam: isize,
+    ) -> bool {
         let Some(target) = self
             .0
             .host
             .iter()
-            .position(|p| p.is_loaded() && p.display_label() == target_name)
+            .position(|p| p.is_loaded() && p.filename() == target_module)
             .and_then(|idx| self.0.host.message_target(idx))
         else {
             self.0
                 .rec
-                .request(format!("message to absent plugin {target_name:?}"));
-            return 0;
+                .request(format!("message to absent plugin {target_module:?}"));
+            return false;
         };
-        // SAFETY: as in the editor's own bridge: `target` is a loaded
-        // plugin's `messageProc`, run marked as that plugin, and the
-        // dispatcher null-checked `info_ptr`, which the sending plugin
-        // keeps live for its `SendMessage`. The bit-preserving cast is
-        // the `UINT` Notepad++ passes. A message the target sends back
-        // from inside finds the harness borrowed and is declined, as it
-        // is in the editor.
-        #[allow(clippy::cast_sign_loss)]
-        unsafe {
-            target.send(internal_msg as u32, info_ptr, 0)
-        }
+        // SAFETY: the sender keeps both arguments live for its
+        // `SendMessage`. A message the target sends back from inside finds
+        // the harness borrowed and is declined, as it is on GTK and macOS.
+        unsafe { codepp_plugin_host::relay_to(target, wparam, lparam) }
     }
 
     fn editor_default_fg_color(&self) -> i32 {
