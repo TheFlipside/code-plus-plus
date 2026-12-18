@@ -285,6 +285,26 @@ __declspec(dllexport) void         beNotified(SCNotification *notification);
 __declspec(dllexport) LRESULT      messageProc(UINT message, WPARAM wParam, LPARAM lParam);
 __declspec(dllexport) BOOL         isUnicode(void);
 
+/*
+ * Lexers. A plugin that also exports Lexilla's GetLexerCount offers
+ * lexers, and must then export GetLexerName and CreateLexer too, or it
+ * is refused (both hosts). They are read after getFuncsArray(): each
+ * name, once, is a language numbered from L_EXTERNAL in the order taken,
+ * as many as the Language menu has rows for (IDM_LANG_EXTERNAL to
+ * IDM_LANG_EXTERNAL_LIMIT, in menuCmdID.h), and CreateLexer is called
+ * for a new lexer each time a buffer is given the language. Its colours,
+ * keywords and file extensions come from <module name>.xml in the
+ * plugins' configuration folder (NPPM_GETPLUGINSCONFIGDIR), in
+ * Notepad++'s own <Languages> and <LexerStyles> shapes; Notepad++
+ * refuses a plugin whose file is missing, where Code++ takes its lexers
+ * with no colours of their own. Code++ loads plugins lazily, so a file a
+ * lexer claims shows plain until its plugin has loaded, and is given the
+ * lexer once the plugin has heard NPPN_READY. The three functions are
+ * declared in Lexilla.h, with LEXILLA_CALL (__stdcall on 32-bit
+ * Windows). A plugin that does not offer lexers must not export them:
+ * a static Lexilla linked into it would.
+ */
+
 #ifdef __cplusplus
 }
 #endif

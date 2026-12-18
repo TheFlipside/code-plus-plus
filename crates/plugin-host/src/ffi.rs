@@ -191,6 +191,22 @@ pub type MessageProcFn = unsafe extern "C" fn(u32, usize, isize) -> isize;
 /// `isUnicode() -> BOOL`. Win32 `BOOL` is a 4-byte int.
 pub type IsUnicodeFn = unsafe extern "C" fn() -> i32;
 
+// --- Lexilla's entry points, which a plugin that offers lexers exports --
+//
+// As Lexilla declares them (`Lexilla.h`): `__stdcall` on Windows, which
+// on x64 is the C convention, and the C convention elsewhere.
+
+/// `int GetLexerCount(void)`: how many lexers the plugin offers.
+pub type GetLexerCountFn = unsafe extern "system" fn() -> i32;
+
+/// `void GetLexerName(unsigned int index, char *name, int buflength)`:
+/// the name of lexer `index`, written NUL-terminated into `name`.
+pub type GetLexerNameFn = unsafe extern "system" fn(u32, *mut core::ffi::c_char, i32);
+
+/// `ILexer5 *CreateLexer(const char *name)`: a new lexer of that name,
+/// which Scintilla takes over with `SCI_SETILEXER`; NULL for none.
+pub type CreateLexerFn = unsafe extern "system" fn(*const core::ffi::c_char) -> *mut c_void;
+
 /// The host's message-routing callback, installed into a plugin on
 /// non-Windows via its `codepp_plugin_set_dispatch` export so the
 /// plugin's `SendMessage(handle, msg, w, l)` reaches the host (the SDK

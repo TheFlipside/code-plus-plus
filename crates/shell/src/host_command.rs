@@ -435,6 +435,15 @@ fn ranged_command(id: i32) -> Option<HostCommand> {
     if let Some(n) = nth(IDM_FILE_OPEN_POWERSHELL + 1, RECENT_FILES) {
         return Some(H::OpenRecentFile(n));
     }
+    // A lexer a plugin supplies, `L_EXTERNAL + n`: chosen as any other
+    // language is, and refused while no plugin has given that lexer.
+    if let Some(n) = nth(
+        IDM_LANG_EXTERNAL,
+        IDM_LANG_EXTERNAL_LIMIT - IDM_LANG_EXTERNAL + 1,
+    ) {
+        let n = i32::try_from(n).ok()?;
+        return Some(H::SetLanguage(LangType(lang::L_EXTERNAL.as_npp_id() + n)));
+    }
     if let Some(n) = nth(IDM_LANG_USER + 1, IDM_LANG_USER_LIMIT - IDM_LANG_USER - 1) {
         return Some(H::SetUserLanguage(n));
     }
@@ -689,6 +698,11 @@ mod tests {
             (45_012, H::SetEncoding(Encoding::Utf16BeBom)),
             (45_013, H::SetEncoding(Encoding::Utf16LeBom)),
             (46_001, H::StyleConfigurator),
+            (46_165, H::SetLanguage(lang::L_EXTERNAL)),
+            (
+                46_179,
+                H::SetLanguage(LangType(lang::L_EXTERNAL.as_npp_id() + 14)),
+            ),
             (46_181, H::SetUserLanguage(0)),
             (46_209, H::SetUserLanguage(28)),
             (46_250, H::DefineLanguage),
@@ -728,6 +742,8 @@ mod tests {
             // Language; past the last row of one; word completion; past the last recent file.
             45_004,
             45_009,
+            // Either side of the plugin lexers' commands.
+            46_164,
             46_180,
             46_210,
             50_001,

@@ -9266,6 +9266,10 @@ pub fn lang_theme(lang: LangType) -> Option<&'static LangTheme> {
 /// own container-lexer path *before* calling this; a UDL id has no
 /// Lexilla lexer and would land in the plain-text fallback.
 pub fn apply_lang_theme(editor: &EditorHandle, lang: LangType, palette: &Palette) {
+    // A plugin's lexer, numbered from `L_EXTERNAL`.
+    if crate::external::apply(editor, lang, palette) {
+        return;
+    }
     let Some(name) = lang.lexer_name() else {
         editor.clear_lexer();
         apply_default_styles(editor, palette);

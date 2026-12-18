@@ -42,11 +42,18 @@
 #include <vector>
 #include <initializer_list>
 
+// Not exported. Upstream's Lexilla.cxx exports these, being a DLL of its
+// own; linked statically, an export makes every module this archive is
+// linked into export them, and that is not only the editor: Code++'s own
+// plugins reach this archive through `codepp-plugin-sdk`, and a plugin
+// DLL that exports `GetLexerCount` is, to Notepad++ and to Code++, a
+// plugin that offers lexers, which Notepad++ then refuses for want of a
+// lexer XML file. The export also made the linker keep every lexer in
+// each such plugin. Code++ calls these through its static link only.
+#define EXPORT_FUNCTION
 #if defined(_WIN32)
-#define EXPORT_FUNCTION __declspec(dllexport)
 #define CALLING_CONVENTION __stdcall
 #else
-#define EXPORT_FUNCTION __attribute__((visibility("default")))
 #define CALLING_CONVENTION
 #endif
 
@@ -261,16 +268,14 @@ EXPORT_FUNCTION int CALLING_CONVENTION GetLexerCount() {
 }
 
 EXPORT_FUNCTION void CALLING_CONVENTION GetLexerName(unsigned int index, char *name, int buflength) {
-    // `buflength` is `int` per the public ABI in Lexilla.h. A loaded
-    // plugin (the only mover of this entry point — exported symbols
-    // are visible to plugin DLLs that resolve them by name from the
-    // host module) calling this with a non-positive `buflength`
-    // would, after the documented `static_cast<size_t>(buflength)`
-    // promotion, produce a huge size_t and let an unbounded `strcpy`
-    // run. Upstream `vendor/lexilla/src/Lexilla.cxx` mirrors this
-    // signed-int parameter and inherits the same edge case; we
-    // close it explicitly here because the shim's `EXPORT_FUNCTION`
-    // makes the symbol cross-module-callable.
+    // `buflength` is `int` per the public ABI in Lexilla.h. A caller
+    // passing a non-positive `buflength` would, after the documented
+    // `static_cast<size_t>(buflength)` promotion, produce a huge size_t
+    // and let an unbounded `strcpy` run. Upstream
+    // `vendor/lexilla/src/Lexilla.cxx` mirrors this signed-int parameter
+    // and inherits the same edge case. Nothing outside Code++'s own link
+    // can call this one, since the shim exports nothing (see
+    // `EXPORT_FUNCTION` above), and the check stays all the same.
     if (buflength <= 0 || name == nullptr) {
         return;
     }

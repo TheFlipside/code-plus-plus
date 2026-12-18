@@ -172,6 +172,7 @@ define_class!(
                 } else if is_window_menu(menu) {
                     rebuild_window_menu(menu, self);
                 } else if is_language_menu(menu) {
+                    add_plugin_lexer_rows(menu, self);
                     rebuild_udl_rows(menu, self);
                     // After the rebuild, so a UDL row added just now can
                     // carry the mark on the pass that created it.
@@ -1812,6 +1813,77 @@ fn rebuild_udl_rows(menu: &NSMenu, actions: &Actions) {
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     for (lang_id, name) in rows {
         add_language(menu, &name, lang_id, actions, mtm);
+    }
+}
+
+/// Give the Language menu a row for each lexer a plugin has given that
+/// has none yet, tagged with its language number, `L_EXTERNAL` and up,
+/// where Notepad++ puts it: into the letter submenu of its first letter
+/// when there is one, else among the top-level rows in alphabetical order,
+/// before the separator above "User-Defined language". Names compare
+/// regardless of ASCII case. A top-level row moves where
+/// [`rebuild_udl_rows`] starts, which [`LANGUAGE_MENU_FIXED_ITEMS`]
+/// follows.
+fn add_plugin_lexer_rows(menu: &NSMenu, actions: &Actions) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if LANGUAGE_MENU_FIXED_ITEMS.with(std::cell::Cell::get) == 0 {
+        return;
+    }
+    for (lang, name) in codepp_editor::external::available() {
+        let tag = lang.as_npp_id() as isize;
+        if menu.itemWithTag(tag).is_some()
+            || (0..menu.numberOfItems()).any(|i| {
+                menu.itemAtIndex(i)
+                    .and_then(|it| it.submenu())
+                    .is_some_and(|sub| sub.itemWithTag(tag).is_some())
+            })
+        {
+            continue;
+        }
+        let label = codepp_shell::sanitize_str_for_display(name);
+        let key = name.to_ascii_lowercase();
+        let first = first_letter(name);
+        let mut target: Retained<NSMenu> = objc2::Message::retain(menu);
+        let mut x: isize = 2;
+        let mut descended = false;
+        while x < target.numberOfItems() {
+            let Some(item) = target.itemAtIndex(x) else {
+                break;
+            };
+            if item.isSeparatorItem() {
+                break;
+            }
+            let title = item.title().to_string();
+            if let (false, Some(sub)) = (descended, item.submenu()) {
+                if title.chars().count() == 1 && title.starts_with(first) {
+                    target = sub;
+                    x = 0;
+                    descended = true;
+                    continue;
+                }
+            }
+            if key < title.to_ascii_lowercase() {
+                break;
+            }
+            x += 1;
+        }
+        let row = add(
+            &target,
+            mtm,
+            &label,
+            sel!(codeppSetLanguage:),
+            "",
+            Some(actions),
+        );
+        row.setTag(tag);
+        // `add` appended it; move it to its place.
+        target.removeItem(&row);
+        target.insertItem_atIndex(&row, x);
+        if !descended {
+            LANGUAGE_MENU_FIXED_ITEMS.with(|c| c.set(c.get() + 1));
+        }
     }
 }
 

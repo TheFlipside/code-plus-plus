@@ -37,8 +37,8 @@
 use std::cell::{Cell, RefCell};
 
 use crate::ffi::{
-    BeNotifiedFn, FuncItem, GetFuncsArrayFn, GetNameFn, IsUnicodeFn, MessageProcFn, NppData,
-    PluginCmd, SCNotification, SetInfoFn,
+    BeNotifiedFn, CreateLexerFn, FuncItem, GetFuncsArrayFn, GetLexerCountFn, GetLexerNameFn,
+    GetNameFn, IsUnicodeFn, MessageProcFn, NppData, PluginCmd, SCNotification, SetInfoFn,
 };
 
 /// Which of a plugin's functions crashed.
@@ -52,6 +52,12 @@ pub enum PluginEntry {
     SetInfo,
     /// `getFuncsArray`, while the plugin was loading.
     GetFuncsArray,
+    /// Lexilla's `GetLexerCount`, while the plugin was loading.
+    GetLexerCount,
+    /// Lexilla's `GetLexerName`, while the plugin was loading.
+    GetLexerName,
+    /// Lexilla's `CreateLexer`, asked for a lexer for a buffer.
+    CreateLexer,
     /// `beNotified`, told of the notification with this code.
     BeNotified {
         /// `nmhdr.code`.
@@ -73,7 +79,12 @@ impl PluginEntry {
     pub fn while_loading(self) -> bool {
         matches!(
             self,
-            Self::IsUnicode | Self::GetName | Self::SetInfo | Self::GetFuncsArray
+            Self::IsUnicode
+                | Self::GetName
+                | Self::SetInfo
+                | Self::GetFuncsArray
+                | Self::GetLexerCount
+                | Self::GetLexerName
         )
     }
 
@@ -83,6 +94,9 @@ impl PluginEntry {
             Self::GetName => "getName, while loading".to_string(),
             Self::SetInfo => "setInfo, while loading".to_string(),
             Self::GetFuncsArray => "getFuncsArray, while loading".to_string(),
+            Self::GetLexerCount => "GetLexerCount, while loading".to_string(),
+            Self::GetLexerName => "GetLexerName, while loading".to_string(),
+            Self::CreateLexer => "CreateLexer, making a lexer for a buffer".to_string(),
             Self::BeNotified { code } => format!("beNotified, told of notification {code}"),
             Self::MessageProc { msg } => format!("messageProc, sent message {msg:#06x}"),
             Self::Command => "one of its menu commands".to_string(),
@@ -370,6 +384,24 @@ mod native {
             out: *mut Fault,
         ) -> i32;
         pub(super) fn codepp_read_wide(src: *const u16, dst: *mut u16, cap: i32) -> i32;
+        pub(super) fn codepp_guard_lexer_count(
+            f: crate::ffi::GetLexerCountFn,
+            result: *mut i32,
+            out: *mut Fault,
+        ) -> i32;
+        pub(super) fn codepp_guard_lexer_name(
+            f: crate::ffi::GetLexerNameFn,
+            index: u32,
+            name: *mut core::ffi::c_char,
+            len: i32,
+            out: *mut Fault,
+        ) -> i32;
+        pub(super) fn codepp_guard_create_lexer(
+            f: crate::ffi::CreateLexerFn,
+            name: *const core::ffi::c_char,
+            result: *mut *mut core::ffi::c_void,
+            out: *mut Fault,
+        ) -> i32;
     }
 }
 
@@ -453,6 +485,39 @@ pub(crate) unsafe fn message(
         let _ = owner;
         // SAFETY: forwarded.
         unsafe { f(msg, wparam, lparam) }
+    }
+}
+
+/// Ask a plugin's `CreateLexer` for a lexer named `name`, reporting a
+/// crash in it: null when it crashed or made none.
+///
+/// # Safety
+///
+/// `f` must be a plugin's `CreateLexer` whose library is mapped.
+pub(crate) unsafe fn create_lexer(
+    owner: usize,
+    f: CreateLexerFn,
+    name: &core::ffi::CStr,
+) -> *mut core::ffi::c_void {
+    #[cfg(codepp_plugin_guard)]
+    {
+        let mut lexer = std::ptr::null_mut();
+        let mut fault = native::Fault::new();
+        // SAFETY: forwarded; `name`, `lexer` and `fault` outlive the call.
+        let crashed = unsafe {
+            native::codepp_guard_create_lexer(f, name.as_ptr(), &raw mut lexer, &raw mut fault)
+        };
+        if crashed != 0 {
+            report(&fault.crash(plugin_name(owner), PluginEntry::CreateLexer));
+            return std::ptr::null_mut();
+        }
+        lexer
+    }
+    #[cfg(not(codepp_plugin_guard))]
+    {
+        let _ = owner;
+        // SAFETY: forwarded.
+        unsafe { f(name.as_ptr()) }
     }
 }
 
@@ -551,6 +616,58 @@ impl LoadSteps<'_> {
             len
         };
         Ok(Some(String::from_utf16_lossy(&units[..len])))
+    }
+
+    /// Lexilla's `GetLexerCount()`.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be the plugin's `GetLexerCount`, its library mapped.
+    pub(crate) unsafe fn lexer_count(&self, f: GetLexerCountFn) -> Result<i32, String> {
+        #[cfg(codepp_plugin_guard)]
+        {
+            let (mut answer, mut fault) = (0, native::Fault::new());
+            // SAFETY: forwarded; both outlive the call.
+            if unsafe { native::codepp_guard_lexer_count(f, &raw mut answer, &raw mut fault) } != 0
+            {
+                return Err(self.failed(&fault, PluginEntry::GetLexerCount));
+            }
+            Ok(answer)
+        }
+        #[cfg(not(codepp_plugin_guard))]
+        // SAFETY: forwarded.
+        Ok(unsafe { f() })
+    }
+
+    /// Lexilla's `GetLexerName(index, buf, buf.len())`, into `buf`.
+    ///
+    /// # Safety
+    ///
+    /// `f` must be the plugin's `GetLexerName`, its library mapped.
+    pub(crate) unsafe fn lexer_name(
+        &self,
+        f: GetLexerNameFn,
+        index: u32,
+        buf: &mut [u8],
+    ) -> Result<(), String> {
+        let len = i32::try_from(buf.len()).unwrap_or(i32::MAX);
+        let name = buf.as_mut_ptr().cast::<core::ffi::c_char>();
+        #[cfg(codepp_plugin_guard)]
+        {
+            let mut fault = native::Fault::new();
+            // SAFETY: forwarded; `buf` holds `len` bytes, and it and
+            // `fault` outlive the call.
+            if unsafe { native::codepp_guard_lexer_name(f, index, name, len, &raw mut fault) } != 0
+            {
+                return Err(self.failed(&fault, PluginEntry::GetLexerName));
+            }
+        }
+        #[cfg(not(codepp_plugin_guard))]
+        // SAFETY: forwarded; `buf` holds `len` bytes.
+        unsafe {
+            f(index, name, len);
+        }
+        Ok(())
     }
 
     /// `setInfo(data)`.

@@ -456,6 +456,15 @@ pub const IDM_LANG_ESCSEQ: i32 = IDM_LANG + 94;
 /// `L_STTXT`.
 pub const IDM_LANG_STTXT: i32 = IDM_LANG + 95;
 
+/// Notepad++'s `IDM_LANG_EXTERNAL`: the command of the first lexer a
+/// plugin supplies, `L_EXTERNAL`; the `i`-th is `IDM_LANG_EXTERNAL + i`,
+/// up to and including [`IDM_LANG_EXTERNAL_LIMIT`].
+pub const IDM_LANG_EXTERNAL: i32 = IDM_LANG + 165;
+
+/// Notepad++'s `IDM_LANG_EXTERNAL_LIMIT`: the last plugin lexer's command.
+/// Inclusive, as Notepad++ reads it: 15 commands in all.
+pub const IDM_LANG_EXTERNAL_LIMIT: i32 = IDM_LANG + 179;
+
 /// Notepad++'s `IDM_LANG_USER`: the command its Language menu's User
 /// Defined Language rows count from, which `NPPM_GETNBUSERLANG` hands a
 /// plugin. `NPPM_MENUCOMMAND` with `IDM_LANG_USER + 1 + i` switches the
@@ -588,6 +597,8 @@ mod tests {
         ("IDM_FORMAT_UTF_16LE", IDM_FORMAT_UTF_16LE, 45_007),
         ("IDM_FORMAT_AS_UTF_8", IDM_FORMAT_AS_UTF_8, 45_008),
         ("IDM_LANG", IDM_LANG, 46_000),
+        ("IDM_LANG_EXTERNAL", IDM_LANG_EXTERNAL, 46_165),
+        ("IDM_LANG_EXTERNAL_LIMIT", IDM_LANG_EXTERNAL_LIMIT, 46_179),
         ("IDM_LANG_USER", IDM_LANG_USER, 46_180),
         ("IDM_LANG_USER_LIMIT", IDM_LANG_USER_LIMIT, 46_210),
         (

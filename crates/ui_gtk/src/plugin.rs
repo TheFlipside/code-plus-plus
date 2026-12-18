@@ -2192,6 +2192,13 @@ fn load_plugins_where(scope: LoadScope) {
     // And a panel whose plugin could not be loaded at all is parked
     // rather than left on screen with nothing in it.
     park_unsupplied_plugin_panels();
+    // The lexers these plugins offer, given to the open files they claim
+    // only now that the plugins have been told they are loaded. What that
+    // queues is delivered by the drain that follows the pass.
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        shell.show_new_plugin_lexers(&mut ui);
+    });
 }
 
 thread_local! {

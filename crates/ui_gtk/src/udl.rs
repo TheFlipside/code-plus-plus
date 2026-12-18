@@ -76,6 +76,10 @@ pub(crate) fn resolve_lang_label(
     registry: *const codepp_udl::UdlRegistry,
 ) -> String {
     if !codepp_udl::is_udl_lang_id(lang.as_npp_id()) {
+        // A plugin's lexer, by its name, as Notepad++ shows it.
+        if let Some(name) = codepp_editor::external::name_of(lang) {
+            return codepp_shell::sanitize_str_for_display(name);
+        }
         return lang.language_name().unwrap_or("Normal Text").to_string();
     }
     // SAFETY: read-only deref of the registry pointer per the fn contract.

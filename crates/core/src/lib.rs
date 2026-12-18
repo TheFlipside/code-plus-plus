@@ -15,6 +15,7 @@ pub mod find_history;
 pub mod lang;
 pub mod npp_session;
 pub mod perf;
+pub mod plugin_lexer;
 pub mod preferences;
 pub mod recent_files;
 pub mod session;

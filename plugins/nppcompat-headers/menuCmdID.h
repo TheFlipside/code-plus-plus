@@ -180,12 +180,16 @@
 #define IDM_FORMAT_CONV2_UTF_16BE (IDM_FORMAT + 12)
 #define IDM_FORMAT_CONV2_UTF_16LE (IDM_FORMAT + 13)
 
-/* Language menu (v4.6). IDM_LANG_USER is the base the User Defined
+/* Language menu (v4.6). IDM_LANG_EXTERNAL + i is the i-th lexer a plugin
+ * supplies, language L_EXTERNAL + i, up to and including
+ * IDM_LANG_EXTERNAL_LIMIT. IDM_LANG_USER is the base the User Defined
  * Language rows count from, which NPPM_GETNBUSERLANG also hands out:
  * NPPM_MENUCOMMAND with IDM_LANG_USER + 1 + i switches the current
  * buffer to the i-th of them, while the command stays below
  * IDM_LANG_USER_LIMIT. */
 #define IDM_LANG       (IDM + 6000)
+#define IDM_LANG_EXTERNAL         (IDM_LANG + 165)
+#define IDM_LANG_EXTERNAL_LIMIT   (IDM_LANG + 179)
 #define IDM_LANG_USER             (IDM_LANG + 180)
 #define IDM_LANG_USER_LIMIT       (IDM_LANG + 210)
 #define IDM_LANG_USER_DLG         (IDM_LANG + 250)

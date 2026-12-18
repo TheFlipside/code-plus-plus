@@ -73,6 +73,8 @@ pub mod udl_paint;
 pub mod plumbing;
 pub use plumbing::{host_plumbing, HostPlumbing};
 
+pub mod external;
+
 use core::ffi::c_void;
 
 use codepp_core::{Ending, Eol, ViewPosition, MAX_KEPT_FOLDS};

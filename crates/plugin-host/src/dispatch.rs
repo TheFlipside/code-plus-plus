@@ -198,8 +198,10 @@ pub const NPPM_GETCURRENTNATIVELANGENCODING: u32 = NPPMSG + 79;
 /// and nothing done, as for [`NPPM_DOCSWITCHERDISABLECOLUMN`].
 pub const NPPM_DOCLISTDISABLEPATHCOLUMN: u32 = NPPMSG + 102;
 /// wparam: the name of a language a plugin's lexer brings; lparam: `int*`
-/// OUT. Code++ takes no lexers from plugins, so no name is one: FALSE,
-/// and nothing is written, as Notepad++ answers for an unknown name.
+/// OUT. Code++ indents no new line by itself, so it keeps no mode for a
+/// plugin's lexer: FALSE, and nothing is written, as Notepad++ answers
+/// for an unknown name. Notepad++ answers TRUE and the mode for a lexer
+/// a loaded plugin gives.
 pub const NPPM_GETEXTERNALLEXERAUTOINDENTMODE: u32 = NPPMSG + 103;
 /// The setter to [`NPPM_GETEXTERNALLEXERAUTOINDENTMODE`]: FALSE likewise.
 pub const NPPM_SETEXTERNALLEXERAUTOINDENTMODE: u32 = NPPMSG + 104;
@@ -522,7 +524,8 @@ pub const NPPN_FILEBEFOREDELETE: u32 = NPPN_FIRST + 24;
 pub const NPPN_FILEDELETEFAILED: u32 = NPPN_FIRST + 25;
 /// Never sent: Code++ has no `-pluginMessage=` option.
 pub const NPPN_CMDLINEPLUGINMSG: u32 = NPPN_FIRST + 28;
-/// Never sent: Code++ takes no lexers from plugins.
+/// A lexer a plugin supplies was given to a buffer: `idFrom` is the
+/// buffer's id ([`Notification::ExternalLexerBuffer`]).
 pub const NPPN_EXTERNALLEXERBUFFER: u32 = NPPN_FIRST + 29;
 /// A Replace All changed a buffer. `hwndFrom`: the buffer's id; `idFrom`:
 /// 0. It stands for the `SCN_MODIFIED`s, which no plugin is sent for a
@@ -576,7 +579,7 @@ pub const NPPN_BEFORESHUTDOWN: u32 = NPPN_FIRST + 19;
 ///
 /// The rule when raising it: the newest release whose messages are all
 /// answered, never a newer one. 8.9.9.1's are, some with the answer for a
-/// thing Code++ does not have, such as lexers from plugins. It was 8.4.1
+/// thing Code++ does not have, such as macros. It was 8.4.1
 /// until then. Of the 248 64-bit plugins in Notepad++'s own list in
 /// December 2026, 46 state that they need a newer one than that, among
 /// them `ComparePlus`, which refuses to run on an older host.
@@ -823,6 +826,13 @@ pub enum Notification {
     LangChanged {
         buffer_id: isize,
     },
+    /// A plugin's lexer was applied to this buffer
+    /// ([`NPPN_EXTERNALLEXERBUFFER`]), so the plugin that made it can tie
+    /// the buffer to its lexer, as Notepad++ sends it each time it gives
+    /// a buffer such a lexer (measured, 8.9.9.1).
+    ExternalLexerBuffer {
+        buffer_id: isize,
+    },
     /// A previously-issued open did not complete successfully —
     /// the load worker reported an error or the file was missing
     /// / unreadable. Plugins that observed `FileBeforeOpen`
@@ -930,6 +940,7 @@ impl Notification {
             Self::FileSaved { .. } => NPPN_FILESAVED,
             Self::BufferActivated { .. } => NPPN_BUFFERACTIVATED,
             Self::LangChanged { .. } => NPPN_LANGCHANGED,
+            Self::ExternalLexerBuffer { .. } => NPPN_EXTERNALLEXERBUFFER,
             Self::FileLoadFailed => NPPN_FILELOADFAILED,
             Self::DocOrderChanged { .. } => NPPN_DOCORDERCHANGED,
             Self::SnapshotDirtyFileLoaded { .. } => NPPN_SNAPSHOTDIRTYFILELOADED,
@@ -950,6 +961,7 @@ impl Notification {
             | Self::FileSaved { buffer_id }
             | Self::BufferActivated { buffer_id }
             | Self::LangChanged { buffer_id }
+            | Self::ExternalLexerBuffer { buffer_id }
             | Self::SnapshotDirtyFileLoaded { buffer_id }
             | Self::WordStylesUpdated { buffer_id }
             | Self::FileBeforeOpen { buffer_id }
@@ -2794,9 +2806,12 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
             //
             // `L_USER` names no particular User Defined Language, and
             // Notepad++'s header lists it as unsupported here: FALSE,
-            // nothing asked. `NPPM_SETCURRENTLANGTYPE` passes it on.
+            // nothing asked. `NPPM_SETCURRENTLANGTYPE` passes it on. So
+            // does a plugin lexer's number, from `L_EXTERNAL` up, which
+            // Notepad++ refuses here too (measured, 8.9.9.1: `L_EXTERNAL`
+            // and the one after it answer 0), and the numbers past them.
             let lang = lparam as i32;
-            if lang == L_USER {
+            if lang == L_USER || lang >= codepp_core::lang::L_EXTERNAL.0 {
                 0
             } else {
                 isize::from(services.set_buffer_lang_type(wparam as isize, lang))
@@ -7403,6 +7418,22 @@ mod tests {
         let r = unsafe { dispatch_nppm(&mut s, NPPM_SETBUFFERLANGTYPE, 7, L_USER as isize) };
         assert_eq!(r, Some(0));
         assert!(s.calls().is_empty(), "{:?}", s.calls());
+    }
+
+    #[test]
+    fn set_buffer_lang_type_refuses_a_plugin_lexer_as_notepad_plus_plus_does() {
+        let external = codepp_core::lang::L_EXTERNAL.0;
+        for lang in [external, external + 1, external + 14, 1024] {
+            let mut s = MockServices::default();
+            let r = unsafe { dispatch_nppm(&mut s, NPPM_SETBUFFERLANGTYPE, 7, lang as isize) };
+            assert_eq!(r, Some(0), "{lang}");
+            assert!(s.calls().is_empty(), "{lang}: {:?}", s.calls());
+        }
+        // The one before it is a language.
+        let mut s = MockServices::default();
+        let r =
+            unsafe { dispatch_nppm(&mut s, NPPM_SETBUFFERLANGTYPE, 7, (external - 1) as isize) };
+        assert_eq!(r, Some(1));
     }
 
     #[test]

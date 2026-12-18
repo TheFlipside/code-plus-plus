@@ -87,10 +87,11 @@ pub use host::as_a_load_runs;
 #[cfg(target_os = "windows")]
 pub use host::unload_plugins_at_exit;
 pub use host::{
-    execute_load, is_plugin_cmd_id, plugins_are_loading, LoadNotifications, LoadedPlugin,
-    PendingLoad, PluginAdminEntry, PluginHost, PluginInfo, PluginReady, PLUGIN_ALLOC_CMD_BASE,
-    PLUGIN_ALLOC_CMD_LIMIT, PLUGIN_ALLOC_INDICATOR_BASE, PLUGIN_ALLOC_INDICATOR_LIMIT,
-    PLUGIN_ALLOC_MARKER_BASE, PLUGIN_ALLOC_MARKER_LIMIT, PLUGIN_CMD_ID_BASE, PLUGIN_CMD_ID_LIMIT,
+    execute_load, is_plugin_cmd_id, plugins_are_loading, LexerFactory, LoadNotifications,
+    LoadedPlugin, PendingLoad, PluginAdminEntry, PluginHost, PluginInfo, PluginReady,
+    MAX_PLUGIN_LEXERS, PLUGIN_ALLOC_CMD_BASE, PLUGIN_ALLOC_CMD_LIMIT, PLUGIN_ALLOC_INDICATOR_BASE,
+    PLUGIN_ALLOC_INDICATOR_LIMIT, PLUGIN_ALLOC_MARKER_BASE, PLUGIN_ALLOC_MARKER_LIMIT,
+    PLUGIN_CMD_ID_BASE, PLUGIN_CMD_ID_LIMIT,
 };
 
 pub use guard::{set_crash_reporter, PluginCrash, PluginEntry};

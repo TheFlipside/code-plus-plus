@@ -25,8 +25,9 @@ use codepp_platform::{has_plugin_extension, DynLib, PLUGIN_EXTENSION};
 
 use crate::dispatch::{NPPN_BUFFERACTIVATED, NPPN_READY, NPPN_TBMODIFICATION};
 use crate::ffi::{
-    BeNotifiedFn, FuncItem, GetFuncsArrayFn, GetNameFn, IsUnicodeFn, MessageProcFn, NppData,
-    SCNotification, SciNotifyHeader, SetInfoFn, ShortcutKey,
+    BeNotifiedFn, CreateLexerFn, FuncItem, GetFuncsArrayFn, GetLexerCountFn, GetLexerNameFn,
+    GetNameFn, IsUnicodeFn, MessageProcFn, NppData, SCNotification, SciNotifyHeader, SetInfoFn,
+    ShortcutKey,
 };
 
 /// One discovered plugin candidate, by path. Holds whichever lifecycle
@@ -149,10 +150,19 @@ impl PluginInfo {
         }
     }
 
+    /// The names of the lexers the plugin offers, as its Lexilla
+    /// `GetLexerName` gave them at load: empty when it is not loaded, or
+    /// offers none.
+    #[must_use]
+    pub fn lexer_names(&self) -> &[String] {
+        match &self.state {
+            PluginState::Loaded(p) => p.lexers.as_ref().map_or(&[], |l| l.names.as_slice()),
+            _ => &[],
+        }
+    }
+
     /// `messageProc` entry point if loaded. Used by the host when it
-    /// wants to send a custom message to a specific plugin (NPPM
-    /// inter-plugin messaging is a Phase 4 concern; the accessor lives
-    /// here so the dispatcher can call it from Phase 3 onward).
+    /// wants to send a custom message to a specific plugin.
     #[must_use]
     pub fn message_proc_fn(&self) -> Option<MessageProcFn> {
         if let PluginState::Loaded(p) = &self.state {
@@ -255,6 +265,8 @@ pub struct LoadedPlugin {
     shortcut_defaults: Vec<Option<ShortcutKey>>,
     /// Plugin's getName return value, decoded to UTF-8.
     name: String,
+    /// The lexers it offers, when it exports Lexilla's entry points.
+    lexers: Option<PluginLexers>,
 }
 
 /// First menu-command id assigned to a plugin's `FuncItem`.
@@ -986,6 +998,22 @@ impl PluginHost {
         Some(crate::PluginMessageProc { owner: idx, func })
     }
 
+    /// The lexer factory of the loaded plugin at registry index `idx`:
+    /// its Lexilla `CreateLexer`, called behind the crash guard
+    /// ([`LexerFactory::create`]). `None` for an index nothing is
+    /// registered at, a plugin that is not loaded, and one that offers no
+    /// lexers. Its lexers' names are [`PluginInfo::lexer_names`].
+    #[must_use]
+    pub fn lexer_factory(&self, idx: usize) -> Option<LexerFactory> {
+        match &self.plugins.get(idx)?.state {
+            PluginState::Loaded(p) => p.lexers.as_ref().map(|l| LexerFactory {
+                owner: idx,
+                create: l.create,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether `id` is a command id [`Self::allocate_cmd_id`] has handed
     /// out. [`is_plugin_cmd_id`] answers for the whole pool.
     #[must_use]
@@ -1668,6 +1696,9 @@ fn load_inner(
         }
     };
 
+    // SAFETY: `lib` is the plugin's library, mapped for good.
+    let lexers = unsafe { read_lexers(&lib, &steps) }?;
+
     Ok(LoadedPlugin {
         load: pending.clone(),
         set_info,
@@ -1679,7 +1710,112 @@ fn load_inner(
         funcs,
         shortcut_defaults,
         name,
+        lexers,
     })
+}
+
+/// The most lexers a plugin's offer is read for: as many as there are
+/// menu command ids for them in Notepad++'s Language menu,
+/// `IDM_LANG_EXTERNAL` up to `IDM_LANG_EXTERNAL_LIMIT`. The host keeps at
+/// most as many from all plugins together.
+pub const MAX_PLUGIN_LEXERS: usize = 15;
+
+/// The bytes a lexer's name is read into, its NUL included. A name that
+/// fills them is cut short there by the plugin, as Lexilla's
+/// `GetLexerName` cuts it, and is then not the name `CreateLexer` takes,
+/// so such a name is not taken.
+const LEXER_NAME_BYTES: usize = 128;
+
+/// What a plugin that offers lexers exports, read at its load: the names
+/// of its lexers and the function that makes one.
+#[derive(Clone, Debug)]
+struct PluginLexers {
+    names: Vec<String>,
+    create: CreateLexerFn,
+}
+
+/// A loaded plugin's Lexilla `CreateLexer`, with the plugin it belongs
+/// to, so that a crash in it is reported as that plugin's.
+#[derive(Clone, Copy, Debug)]
+pub struct LexerFactory {
+    owner: usize,
+    create: CreateLexerFn,
+}
+
+impl LexerFactory {
+    /// A new lexer named `name`, for Scintilla to take over with
+    /// `SCI_SETILEXER`: an `ILexer5*`, or null when the plugin made none
+    /// or crashed making it (reported, on the targets where a crash is
+    /// caught). Each call makes a new lexer, as Notepad++ makes one each
+    /// time it gives a buffer the language.
+    ///
+    /// # Safety
+    ///
+    /// The plugin is loaded, so its library is mapped, as it stays for
+    /// the process once loaded.
+    #[must_use]
+    pub unsafe fn create(&self, name: &core::ffi::CStr) -> *mut core::ffi::c_void {
+        // SAFETY: forwarded.
+        unsafe { crate::guard::create_lexer(self.owner, self.create, name) }
+    }
+
+    /// Registry index of the plugin whose lexer this makes.
+    #[must_use]
+    pub fn owner(&self) -> usize {
+        self.owner
+    }
+}
+
+/// The lexers a plugin offers, when it exports Lexilla's
+/// `GetLexerCount`: Notepad++ then requires `GetLexerName` and
+/// `CreateLexer` too, and refuses a plugin missing either. At most
+/// [`MAX_PLUGIN_LEXERS`] are read; a name that does not fit
+/// [`LEXER_NAME_BYTES`], is empty, is not UTF-8 or is a repeat is passed
+/// over. Read after `getFuncsArray`, as Notepad++ reads them.
+///
+/// # Safety
+///
+/// `lib` is the plugin's library, mapped.
+unsafe fn read_lexers(
+    lib: &DynLib,
+    steps: &crate::guard::LoadSteps<'_>,
+) -> Result<Option<PluginLexers>, String> {
+    // SAFETY: each symbol is cast to the type Lexilla declares for it.
+    let (count_fn, name_fn, create) = unsafe {
+        let Some(count_fn) = lib.resolve::<GetLexerCountFn>("GetLexerCount") else {
+            return Ok(None);
+        };
+        let name_fn: GetLexerNameFn = lib
+            .resolve("GetLexerName")
+            .ok_or("it offers lexers, and exports no GetLexerName")?;
+        let create: CreateLexerFn = lib
+            .resolve("CreateLexer")
+            .ok_or("it offers lexers, and exports no CreateLexer")?;
+        (count_fn, name_fn, create)
+    };
+    // SAFETY: forwarded.
+    let count = unsafe { steps.lexer_count(count_fn) }?;
+    let count = usize::try_from(count).unwrap_or(0).min(MAX_PLUGIN_LEXERS);
+    let mut names: Vec<String> = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut buf = [0u8; LEXER_NAME_BYTES];
+        // SAFETY: forwarded; `index` is below the plugin's own count.
+        unsafe { steps.lexer_name(name_fn, index as u32, &mut buf) }?;
+        let Some(len) = buf.iter().position(|&b| b == 0) else {
+            tracing::warn!(index, "a plugin's lexer name fills its buffer: passed over");
+            continue;
+        };
+        match std::str::from_utf8(&buf[..len]) {
+            Ok(name) if !name.is_empty() && !names.iter().any(|n| n == name) => {
+                names.push(name.to_string());
+            }
+            _ => tracing::warn!(
+                index,
+                "a plugin's lexer name is empty, not UTF-8 or a repeat"
+            ),
+        }
+    }
+    Ok(Some(PluginLexers { names, create }))
 }
 
 /// Whether `count` menu commands numbered from `base` all fall in the
@@ -3101,6 +3237,7 @@ mod commit_tests {
                 .expect("a plugin file")
                 .to_string_lossy()
                 .into_owned(),
+            lexers: None,
         }
     }
 
@@ -3663,7 +3800,7 @@ mod id_range_e2e {
     /// thread and returns FALSE, so it is refused as ANSI before
     /// `setInfo` with code of its own still running. Compiled with
     /// `-DITEMLESS` it is a Unicode plugin that publishes no menu items.
-    const FIXTURE: &str = r"
+    const FIXTURE: &str = r#"
 #include <pthread.h>
 #include <unistd.h>
 static volatile long ticks;
@@ -3685,7 +3822,23 @@ void beNotified(void *notification) { (void)notification; }
 long messageProc(unsigned msg, unsigned long wparam, long lparam) {
     (void)msg; (void)wparam; (void)lparam; return 1;
 }
-";
+#ifdef LEXERS
+/* Five lexers: one named twice, one with no name, one whose name fills
+ * the host's buffer. */
+#include <string.h>
+int GetLexerCount(void) { return 5; }
+void GetLexerName(unsigned index, char *name, int len) {
+    static const char *names[] = {"Alpha", "", "Alpha", "Beta", 0};
+    if (len <= 0) return;
+    if (index == 4) { memset(name, 'x', (size_t)len); return; }
+    strncpy(name, names[index], (size_t)len - 1);
+    name[len - 1] = 0;
+}
+#ifndef NO_CREATE
+void *CreateLexer(const char *name) { return strcmp(name, "Beta") == 0 ? (void *)0x1234 : 0; }
+#endif
+#endif
+"#;
 
     /// The fixture, compiled with `cc` and the given flags and staged
     /// in the layout discovery takes as the plugin `name`, and a host
@@ -3730,6 +3883,43 @@ long messageProc(unsigned msg, unsigned long wparam, long lparam) {
             host.next_cmd_id, base,
             "an item-less plugin took command ids"
         );
+    }
+
+    /// A plugin that offers lexers has its lexers' names read as Notepad++
+    /// reads them, a name it gives twice or not at all passed over, and
+    /// one that fills the buffer passed over too; and its `CreateLexer`
+    /// made reachable through the host, behind the crash guard.
+    #[test]
+    #[ignore = "needs a C compiler, `cc`, on PATH"]
+    fn a_lexer_plugin_offers_its_lexers_by_name() {
+        let (_tmp, _path, mut host) = staged_fixture("lexer_fixture", &["-DITEMLESS", "-DLEXERS"]);
+        let pending = host.next_pending_load().expect("the fixture, pending");
+        let loaded = execute_load(&pending, npp_data(), None).expect("a lexer plugin loads");
+        assert!(host.commit_load(&pending, Ok(loaded)).is_ok());
+        let info = host.iter().next().expect("the fixture");
+        assert_eq!(info.lexer_names(), ["Alpha", "Beta"]);
+        let factory = host.lexer_factory(0).expect("a lexer plugin has a factory");
+        // SAFETY: the fixture is loaded, so its library is mapped.
+        let made = unsafe { factory.create(c"Beta") };
+        assert_eq!(made as usize, 0x1234);
+        assert!(unsafe { factory.create(c"Alpha") }.is_null());
+    }
+
+    /// One that offers lexers and exports no `CreateLexer` is refused, as
+    /// Notepad++ refuses it.
+    #[test]
+    #[ignore = "needs a C compiler, `cc`, on PATH"]
+    fn a_lexer_plugin_without_create_lexer_is_refused() {
+        let (_tmp, _path, mut host) = staged_fixture(
+            "half_lexer_fixture",
+            &["-DITEMLESS", "-DLEXERS", "-DNO_CREATE"],
+        );
+        let pending = host.next_pending_load().expect("the fixture, pending");
+        let Err(err) = execute_load(&pending, npp_data(), None) else {
+            panic!("a plugin with no CreateLexer was not refused");
+        };
+        assert!(err.contains("CreateLexer"), "{err}");
+        assert!(host.lexer_factory(0).is_none());
     }
 
     /// The refusal round five found: before `setInfo`, a plugin's own

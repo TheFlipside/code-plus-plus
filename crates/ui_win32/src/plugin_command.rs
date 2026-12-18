@@ -121,6 +121,10 @@ fn local(command: &HostCommand) -> Option<Local> {
         H::SetEncoding(Encoding::Utf16BeBom) => ID_ENCODING_UTF16_BE,
         // `host_command` names no other encoding.
         H::SetEncoding(_) => return None,
+        // A plugin's lexer has a row of its own band.
+        H::SetLanguage(lang) if lang.as_npp_id() >= codepp_core::lang::L_EXTERNAL.as_npp_id() => {
+            crate::plugin_lexer_item_id(lang.as_npp_id())?
+        }
         H::SetLanguage(lang) => nth(
             ID_LANGUAGE_BASE,
             ID_LANGUAGE_END,

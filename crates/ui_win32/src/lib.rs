@@ -599,6 +599,31 @@ const ID_UDL_OPEN_COLLECTION: u16 = 2102;
 const ID_UDL_ITEM_BASE: u16 = 2200;
 const ID_UDL_ITEM_END: u16 = 3099;
 
+// The Language menu's rows for lexers plugins supply: the `i`-th is
+// `ID_PLUGIN_LEXER_BASE + i`, language `L_EXTERNAL + i`, as many as
+// `codepp_editor::external::MAX_EXTERNAL_LEXERS`. Added to the menu as
+// each plugin is loaded (`add_plugin_lexers_to_menu`).
+const ID_PLUGIN_LEXER_BASE: u16 = 3100;
+const ID_PLUGIN_LEXER_END: u16 = 3114;
+const _: () = assert!(
+    (ID_PLUGIN_LEXER_END - ID_PLUGIN_LEXER_BASE + 1) as usize
+        == codepp_editor::external::MAX_EXTERNAL_LEXERS
+);
+
+/// Whether `id` is a Language-menu row that names a language: a built-in
+/// one or a plugin's lexer.
+fn is_language_item_id(id: u32) -> bool {
+    (u32::from(ID_LANGUAGE_BASE)..=u32::from(ID_LANGUAGE_END)).contains(&id)
+        || (u32::from(ID_PLUGIN_LEXER_BASE)..=u32::from(ID_PLUGIN_LEXER_END)).contains(&id)
+}
+
+/// The Language-menu row of a plugin lexer's language number, if it is
+/// one.
+fn plugin_lexer_item_id(lang_id: i32) -> Option<u16> {
+    let at = u16::try_from(lang_id.checked_sub(codepp_core::lang::L_EXTERNAL.as_npp_id())?).ok()?;
+    (at <= ID_PLUGIN_LEXER_END - ID_PLUGIN_LEXER_BASE).then_some(ID_PLUGIN_LEXER_BASE + at)
+}
+
 // Pre-load plugin-shortcut shim ids. A cached plugin shortcut
 // (shortcuts.xml) must be an accelerator **before** its plugin is
 // loaded — that is the whole point of the cache (DESIGN.md §6.4's
@@ -7607,10 +7632,22 @@ unsafe fn refresh_language_menu(language_menu: HMENU, lang: LangType) {
         unsafe { set_udl_radio_mark(language_menu, lang_id) };
         return;
     }
-    if lang_id < 0 || lang_id as usize >= ID_LANGUAGE_CAP {
+    // A plugin's lexer has a row of its own band, its marks cleared above;
+    // a range of one checks it alone.
+    let (target, first, last) = if let Some(id) = plugin_lexer_item_id(lang_id) {
+        (u32::from(id), u32::from(id), u32::from(id))
+    } else if lang_id < 0
+        || lang_id as usize >= ID_LANGUAGE_CAP
+        || lang_id >= codepp_core::lang::L_EXTERNAL.as_npp_id()
+    {
         return;
-    }
-    let target = u32::from(ID_LANGUAGE_BASE) + lang_id as u32;
+    } else {
+        (
+            u32::from(ID_LANGUAGE_BASE) + lang_id as u32,
+            u32::from(ID_LANGUAGE_BASE),
+            u32::from(ID_LANGUAGE_END),
+        )
+    };
     // CheckMenuRadioItem only marks items in the menu it's called
     // on. With m6's first-letter submenus the active item may live
     // inside a child popup, so we apply the call to the top-level
@@ -7636,13 +7673,7 @@ unsafe fn refresh_language_menu(language_menu: HMENU, lang: LangType) {
     // the submenu's HMENU pointer (`hSubMenu` under `MIIM_SUBMENU`)
     // is preserved, so the letter submenu still opens correctly.
     unsafe {
-        let _ = CheckMenuRadioItem(
-            language_menu,
-            u32::from(ID_LANGUAGE_BASE),
-            u32::from(ID_LANGUAGE_END),
-            target,
-            MF_BYCOMMAND.0,
-        );
+        let _ = CheckMenuRadioItem(language_menu, first, last, target, MF_BYCOMMAND.0);
         let count = GetMenuItemCount(Some(language_menu));
         for i in 0..count {
             let sub = GetSubMenu(language_menu, i);
@@ -7651,13 +7682,7 @@ unsafe fn refresh_language_menu(language_menu: HMENU, lang: LangType) {
             }
             // Mark items inside the submenu (the inner bullet, visible
             // when the user opens the letter submenu).
-            let _ = CheckMenuRadioItem(
-                sub,
-                u32::from(ID_LANGUAGE_BASE),
-                u32::from(ID_LANGUAGE_END),
-                target,
-                MF_BYCOMMAND.0,
-            );
+            let _ = CheckMenuRadioItem(sub, first, last, target, MF_BYCOMMAND.0);
             // Walk the submenu's items by position. Track two things:
             //   * `contains_target` — does this submenu contain the
             //     active language? (drives the bullet mark)
@@ -7687,7 +7712,7 @@ unsafe fn refresh_language_menu(language_menu: HMENU, lang: LangType) {
                     in_lang_band = true;
                     break;
                 }
-                if id >= u32::from(ID_LANGUAGE_BASE) && id <= u32::from(ID_LANGUAGE_END) {
+                if is_language_item_id(id) {
                     in_lang_band = true;
                     // Don't break — still scanning for `target`.
                 }
@@ -7775,8 +7800,7 @@ unsafe fn clear_all_language_menu_marks(language_menu: HMENU) {
                 // ranges to keep cross-boundary switches from
                 // leaving a stale bullet behind.
                 let id = GetMenuItemID(language_menu, i);
-                let in_lang_range =
-                    id >= u32::from(ID_LANGUAGE_BASE) && id <= u32::from(ID_LANGUAGE_END);
+                let in_lang_range = is_language_item_id(id);
                 let in_udl_range =
                     id >= u32::from(ID_UDL_ITEM_BASE) && id <= u32::from(ID_UDL_ITEM_END);
                 if in_lang_range || in_udl_range {
@@ -7788,8 +7812,7 @@ unsafe fn clear_all_language_menu_marks(language_menu: HMENU) {
             let mut touched = false;
             for j in 0..inner_count {
                 let id = GetMenuItemID(sub, j);
-                let in_lang_range =
-                    id >= u32::from(ID_LANGUAGE_BASE) && id <= u32::from(ID_LANGUAGE_END);
+                let in_lang_range = is_language_item_id(id);
                 let in_udl_range =
                     id >= u32::from(ID_UDL_ITEM_BASE) && id <= u32::from(ID_UDL_ITEM_END);
                 if in_lang_range || in_udl_range {
@@ -8048,6 +8071,78 @@ fn build_language_menu() -> Result<HMENU> {
     let _ = udl_sub.take();
 
     Ok(menu.take())
+}
+
+/// Put a row in the Language menu for each lexer a plugin has given that
+/// has none yet, where Notepad++ puts it (its `Notepad_plus::
+/// addExternalLexersToMenu`, read for interface facts): into the letter
+/// submenu of its first letter when there is one, else in alphabetical
+/// order among the top-level rows, before the first row it sorts before.
+/// Only the alphabetical block between "Normal Text" and the separator
+/// above "User-Defined language" is searched. Names are compared
+/// regardless of ASCII case.
+///
+/// # Safety
+///
+/// `language_menu` is the live Language menu; the caller is on the UI
+/// thread.
+unsafe fn add_plugin_lexers_to_menu(language_menu: HMENU) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetMenuState, GetMenuStringW, InsertMenuW};
+    for (lang, name) in codepp_editor::external::available() {
+        let Some(id) = plugin_lexer_item_id(lang.as_npp_id()) else {
+            continue;
+        };
+        unsafe {
+            // Already there: `GetMenuState` by command searches the
+            // submenus too, and answers -1 for a command it finds nowhere.
+            if GetMenuState(language_menu, u32::from(id), MF_BYCOMMAND) != u32::MAX {
+                continue;
+            }
+            let label = sanitize_udl_name_for_menu(name);
+            let key = name.to_ascii_lowercase();
+            let first = key.chars().next().map(|c| c.to_ascii_uppercase());
+            let mut menu = language_menu;
+            let mut count = GetMenuItemCount(Some(menu));
+            // Past "Normal Text" and its separator.
+            let mut x = 2;
+            let mut descended = false;
+            while x < count {
+                let mut buf = [0u16; 128];
+                let len = GetMenuStringW(menu, x as u32, Some(&mut buf), MF_BYPOSITION);
+                let text = String::from_utf16_lossy(&buf[..usize::try_from(len).unwrap_or(0)]);
+                if text.is_empty() {
+                    // The separator that ends the alphabetical block.
+                    break;
+                }
+                let sub = GetSubMenu(menu, x);
+                if !descended
+                    && !sub.is_invalid()
+                    && text.chars().count() == 1
+                    && text.chars().next() == first
+                {
+                    menu = sub;
+                    count = GetMenuItemCount(Some(menu));
+                    x = 0;
+                    descended = true;
+                    continue;
+                }
+                if key < text.to_ascii_lowercase() {
+                    break;
+                }
+                x += 1;
+            }
+            let wide = wide_terminated(&label);
+            #[allow(clippy::cast_sign_loss, reason = "x counts up from 0")]
+            let pos = x as u32;
+            let _ = InsertMenuW(
+                menu,
+                pos,
+                MF_BYPOSITION | MF_STRING,
+                usize::from(id),
+                PCWSTR(wide.as_ptr()),
+            );
+        }
+    }
 }
 
 /// Append the loaded UDL entries as flat top-level items on the
@@ -8834,6 +8929,9 @@ fn resolve_lang_label(lang: LangType, udl_registry: &codepp_udl::UdlRegistry) ->
                 || "Normal Text".to_string(),
                 |entry| sanitize_filename_for_display(&entry.definition.name),
             )
+    } else if let Some(name) = codepp_editor::external::name_of(lang) {
+        // A plugin's lexer, by its name, as Notepad++ shows it.
+        sanitize_filename_for_display(name)
     } else {
         lang.language_name().unwrap_or("Normal Text").to_string()
     }
@@ -21127,6 +21225,7 @@ unsafe fn load_plugins_where(hwnd: HWND, scope: PluginLoadScope) {
     let installed = unsafe { state_from_hwnd(hwnd) }.map(|state| {
         state.shell.after_plugin_loads();
         unsafe {
+            add_plugin_lexers_to_menu(state.language_menu);
             install_plugin_menus(
                 state.plugin_menu,
                 &mut state.plugin_submenus,
@@ -21226,6 +21325,14 @@ unsafe fn load_plugins_where(hwnd: HWND, scope: PluginLoadScope) {
     // And a panel whose plugin could not be loaded at all is parked
     // rather than left on screen with nothing in it.
     unsafe { park_unsupplied_plugin_panels(hwnd) };
+    // The lexers these plugins offer, given to the open files they claim
+    // only now that the plugins have been told they are loaded, under
+    // `Win32Ui::apply_lang`'s guard against the window procedure taking
+    // the state again. What that queues is delivered as the command ends.
+    if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
+        let (shell, mut ui) = state.split();
+        shell.show_new_plugin_lexers(&mut ui);
+    }
 }
 
 thread_local! {
@@ -28662,6 +28769,14 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // single fixed constant.
                         if (ID_LANGUAGE_BASE..=ID_LANGUAGE_END).contains(&cmd_u16) {
                             let lang_id = i32::from(cmd_u16 - ID_LANGUAGE_BASE);
+                            handle_language_menu_click(hwnd, lang_id);
+                            return LRESULT(0);
+                        }
+                        if (ID_PLUGIN_LEXER_BASE..=ID_PLUGIN_LEXER_END).contains(&cmd_u16) {
+                            // A plugin's lexer: language `L_EXTERNAL`
+                            // plus its row, chosen as any other is.
+                            let lang_id = codepp_core::lang::L_EXTERNAL.as_npp_id()
+                                + i32::from(cmd_u16 - ID_PLUGIN_LEXER_BASE);
                             handle_language_menu_click(hwnd, lang_id);
                             return LRESULT(0);
                         }

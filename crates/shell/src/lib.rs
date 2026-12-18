@@ -171,6 +171,59 @@ const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// ([`Shell::kept_backups`]). Sixteen backups at the per-file cap.
 const MAX_RESTORED_BACKUP_BYTES: u64 = 16 * MAX_BACKUP_FILE_BYTES;
 
+/// Where [`Shell::adopt_plugin_lexers`] stands.
+#[derive(Default)]
+struct PluginLexerState {
+    /// The registry indices of the plugins whose lexers have been taken
+    /// in, so each is taken once.
+    adopted: std::collections::HashSet<usize>,
+    /// A lexer was taken in that [`Shell::show_new_plugin_lexers`] has not
+    /// shown yet.
+    to_show: bool,
+    /// A lexer took a reserved number over, so the status bar may name
+    /// the reservation for the tab in front, which is plain text now.
+    status_stale: bool,
+}
+
+/// What a plugin lexer's name is written after in `session.xml`'s
+/// `@language`: `plugin:CSVLint`. No built-in language's session name
+/// begins so (they are `L_...`), and an older Code++ reads it as a name it
+/// has no language for, and opens the file in its extension's language.
+const PLUGIN_LEXER_SESSION_PREFIX: &str = "plugin:";
+
+/// The lexers a plugin's XML file describes, read from the plugins'
+/// configuration folder under the plugin's file name with `.xml` for its
+/// extension. Nothing when there is no such file or it cannot be read,
+/// which the log says.
+fn read_plugin_lexer_file(module: &str) -> Vec<codepp_core::plugin_lexer::PluginLexerDef> {
+    let Some(stem) = Path::new(module).file_stem() else {
+        return Vec::new();
+    };
+    let Some(dir) = codepp_platform::plugins_config_dir() else {
+        return Vec::new();
+    };
+    let mut name = stem.to_os_string();
+    name.push(".xml");
+    let path = dir.join(name);
+    let read = match codepp_platform::open_regular_file(&path) {
+        Ok(Some(f)) => codepp_core::plugin_lexer::read_from(f).map_err(|e| e.to_string()),
+        Ok(None) => Err(codepp_platform::not_a_regular_file().to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    match read {
+        Ok(defs) => defs,
+        Err(e) => {
+            tracing::warn!(
+                module = ?module,
+                file = ?path,
+                error = ?e,
+                "a lexer plugin's XML file was not read; its lexers have no colours of their own"
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// How long a plugin's message waits for the file it asked for
 /// ([`Shell::await_loads_since`]). Long for a file, short for a window that
 /// does not answer: one on a share that has gone away lands when it lands.
@@ -2752,6 +2805,9 @@ pub struct Shell {
     /// Plugin registry. Cross-platform since Phase 5 (Win32 via
     /// `LoadLibraryW`, GTK/Linux via `dlopen`).
     plugins: PluginHost,
+    /// The registry indices of the plugins whose lexers
+    /// [`Self::adopt_plugin_lexers`] has taken in, so each is taken once.
+    plugin_lexers: PluginLexerState,
     /// Outbound NPPN_* notifications queued by shell operations
     /// (load complete, save complete) since the last
     /// [`Self::take_notifications`] drain. The UI fires each one
@@ -3476,6 +3532,7 @@ impl Shell {
             next_buffer_id: 1,
             panes: panes::Panes::default(),
             plugins: PluginHost::new(),
+            plugin_lexers: PluginLexerState::default(),
             pending_notifications: Vec::new(),
             loader,
             _loader_shutdown: loader_shutdown,
@@ -4878,6 +4935,160 @@ impl Shell {
     /// menu open and hotkey alike — on all three platforms.
     pub fn after_plugin_loads(&mut self) {
         self.absorb_plugin_shortcut_defaults();
+        self.adopt_plugin_lexers();
+    }
+
+    /// Give the open files the lexers a load pass took in, once the pass
+    /// has told its plugins they are loaded (`NPPN_READY`): a plugin's
+    /// lexer may not work before its plugin has been told, and Notepad++,
+    /// which loads its plugins before it opens any file, never makes one
+    /// sooner. Does nothing when no pass took in a lexer since the last
+    /// call. Each backend calls it at the end of its load pass.
+    pub fn show_new_plugin_lexers<U: UiPlatform>(&mut self, ui: &mut U) {
+        if std::mem::take(&mut self.plugin_lexers.to_show) {
+            self.show_plugin_lexers_in_open_tabs(ui);
+        }
+    }
+
+    /// Take in the lexers the plugins loaded since the last pass offer
+    /// (Lexilla's `GetLexerCount`, `GetLexerName`, `CreateLexer`), each
+    /// with the colours and keywords its plugin's XML file gives it, and
+    /// number them from `L_EXTERNAL` as Notepad++ does
+    /// ([`codepp_editor::external`]). Then give each open file whose
+    /// extension one of them lists, and that is in Normal Text, that
+    /// lexer, and show again the tabs in front a session had already given
+    /// one of them while its plugin was not loaded; both by
+    /// [`Self::show_new_plugin_lexers`], once the plugins are told.
+    ///
+    /// Notepad++ refuses a plugin whose lexer file is missing; Code++
+    /// takes its lexers with no colours of their own, and says so in the
+    /// log. The file is read from the plugins' configuration folder, named
+    /// after the plugin's file, `CSVLint.xml` for `CSVLint.dll`, which is
+    /// where Notepad++ reads it from and where such a plugin writes it.
+    fn adopt_plugin_lexers(&mut self) {
+        let mut adopted = false;
+        for idx in 0..self.plugins.len() {
+            if self.plugin_lexers.adopted.contains(&idx) {
+                continue;
+            }
+            let Some(factory) = self.plugins.lexer_factory(idx) else {
+                continue;
+            };
+            self.plugin_lexers.adopted.insert(idx);
+            let Some(info) = self.plugins.iter().nth(idx) else {
+                continue;
+            };
+            let names = info.lexer_names().to_vec();
+            let defs = read_plugin_lexer_file(&info.filename());
+            for name in names {
+                let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
+                    continue;
+                };
+                let def = defs.iter().find(|d| d.name == name);
+                let lexer = codepp_editor::external::ExternalLexer {
+                    name: cname,
+                    // SAFETY: a loaded plugin's library stays mapped for
+                    // the process (`keep_mapped`), and the views that ask
+                    // for a lexer are the UI thread's, which is this one.
+                    create: Some(std::rc::Rc::new(move |n: &std::ffi::CStr| unsafe {
+                        factory.create(n)
+                    })),
+                    styles: def.map(|d| d.styles.clone()).unwrap_or_default(),
+                    keywords: def.map(|d| d.keywords.clone()).unwrap_or_default(),
+                    extensions: def.map(|d| d.extensions.clone()).unwrap_or_default(),
+                };
+                let taken = match codepp_editor::external::register(lexer.clone()) {
+                    Some(lang) => Some(lang),
+                    None => self.take_reserved_lexer_number(lexer),
+                };
+                if let Some(lang) = taken {
+                    tracing::info!(lexer = ?name, lang = lang.as_npp_id(), "a plugin's lexer was taken");
+                    adopted = true;
+                } else {
+                    tracing::warn!(
+                        lexer = ?name,
+                        max = codepp_editor::external::MAX_EXTERNAL_LEXERS,
+                        "a plugin's lexer was not taken: as many as there are numbers for are in use"
+                    );
+                }
+            }
+        }
+        // Shown by `show_new_plugin_lexers`, after the plugins are told.
+        self.plugin_lexers.to_show |= adopted;
+    }
+
+    /// Take for `lexer` the number of a lexer a session only reserved, when
+    /// the table is full ([`codepp_editor::external::register_over_reservation`]),
+    /// and put the tabs that held that number back to plain text: the
+    /// number now names another lexer. Such a tab showed plain text until
+    /// then, and its record forgets the reserved name at the next save.
+    fn take_reserved_lexer_number(
+        &mut self,
+        lexer: codepp_editor::external::ExternalLexer,
+    ) -> Option<LangType> {
+        let (lang, old) = codepp_editor::external::register_over_reservation(lexer)?;
+        tracing::warn!(
+            reserved = ?old,
+            lang = lang.as_npp_id(),
+            "a lexer a session named, which no plugin has given, made way for a plugin's"
+        );
+        for tab in &mut self.tabs {
+            if tab.lang == lang {
+                tab.lang = L_TEXT;
+                self.plugin_lexers.status_stale = true;
+            }
+        }
+        Some(lang)
+    }
+
+    /// What [`Self::adopt_plugin_lexers`] does once it has taken in a
+    /// lexer: give the open files the plugin lexers now claim their lexer,
+    /// and show again the tabs in front that already had one's number.
+    fn show_plugin_lexers_in_open_tabs<U: UiPlatform>(&mut self, ui: &mut U) {
+        // Open files a lexer now claims, as their extension would have
+        // chosen it had its plugin been loaded when they opened. A file
+        // still on its first load is left to its landing, which detects
+        // the language then.
+        let claimed: Vec<(usize, LangType)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.lang == L_TEXT && t.pending_load.is_none())
+            .filter_map(|(i, t)| {
+                let ext = t.path.as_deref()?.extension()?.to_str()?;
+                Some((i, codepp_editor::external::lang_for_extension(ext)?))
+            })
+            .collect();
+        for &(idx, lang) in &claimed {
+            self.set_tab_lang(ui, idx, lang);
+        }
+        // A tab that held a reserved number another lexer took over is
+        // plain text now; the status bar still named the reservation.
+        if std::mem::take(&mut self.plugin_lexers.status_stale) {
+            if let Some(idx) = self.active_tab {
+                self.show_status(ui, idx);
+            }
+        }
+        // A tab in front that already has a plugin lexer's number, from a
+        // session read before its plugin was loaded, has shown plain text
+        // until now.
+        for pane in Pane::BOTH {
+            let Some(idx) = self.front_of(pane) else {
+                continue;
+            };
+            // One just claimed was shown in its lexer by `set_tab_lang`.
+            if claimed.iter().any(|&(i, _)| i == idx) {
+                continue;
+            }
+            let tab = &self.tabs[idx];
+            if codepp_editor::external::is_available(tab.lang) {
+                let shown = in_pane(ui, pane, |ui| self.show_language(ui, idx)).flatten();
+                if let Some(buffer_id) = shown {
+                    self.pending_notifications
+                        .push(Notification::ExternalLexerBuffer { buffer_id });
+                }
+            }
+        }
     }
 
     /// Insert every loaded plugin's `FuncItem` shortcut defaults into
@@ -5521,7 +5732,10 @@ impl Shell {
             };
             self.bind_and_fill(ui, pane, idx);
             if gets_text || restyle == Some(pane) {
-                self.show_language(ui, idx);
+                if let Some(buffer_id) = self.show_language(ui, idx) {
+                    self.pending_notifications
+                        .push(Notification::ExternalLexerBuffer { buffer_id });
+                }
             }
             self.show_kept_view(ui, idx);
         }
@@ -5698,11 +5912,13 @@ impl Shell {
                 // re-attaches and the chrome refreshes.
                 if let Some(tab) = self.active() {
                     let lang = tab.lang;
+                    let buffer_id = tab.id;
                     let encoding = tab.encoding.clone();
                     let eol = tab.eol;
                     let byte_len = tab.byte_len;
                     ui.apply_lang(lang);
                     ui.update_status(lang, &encoding, eol, byte_len);
+                    self.note_external_lexer(lang, buffer_id);
                 }
             }
             Err(_) => {
@@ -7049,12 +7265,26 @@ impl Shell {
 
     /// Apply the tab at `idx`'s language to the view and show its status,
     /// for the document the view has just been bound to.
-    fn show_language<U: UiPlatform>(&self, ui: &mut U, idx: usize) {
-        let Some(tab) = self.tabs.get(idx) else {
-            return;
-        };
+    ///
+    /// Answers the tab's buffer id when the language is a plugin's lexer,
+    /// for the caller to queue `NPPN_EXTERNALLEXERBUFFER`, which Notepad++
+    /// sends each time it gives a buffer such a lexer in a view.
+    fn show_language<U: UiPlatform>(&self, ui: &mut U, idx: usize) -> Option<isize> {
+        let tab = self.tabs.get(idx)?;
         ui.apply_lang(tab.lang);
         self.show_status(ui, idx);
+        codepp_editor::external::is_available(tab.lang).then_some(tab.id as isize)
+    }
+
+    /// Queue `NPPN_EXTERNALLEXERBUFFER` for `buffer_id` when `lang` is a
+    /// plugin's lexer, as [`Self::show_language`]'s callers do.
+    fn note_external_lexer(&mut self, lang: LangType, buffer_id: i32) {
+        if codepp_editor::external::is_available(lang) {
+            self.pending_notifications
+                .push(Notification::ExternalLexerBuffer {
+                    buffer_id: buffer_id as isize,
+                });
+        }
     }
 
     /// Show the tab at `idx`'s metadata in the status bar, which is the tab
@@ -7135,7 +7365,10 @@ impl Shell {
                 tab.doc_needs_text = false;
             }
         }
-        self.show_language(ui, idx);
+        if let Some(buffer_id) = self.show_language(ui, idx) {
+            self.pending_notifications
+                .push(Notification::ExternalLexerBuffer { buffer_id });
+        }
         self.show_kept_view(ui, idx);
         if let Some(other) = other {
             self.bind_and_fill(ui, other, idx);
@@ -8598,6 +8831,15 @@ impl Shell {
     /// `&mut self.tabs` borrow can still invoke it with `&self.udl_registry`
     /// (the current sites all resolve before any conflicting borrow).
     fn detect_lang(path: &Path, registry: &codepp_udl::UdlRegistry) -> LangType {
+        // A plugin's lexer first, as Notepad++'s `getLangFromExt` looks
+        // at the external languages before its own.
+        if let Some(lang) = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(codepp_editor::external::lang_for_extension)
+        {
+            return lang;
+        }
         let builtin = LangType::from_path(path);
         if builtin != L_TEXT {
             return builtin;
@@ -8664,6 +8906,17 @@ impl Shell {
         let Some(id) = Self::lang_to_persist(tab_lang, path, registry) else {
             return (None, None);
         };
+        if id >= codepp_core::lang::L_EXTERNAL.as_npp_id() && !codepp_udl::is_udl_lang_id(id) {
+            // A plugin's lexer, by its name, which keeps its number from
+            // one run to the next whatever order the plugins load in.
+            let name = codepp_editor::external::name_of(LangType(id))
+                .map(|name| format!("{PLUGIN_LEXER_SESSION_PREFIX}{name}"))
+                .filter(|n| n.chars().count() <= codepp_core::session::MAX_LANG_NAME_CHARS);
+            if name.is_none() {
+                tracing::debug!(lang = id, "a plugin lexer's language is not persisted");
+            }
+            return (name, None);
+        }
         if !codepp_udl::is_udl_lang_id(id) {
             let name = LangType(id).session_name();
             if name.is_none() {
@@ -8738,6 +8991,18 @@ impl Shell {
             return resolved.map(|entry| LangType(entry.lang_type_id));
         }
         let name = language?;
+        if let Some(lexer) = name.strip_prefix(PLUGIN_LEXER_SESSION_PREFIX) {
+            // Reserved under its name until its plugin gives it, so the tab
+            // keeps the number the lexer will have.
+            let resolved = codepp_editor::external::reserve(lexer);
+            if resolved.is_none() {
+                tracing::warn!(
+                    lexer = ?lexer,
+                    "session.xml names a plugin lexer that cannot be kept; falling back to extension detection"
+                );
+            }
+            return resolved;
+        }
         let resolved = LangType::from_session_name(name);
         if resolved.is_none() {
             tracing::warn!(
@@ -8766,9 +9031,16 @@ impl Shell {
     /// dispatcher.
     fn lang_can_be_set(&self, lang: LangType) -> bool {
         let id = lang.as_npp_id();
+        let external = id >= codepp_core::lang::L_EXTERNAL.as_npp_id();
         Self::names_a_language(lang)
-            && (!codepp_udl::is_udl_lang_id(id)
-                || self.udl_registry.find_by_lang_type_id(id).is_some())
+            && if codepp_udl::is_udl_lang_id(id) {
+                self.udl_registry.find_by_lang_type_id(id).is_some()
+            } else if external {
+                // A plugin's lexer only once its plugin has given it.
+                codepp_editor::external::is_available(lang)
+            } else {
+                true
+            }
     }
 
     /// Where the view stood in a file and which folds were contracted, as
@@ -8892,6 +9164,7 @@ impl Shell {
         }
         tab.lang = lang;
         let buffer_id = tab.id as isize;
+        let mut shown_external = false;
         for pane in Pane::BOTH {
             if self.is_front_in(pane, idx) {
                 // The status bar shows the language of the tab in front too,
@@ -8899,8 +9172,15 @@ impl Shell {
                 // switch. The rest of the metadata is read back from the
                 // tab, so the bar keeps the encoding, EOL and length it
                 // already showed.
-                in_pane(ui, pane, |ui| self.show_language(ui, idx));
+                shown_external |= in_pane(ui, pane, |ui| self.show_language(ui, idx))
+                    .flatten()
+                    .is_some();
             }
+        }
+        // Notepad++ sends this before `NPPN_LANGCHANGED` (measured).
+        if shown_external {
+            self.pending_notifications
+                .push(Notification::ExternalLexerBuffer { buffer_id });
         }
         self.pending_notifications
             .push(Notification::LangChanged { buffer_id });
@@ -10888,6 +11168,7 @@ impl Shell {
         // `restore_dirty_with_text`'s `ui.apply_lang(lang)` call.
         ui.apply_lang(resolved_lang);
         ui.update_status(resolved_lang, &encoding, eol, byte_len);
+        self.note_external_lexer(resolved_lang, id);
         self.show_kept_view(ui, new_idx);
         // External-edit detection on the backup file itself. If
         // another program touched the recovery file between our
@@ -11038,6 +11319,7 @@ impl Shell {
         self.unsaved_restore_ids.insert(id);
         ui.apply_lang(lang);
         ui.update_status(lang, &encoding, eol, byte_len);
+        self.note_external_lexer(lang, id);
         self.show_kept_view(ui, new_idx);
         // Watch the file so a future external edit prompts a
         // reload, matching the behaviour of a fresh disk-load
@@ -12735,11 +13017,17 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
     }
 
     fn language_name(&self, lang: i32) -> Option<&'static str> {
-        LangType(lang).language_name()
+        // A plugin's lexer is called by its name, for both, as Notepad++
+        // answers (measured).
+        LangType(lang)
+            .language_name()
+            .or_else(|| codepp_editor::external::name_of(LangType(lang)))
     }
 
     fn language_desc(&self, lang: i32) -> Option<&'static str> {
-        LangType(lang).language_desc()
+        LangType(lang)
+            .language_desc()
+            .or_else(|| codepp_editor::external::name_of(LangType(lang)))
     }
 
     fn current_user_lang_name(&self) -> Option<String> {
@@ -22414,6 +22702,220 @@ mod tests {
         assert_eq!(buf[fits], 0, "the write does not end where the probe said");
         assert!(buf[fits + 1..].iter().all(|&c| c == 0xAAAA));
         String::from_utf16(&buf[..fits]).unwrap()
+    }
+
+    /// A lexer a plugin gave, as [`Shell::adopt_plugin_lexers`] registers
+    /// one: named `name`, chosen for `extensions`, its factory making no
+    /// lexer, which a [`FakeUi`] never asks for anyway.
+    fn register_test_lexer(name: &str, extensions: &[&str]) -> LangType {
+        codepp_editor::external::register(codepp_editor::external::ExternalLexer {
+            create: Some(std::rc::Rc::new(|_| std::ptr::null_mut())),
+            extensions: extensions.iter().map(|e| (*e).to_string()).collect(),
+            ..codepp_editor::external::ExternalLexer::named(std::ffi::CString::new(name).unwrap())
+        })
+        .expect("room for the lexer")
+    }
+
+    #[test]
+    fn a_plugin_lexer_is_chosen_and_announced_as_notepad_plus_plus_does() {
+        use codepp_core::lang::{L_CPP, L_EXTERNAL};
+        use codepp_plugin_host::dispatch::{
+            NPPM_GETCURRENTLANGTYPE, NPPM_GETLANGUAGEDESC, NPPM_GETLANGUAGENAME,
+            NPPM_SETCURRENTLANGTYPE,
+        };
+        codepp_editor::external::clear_for_test();
+        let csv = register_test_lexer("Csvish", &["csv", "cpp"]);
+        assert_eq!(csv, L_EXTERNAL);
+        let empty = codepp_udl::UdlRegistry::new();
+        // By extension, and before the built-in languages, as Notepad++'s
+        // `getLangFromExt` looks at the external ones first.
+        assert_eq!(Shell::detect_lang(Path::new("a.CSV"), &empty), csv);
+        assert_eq!(Shell::detect_lang(Path::new("a.cpp"), &empty), csv);
+        assert_eq!(Shell::detect_lang(Path::new("a.hpp"), &empty), L_CPP);
+
+        let mut shell = shell_with_synthetic_tabs(2, Some(1));
+        let mut ui = FakeUi::default();
+        let id = shell.tabs[1].id as isize;
+        assert!(shell.set_active_lang(&mut ui, csv));
+        assert_eq!(ui.apply_lang_calls, [csv]);
+        let queued = shell.take_notifications();
+        assert!(
+            matches!(
+                queued.as_slice(),
+                [
+                    Notification::ExternalLexerBuffer { buffer_id: a },
+                    Notification::LangChanged { buffer_id: b },
+                ] if *a == id && *b == id
+            ),
+            "NPPN_EXTERNALLEXERBUFFER, then NPPN_LANGCHANGED: {queued:?}"
+        );
+        let mut lang = 0i32;
+        assert_eq!(
+            plugin_call(
+                &mut shell,
+                &mut ui,
+                NPPM_GETCURRENTLANGTYPE,
+                0,
+                std::ptr::addr_of_mut!(lang) as isize,
+            ),
+            1
+        );
+        assert_eq!(lang, L_EXTERNAL.as_npp_id(), "a plugin is told L_EXTERNAL");
+        for msg in [NPPM_GETLANGUAGENAME, NPPM_GETLANGUAGEDESC] {
+            assert_eq!(
+                language_label(&mut shell, &mut ui, msg, csv.as_npp_id()),
+                "Csvish"
+            );
+        }
+        // Back to Normal Text, then by the plugin message, which takes it.
+        assert!(shell.set_active_lang(&mut ui, L_TEXT));
+        let _ = shell.take_notifications();
+        assert_eq!(
+            plugin_call(
+                &mut shell,
+                &mut ui,
+                NPPM_SETCURRENTLANGTYPE,
+                0,
+                csv.as_npp_id() as isize
+            ),
+            1
+        );
+        assert_eq!(shell.active().unwrap().lang, csv);
+        // A number no plugin has given a lexer for is no language.
+        let next = LangType(L_EXTERNAL.as_npp_id() + 1);
+        assert!(!shell.set_active_lang(&mut ui, next));
+        assert_eq!(shell.active().unwrap().lang, csv);
+        codepp_editor::external::clear_for_test();
+    }
+
+    #[test]
+    fn a_session_full_of_lexer_names_makes_way_for_a_plugins_lexer() {
+        use codepp_core::lang::L_EXTERNAL;
+        codepp_editor::external::clear_for_test();
+        let reg = codepp_udl::UdlRegistry::new();
+        let mut squatted = Vec::new();
+        for i in 0..codepp_editor::external::MAX_EXTERNAL_LEXERS {
+            squatted.push(
+                Shell::resolve_persisted_lang(Some(&format!("plugin:Squat{i}")), None, &reg)
+                    .expect("a number reserved"),
+            );
+        }
+        let last = *squatted.last().unwrap();
+        let mut shell = shell_with_synthetic_tabs(2, Some(0));
+        shell.tabs[0].lang = last;
+        shell.tabs[1].lang = L_EXTERNAL;
+        let lexer = codepp_editor::external::ExternalLexer {
+            create: Some(std::rc::Rc::new(|_| std::ptr::null_mut())),
+            ..codepp_editor::external::ExternalLexer::named(std::ffi::CString::new("Real").unwrap())
+        };
+        assert_eq!(codepp_editor::external::register(lexer.clone()), None);
+        assert_eq!(shell.take_reserved_lexer_number(lexer), Some(last));
+        assert_eq!(codepp_editor::external::name_of(last), Some("Real"));
+        assert_eq!(
+            shell.tabs[0].lang, L_TEXT,
+            "the tab that held the number is plain text again, not the new lexer"
+        );
+        assert_eq!(
+            shell.tabs[1].lang, L_EXTERNAL,
+            "another reservation's tab keeps it"
+        );
+        // The tab in front showed the reservation's name; it shows plain
+        // text once the new lexer is shown.
+        let mut ui = FakeUi::default();
+        shell.show_plugin_lexers_in_open_tabs(&mut ui);
+        assert_eq!(
+            ui.status_calls.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [L_TEXT],
+            "the status bar repainted for the tab in front"
+        );
+        ui.status_calls.clear();
+        shell.show_plugin_lexers_in_open_tabs(&mut ui);
+        assert!(ui.status_calls.is_empty(), "once");
+        codepp_editor::external::clear_for_test();
+    }
+
+    #[test]
+    fn a_plugin_lexer_is_kept_by_name_and_waits_for_its_plugin() {
+        use codepp_core::lang::L_EXTERNAL;
+        codepp_editor::external::clear_for_test();
+        let reg = codepp_udl::UdlRegistry::new();
+        let csv = register_test_lexer("Csvish", &["csv"]);
+        // Written by name, never by number; the extension's own default
+        // is written as nothing at all.
+        assert_eq!(
+            Shell::persisted_lang_fields(csv, Some(Path::new("a.txt")), &reg),
+            (Some("plugin:Csvish".to_string()), None)
+        );
+        assert_eq!(
+            Shell::persisted_lang_fields(csv, Some(Path::new("a.csv")), &reg),
+            (None, None)
+        );
+        assert_eq!(
+            Shell::resolve_persisted_lang(Some("plugin:Csvish"), None, &reg),
+            Some(csv)
+        );
+        // A lexer whose plugin is not loaded yet keeps its number, and
+        // nothing can choose it until its plugin gives it.
+        let later = Shell::resolve_persisted_lang(Some("plugin:Later"), None, &reg)
+            .expect("reserved for its plugin");
+        assert_eq!(later, LangType(L_EXTERNAL.as_npp_id() + 1));
+        assert!(!codepp_editor::external::is_available(later));
+        let mut shell = shell_with_synthetic_tabs(1, Some(0));
+        let mut ui = FakeUi::default();
+        assert!(
+            !shell.set_active_lang(&mut ui, later),
+            "nothing to choose yet"
+        );
+        // A session saved meanwhile keeps the name it read.
+        shell.tabs[0].lang = later;
+        assert_eq!(
+            Shell::persisted_lang_fields(later, Some(Path::new("a.txt")), &reg),
+            (Some("plugin:Later".to_string()), None)
+        );
+        // Its plugin loads: the number is the lexer's, and the tab in
+        // front is shown in it.
+        assert_eq!(register_test_lexer("Later", &["later"]), later);
+        shell.show_plugin_lexers_in_open_tabs(&mut ui);
+        assert_eq!(ui.apply_lang_calls, [later]);
+        assert!(matches!(
+            shell.take_notifications().as_slice(),
+            [Notification::ExternalLexerBuffer { buffer_id }] if *buffer_id == 1
+        ));
+        // A name no lexer can have is no language.
+        assert_eq!(
+            Shell::resolve_persisted_lang(Some("plugin:"), None, &reg),
+            None
+        );
+        // A name too long for `@language` is not written.
+        let long = "x".repeat(60);
+        let long_lang = register_test_lexer(&long, &[]);
+        assert_eq!(
+            Shell::persisted_lang_fields(long_lang, Some(Path::new("a.txt")), &reg),
+            (None, None)
+        );
+        codepp_editor::external::clear_for_test();
+    }
+
+    #[test]
+    fn a_lexer_its_plugin_gives_claims_the_open_files_it_lists() {
+        codepp_editor::external::clear_for_test();
+        let mut shell = shell_with_synthetic_tabs(3, Some(0));
+        let mut ui = FakeUi::default();
+        shell.tabs[0].path = Some(PathBuf::from("/tmp/a.csv"));
+        shell.tabs[1].path = Some(PathBuf::from("/tmp/b.csv"));
+        shell.tabs[1].pending_load = Some(9);
+        shell.tabs[2].path = Some(PathBuf::from("/tmp/c.csv"));
+        shell.tabs[2].lang = codepp_core::lang::L_CPP;
+        let csv = register_test_lexer("Csvish", &["csv"]);
+        shell.show_plugin_lexers_in_open_tabs(&mut ui);
+        // The one in Normal Text, not the one still loading (its landing
+        // detects it) nor the one the user gave another language.
+        assert_eq!(
+            shell.tabs.iter().map(|t| t.lang).collect::<Vec<_>>(),
+            [csv, L_TEXT, codepp_core::lang::L_CPP]
+        );
+        assert_eq!(ui.apply_lang_calls, [csv], "the tab in front re-lexed once");
+        codepp_editor::external::clear_for_test();
     }
 
     #[test]

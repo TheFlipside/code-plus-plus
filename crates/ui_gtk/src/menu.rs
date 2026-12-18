@@ -2391,7 +2391,8 @@ fn build_language_menu(bar: &gtk::MenuBar, window: &gtk::Window) {
     }
 
     menu.append(&gtk::SeparatorMenuItem::new());
-    menu.append(&build_udl_submenu(window));
+    let udl_entry = build_udl_submenu(window);
+    menu.append(&udl_entry);
 
     // Everything appended so far is the fixed prefix. Loaded UDLs are
     // spliced in below it on every open (they live in a dynamic id space
@@ -2399,13 +2400,26 @@ fn build_language_menu(bar: &gtk::MenuBar, window: &gtk::Window) {
     // the only way to select one is to pick it here). Captured rather than
     // hard-coded because the count depends on how `LANG_TABLE`'s labels
     // happen to group into letters.
-    let fixed_count = menu.children().len();
+    //
+    // A plugin's lexer gets a row the first open after its plugin loads,
+    // into its letter submenu or among the top-level rows, which moves the
+    // "User-Defined language" entry down: the UDL rows start after wherever
+    // it is now.
+    let lexer_rows: std::rc::Rc<std::cell::RefCell<Vec<(i32, gtk::CheckMenuItem)>>> =
+        std::rc::Rc::default();
     menu.connect_show(move |menu| {
         crate::at_callback_boundary("menu:build_language_menu:show", (), || {
+            add_plugin_lexer_rows(menu, &mut lexer_rows.borrow_mut());
+            let fixed_count = menu
+                .children()
+                .iter()
+                .position(|c| c == udl_entry.upcast_ref::<gtk::Widget>())
+                .map_or(menu.children().len(), |p| p + 1);
             // Rebuild the UDL rows first so freshly-added rows get marked in the
             // same pass — GTK marks from a captured item list, unlike Cocoa's
             // `validateMenuItem:` which reads live state per item.
             let mut all = items.clone();
+            all.extend(lexer_rows.borrow().iter().cloned());
             all.extend(rebuild_udl_rows(menu, fixed_count));
             let active = with_state(|st| st.shell.active().map(|t| t.lang.as_npp_id())).flatten();
             set_language_marks(&all, active);
@@ -2447,6 +2461,61 @@ fn rebuild_udl_rows(menu: &gtk::Menu, fixed_count: usize) -> Vec<(i32, gtk::Chec
     }
     menu.show_all();
     items
+}
+
+/// Give the Language menu a row for each lexer a plugin has given that has
+/// none yet (`rows` holds those already given one), where Notepad++ puts
+/// it: into the letter submenu of its first letter when there is one, else
+/// among the top-level rows in alphabetical order, before the separator
+/// above "User-Defined language". Names compare regardless of ASCII case.
+fn add_plugin_lexer_rows(menu: &gtk::Menu, rows: &mut Vec<(i32, gtk::CheckMenuItem)>) {
+    for (lang, name) in codepp_editor::external::available() {
+        let lang_id = lang.as_npp_id();
+        if rows.iter().any(|(id, _)| *id == lang_id) {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        let first = first_letter(name);
+        let mut target = menu.clone();
+        let mut children = target.children();
+        let mut x = 2;
+        let mut descended = false;
+        while x < children.len() {
+            let child = &children[x];
+            if child.is::<gtk::SeparatorMenuItem>() {
+                break;
+            }
+            let Some(item) = child.downcast_ref::<gtk::MenuItem>() else {
+                x += 1;
+                continue;
+            };
+            let title = item.label().map(|l| l.to_string()).unwrap_or_default();
+            if !descended && title.chars().count() == 1 && title.starts_with(first) {
+                if let Some(sub) = item.submenu().and_then(|s| s.downcast::<gtk::Menu>().ok()) {
+                    target = sub;
+                    children = target.children();
+                    x = 0;
+                    descended = true;
+                    continue;
+                }
+            }
+            if key < title.to_ascii_lowercase() {
+                break;
+            }
+            x += 1;
+        }
+        let label = codepp_shell::sanitize_str_for_display(name);
+        let row = gtk::CheckMenuItem::with_label(&label);
+        row.set_draw_as_radio(true);
+        row.connect_activate(move |_| {
+            crate::at_callback_boundary("menu:plugin_lexer:activate", (), || {
+                apply_language(lang_id);
+            });
+        });
+        target.insert(&row, i32::try_from(x).unwrap_or(i32::MAX));
+        row.show();
+        rows.push((lang_id, row));
+    }
 }
 
 /// Uppercased first character of a language label, for letter grouping.

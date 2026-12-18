@@ -336,6 +336,47 @@ __declspec(noinline) int codepp_guard_ptr(const void *(*f)(void), const void **r
     }
 }
 
+/* Lexilla's three entry points, `__stdcall` as Lexilla declares them
+ * (on x64 the same as the C convention). */
+
+__declspec(noinline) int codepp_guard_lexer_count(int(__stdcall *f)(void), int *result,
+                                                  CodeppPluginFault *out)
+{
+    out->code = 0;
+    __try {
+        *result = f();
+        return 0;
+    } __except (filter(GetExceptionInformation(), out, (void *)codepp_guard_lexer_count)) {
+        return 1;
+    }
+}
+
+__declspec(noinline) int codepp_guard_lexer_name(void(__stdcall *f)(unsigned int, char *, int),
+                                                 unsigned int index, char *name, int len,
+                                                 CodeppPluginFault *out)
+{
+    out->code = 0;
+    __try {
+        f(index, name, len);
+        return 0;
+    } __except (filter(GetExceptionInformation(), out, (void *)codepp_guard_lexer_name)) {
+        return 1;
+    }
+}
+
+__declspec(noinline) int codepp_guard_create_lexer(void *(__stdcall *f)(const char *),
+                                                   const char *name, void **result,
+                                                   CodeppPluginFault *out)
+{
+    out->code = 0;
+    __try {
+        *result = f(name);
+        return 0;
+    } __except (filter(GetExceptionInformation(), out, (void *)codepp_guard_create_lexer)) {
+        return 1;
+    }
+}
+
 /* setInfo takes NppData, three window handles, by value. */
 typedef struct {
     HWND npp;
