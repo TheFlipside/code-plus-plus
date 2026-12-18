@@ -27406,8 +27406,11 @@ mod tests {
     #[test]
     fn a_file_landing_on_typed_work_at_the_tab_cap_fails_the_open() {
         let dir = tempfile::tempdir().unwrap();
-        // A bidi override in the name, which the error has to show sanitized.
-        let path = dir.path().join("f\u{202E}txt.exe");
+        // A bidi override in the name, which the error has to show
+        // sanitized. The name ends in `.txt`: one that disguises an `.exe`
+        // gets the file quarantined by Windows Defender, and after a few
+        // runs the test program with it (DESIGN.md §7.4).
+        let path = dir.path().join("f\u{202E}dm.txt");
         std::fs::write(&path, "f\n").unwrap();
         let mut shell = shell_with_synthetic_tabs(MAX_OPEN_TABS, Some(0));
         let mut ui = FakeUi::default();
