@@ -80,8 +80,10 @@ OPTIONS:
 
 EXIT STATUS:
     0 every plugin loaded and nothing failed; 1 a failure (see the
-    `failure:` lines); 2 bad arguments; 3 a step timed out. A plugin that
-    crashes the process ends it with the crash's own status.
+    `failure:` lines); 2 bad arguments; 3 a step timed out. A crash in a
+    plugin that the host catches, as Notepad++ catches one, is a `crash:`
+    line and a failure. One it does not catch ends the process with the
+    crash's own status.
 ";
 
 /// What the command line asked for.

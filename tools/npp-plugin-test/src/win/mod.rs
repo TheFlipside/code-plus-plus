@@ -160,6 +160,19 @@ thread_local! {
     static HARNESS_SENDING: Cell<bool> = const { Cell::new(false) };
     /// `--interactive`: the window is the user's to close.
     static INTERACTIVE: Cell<bool> = const { Cell::new(false) };
+    /// Crashes in a plugin the host caught, for the report.
+    static CRASHES: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The host's reporter: a caught crash is recorded for the report rather
+/// than shown in a box, which would only stop an unattended run.
+fn record_crash(crash: &codepp_plugin_host::PluginCrash) {
+    let place = crash
+        .place()
+        .map(|place| format!(", at {place}"))
+        .unwrap_or_default();
+    let line = format!("{} {}{place}", crash.plugin, crash.summary());
+    CRASHES.with(|c| c.borrow_mut().push((line, crash.entry.while_loading())));
 }
 
 /// Borrow the harness for `f`, or `None` when it is already borrowed —
@@ -218,6 +231,11 @@ impl Run {
         if let Some(watchdog) = self.watchdog.take() {
             let late = watchdog.stop().split_off(self.dialogs_reported);
             self.report.add_late_dialogs(late);
+        }
+        // A crash the host caught in the teardown, in a plugin's
+        // `NPPN_SHUTDOWN` say, is a failure like any other.
+        for (crash, _) in CRASHES.take() {
+            self.report.fail(crash);
         }
         // The scratch folder stays, lock and all. The staged libraries are
         // mapped, and so locked, until the process exits; removing what
@@ -316,6 +334,7 @@ impl Steps<'_> {
 #[must_use]
 pub fn run(options: &Options) -> Run {
     capture::install(options.verbose);
+    codepp_plugin_host::set_crash_reporter(record_crash);
     sweep_stale_scratch();
     INTERACTIVE.set(options.interactive);
     let mut outcome = Run {
@@ -1059,6 +1078,7 @@ fn collect(report: &mut Report, staged: &[Staged]) {
     }
     report.unhandled = crate::report::tally(unhandled);
     report.host_warnings = warnings;
+    report.crashes = CRASHES.take();
 
     let _ = with_state(|h| {
         for s in staged {

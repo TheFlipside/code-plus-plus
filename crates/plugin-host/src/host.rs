@@ -13,8 +13,9 @@
 //!
 //! Platform-neutral: discovery and lifecycle go through
 //! `codepp_platform::DynLib` (whose Windows/Unix arms this crate does
-//! not care about) and `std::panic::catch_unwind`, with no OS-specific
-//! code. Unconditional since Phase 5's GTK/Linux host port.
+//! not care about), with no OS-specific code but the crash guard around
+//! each call into a plugin ([`crate::guard`]). Unconditional since Phase
+//! 5's GTK/Linux host port.
 
 use std::mem::ManuallyDrop;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -879,7 +880,6 @@ impl PluginHost {
                     .push(pending.path.clone());
                 Ok(Some(PluginReady {
                     idx: pending.idx,
-                    path: pending.path.clone(),
                     be_notified,
                 }))
             }
@@ -952,8 +952,8 @@ impl PluginHost {
     /// Find the `FuncItem` matching `cmd_id` across all loaded plugins
     /// and return its callback. The callback is a plain C function
     /// pointer; the caller must invoke it from the UI thread (parity
-    /// with Notepad++) and may want to wrap the call in
-    /// `catch_unwind` to keep panics from unwinding across the FFI.
+    /// with Notepad++). Called this way, a crash in it is not caught:
+    /// [`crate::PluginCommand::run`] is what catches one.
     #[must_use]
     pub fn lookup_cmd(&self, cmd_id: i32) -> Option<crate::ffi::PluginCmd> {
         self.lookup_command(cmd_id).map(|command| command.func)
@@ -1151,14 +1151,12 @@ pub struct PluginReady {
     /// Registry index, marked as the calling plugin while its handler
     /// runs — see [`crate::caller`].
     idx: usize,
-    /// Only for the log line on a panicking handler.
-    path: std::path::PathBuf,
     be_notified: crate::ffi::BeNotifiedFn,
 }
 
 impl PluginReady {
     fn notify(&self, npp_handle: crate::ffi::Hwnd, code: u32, id_from: usize) {
-        let sci = SCNotification {
+        let mut sci = SCNotification {
             nmhdr: SciNotifyHeader {
                 hwnd_from: npp_handle,
                 id_from,
@@ -1173,16 +1171,9 @@ impl PluginReady {
         // `execute_load`, its library is still mapped (a library is
         // never unmapped once mapped: `keep_mapped`), and the
         // `SCNotification` is `#[repr(C)]` and lives on this stack
-        // frame through the synchronous call.
-        let result = catch_unwind(AssertUnwindSafe(|| unsafe {
-            (self.be_notified)(&raw const sci);
-        }));
-        if result.is_err() {
-            // Same warn-on-panic posture as `notify_all`: the caller
-            // is told the load succeeded either way, so a plugin that
-            // dies during its own init would otherwise be invisible.
-            tracing::warn!(path = ?self.path, code = code, "plugin panicked in beNotified");
-        }
+        // frame through the synchronous call. A crash in it is caught
+        // and reported (`crate::guard`), and the load stands.
+        unsafe { crate::guard::notify(self.idx, self.be_notified, &raw mut sci) };
     }
 }
 
@@ -1405,6 +1396,8 @@ pub fn execute_load(
     // handler or timer of its own, which no call of the host's marks —
     // for the first `MAX_ROUTED_PLUGINS` plugins found.
     let dispatch = dispatch.map(|router| crate::caller::plugin_route(pending.idx, router));
+    // The name a crash report gives the plugin, from here on.
+    crate::guard::name_plugin(pending.idx, file_name_of(&pending.path));
     load_inner(pending, npp_data, dispatch)
 }
 
@@ -1483,11 +1476,11 @@ fn install_dispatch(lib: &DynLib, dispatch: Option<crate::ffi::HostDispatchFn>, 
 ///
 /// The order — isUnicode, getName, setInfo, getFuncsArray — was
 /// measured with a probe plugin loaded into a real Notepad++. Code++
-/// used to call setInfo first and never called isUnicode at all. Each
-/// FFI call is wrapped in `catch_unwind` so a Rust-authored plugin that
-/// panics doesn't unwind across the C ABI (that's UB; DESIGN.md §6.5).
-/// C++ plugins that throw past their own ABI are out of scope — broken
-/// in Notepad++ too.
+/// used to call setInfo first and never called isUnicode at all. A
+/// crash in any of them is caught and reported where Notepad++ catches
+/// one ([`crate::guard`]), and the plugin is not loaded, as there. A
+/// Rust plugin's panic is not caught: it cannot unwind out of a plain
+/// `extern "C"` function, and aborts the process inside the plugin.
 ///
 /// An ANSI plugin is refused before any other entry point runs, which
 /// is also what Notepad++ does (it stops at the same call and reports
@@ -1503,6 +1496,7 @@ fn install_dispatch(lib: &DynLib, dispatch: Option<crate::ffi::HostDispatchFn>, 
 /// `isUnicode`, and either may have started something that would
 /// outlive an unmap. Notepad++ unmaps it.
 fn run_init_entry_points(
+    steps: &crate::guard::LoadSteps<'_>,
     is_unicode: IsUnicodeFn,
     get_name: GetNameFn,
     set_info: SetInfoFn,
@@ -1510,12 +1504,9 @@ fn run_init_entry_points(
     npp_data: NppData,
     accepted: impl FnOnce(),
 ) -> Result<(String, *mut FuncItem, i32), String> {
-    let unicode = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: is_unicode has the C ABI declared in
-        // PluginInterface.h and takes no arguments.
-        unsafe { is_unicode() }
-    }))
-    .map_err(|_| "plugin panicked in isUnicode".to_string())?;
+    // SAFETY: is_unicode has the C ABI declared in PluginInterface.h
+    // and takes no arguments.
+    let unicode = unsafe { steps.is_unicode(is_unicode) }?;
     if unicode == 0 {
         return Err(
             "isUnicode returned FALSE: an ANSI plugin, which a Unicode host cannot load"
@@ -1524,41 +1515,23 @@ fn run_init_entry_points(
     }
     accepted();
 
-    // getName — wide-char string the host displays in the menu.
-    let name = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: pointer is documented to remain valid for the
-        // plugin's lifetime (per PluginInterface.h). We copy the
-        // bytes into an owned String immediately so we don't hold
-        // the pointer past this call.
-        unsafe {
-            let p = get_name();
-            if p.is_null() {
-                "<unnamed>".to_string()
-            } else {
-                wide_to_string(p)
-            }
-        }
-    }))
-    .map_err(|_| "plugin panicked in getName".to_string())?;
+    // getName — wide-char string the host displays in the menu,
+    // copied at once.
+    // SAFETY: get_name has the C ABI declared in PluginInterface.h, and
+    // its answer is documented to stay valid for the plugin's lifetime.
+    let name = unsafe { steps.get_name(get_name) }?.unwrap_or_else(|| "<unnamed>".to_string());
 
     // setInfo — the plugin stashes the host handles before it is
     // asked for its menu items.
-    catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: set_info has the C ABI declared in
-        // PluginInterface.h; npp_data is a valid #[repr(C)] NppData
-        // by construction.
-        unsafe { set_info(npp_data) }
-    }))
-    .map_err(|_| "plugin panicked in setInfo".to_string())?;
+    // SAFETY: set_info has the C ABI declared in PluginInterface.h;
+    // npp_data is a valid #[repr(C)] NppData by construction.
+    unsafe { steps.set_info(set_info, npp_data) }?;
 
     // getFuncsArray — plugin returns a pointer to its menu items.
     let mut count: i32 = 0;
-    let raw = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: get_funcs_array signature declared in ffi; count
-        // is a valid out-pointer.
-        unsafe { get_funcs_array(&raw mut count) }
-    }))
-    .map_err(|_| "plugin panicked in getFuncsArray".to_string())?;
+    // SAFETY: get_funcs_array signature declared in ffi; count is a
+    // valid out-pointer.
+    let raw = unsafe { steps.get_funcs_array(get_funcs_array, &mut count) }?;
     Ok((name, raw, count))
 }
 
@@ -1626,7 +1599,11 @@ fn load_inner(
     // `SendMessage` transport is live for every message it could send
     // (NPPN_READY's beNotified, menu commands) — and a plugin refused
     // as ANSI is never handed a live route into the host at all.
+    let steps = crate::guard::LoadSteps {
+        name: &file_name_of(path),
+    };
     let (name, raw, count) = run_init_entry_points(
+        &steps,
         is_unicode,
         get_name,
         set_info,
@@ -1837,32 +1814,6 @@ fn file_name_of(path: &Path) -> String {
 /// file name compares by — see [`PluginInfo::module_key`].
 fn module_key_of(path: &Path) -> String {
     codepp_core::shortcuts::module_key(&file_name_of(path))
-}
-
-/// Decode a null-terminated wide-char string (`*const u16`) into an
-/// owned UTF-8 `String`. Bounded scan to 4096 chars to avoid running
-/// off into arbitrary memory if the plugin returns an unterminated
-/// pointer; truncation is preferable to a buffer over-read.
-unsafe fn wide_to_string(mut p: *const u16) -> String {
-    if p.is_null() {
-        return String::new();
-    }
-    let mut units = Vec::with_capacity(64);
-    let max = 4096;
-    let mut count = 0;
-    // SAFETY: bounded by `max`; null-terminator stops the loop.
-    unsafe {
-        while count < max {
-            let c = *p;
-            if c == 0 {
-                break;
-            }
-            units.push(c);
-            p = p.add(1);
-            count += 1;
-        }
-    }
-    String::from_utf16_lossy(&units)
 }
 
 // The shortcut snapshot and the id allocators, on every platform. The
@@ -2428,11 +2379,7 @@ mod load_order_tests {
     }
 
     fn ready(idx: usize, be_notified: crate::ffi::BeNotifiedFn) -> PluginReady {
-        PluginReady {
-            idx,
-            path: PathBuf::from("recorder"),
-            be_notified,
-        }
+        PluginReady { idx, be_notified }
     }
 
     /// Notepad++'s startup order, as measured: each notification is a
@@ -2775,10 +2722,10 @@ mod load_order_tests {
                 .unwrap_or_else(|| panic!("run_init_entry_points no longer calls {call}"))
         };
         let (unicode, name, info, funcs) = (
-            at("unsafe { is_unicode() }"),
-            at("let p = get_name();"),
-            at("unsafe { set_info(npp_data) }"),
-            at("unsafe { get_funcs_array(&raw mut count) }"),
+            at("steps.is_unicode(is_unicode)"),
+            at("steps.get_name(get_name)"),
+            at("steps.set_info(set_info, npp_data)"),
+            at("steps.get_funcs_array(get_funcs_array, &mut count)"),
         );
         assert!(
             unicode < name && name < info && info < funcs,

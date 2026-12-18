@@ -4,9 +4,8 @@
 //!
 //! **Outbound** ([`notify_all`]): Code++ events become a [`Notification`]
 //! and the dispatcher synthesizes an `SCNotification`, then calls every
-//! loaded plugin's `beNotified` entry point. Each call is wrapped in
-//! `catch_unwind` so a Rust-authored plugin that panics doesn't unwind
-//! across the C ABI (see DESIGN.md §6.5).
+//! loaded plugin's `beNotified` entry point. A crash in one is caught
+//! and reported where Notepad++ catches one ([`crate::guard`]).
 //!
 //! **Inbound** ([`dispatch_nppm`]): plugins call `SendMessage(npp_handle,
 //! NPPM_*, wParam, lParam)`. The Win32 `wnd_proc` routes those messages
@@ -30,7 +29,6 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
 use codepp_editor::{CursorText, CURSOR_TEXT_MAX_UNITS};
@@ -692,8 +690,8 @@ pub struct DockDialogParams {
     /// on the next `NPPM_DMMUPDATEDISPINFO`, and whatever now
     /// occupies those bytes is walked as if it were the
     /// `psz_*` pointers. That is an access violation, which is a
-    /// hardware exception rather than a panic, so no `catch_unwind`
-    /// anywhere makes it recoverable. The ABI leaves no room for a
+    /// hardware exception in the host's own code, which
+    /// [`crate::guard`] does not catch. The ABI leaves no room for a
     /// stronger guarantee; the honest mitigation is that the
     /// contract is stated where a plugin author reads it.
     ///
@@ -1093,10 +1091,9 @@ impl NotifyTargets {
     /// to every snapshotted plugin. `npp_hwnd` is set as `nmhdr.hwndFrom`
     /// so plugins can identify the host window.
     ///
-    /// Each plugin call is wrapped in `catch_unwind`; a panic logs a
-    /// warning but does not abort the iteration — one misbehaving
-    /// plugin must not block notifications to its peers (parity with
-    /// Notepad++).
+    /// Each plugin is handed a copy of its own, as Notepad++ hands each
+    /// one, and a crash in one is caught and reported where Notepad++
+    /// catches one ([`crate::guard`]): the others are still told.
     pub fn deliver(&self, notification: &Notification, npp_hwnd: Hwnd) {
         // Nothing of Scintilla's is passed on once the shutdown is
         // announced, as Notepad++ tells its plugins nothing after it.
@@ -1127,17 +1124,13 @@ impl NotifyTargets {
             )
             .entered();
             let _calling = crate::caller::CallingPlugin::enter(*idx);
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: `be_notified` has the C ABI declared in
-                // PluginInterface.h and its DLL is still mapped (see
-                // the type docs); `&sci` points to a valid #[repr(C)]
-                // SCNotification and stays live for the duration of
-                // the call (no thread spawning, no async).
-                unsafe { be_notified(&raw const sci) }
-            }));
-            if result.is_err() {
-                tracing::warn!(plugin = ?label, "plugin panicked in beNotified");
-            }
+            let mut copy = sci;
+            // SAFETY: `be_notified` has the C ABI declared in
+            // PluginInterface.h and its DLL is still mapped (see the
+            // type docs); `copy` is a valid #[repr(C)] SCNotification
+            // that stays live for the duration of the call (no thread
+            // spawning, no async), and is the plugin's to write.
+            unsafe { crate::guard::notify(*idx, *be_notified, &raw mut copy) };
         }
     }
 }

@@ -174,10 +174,13 @@ impl PluginCommand {
     /// `PluginHost` the command came from is alive. Its library is
     /// mapped at least that long; today, for the rest of the process,
     /// since a library is never unmapped once it is mapped.
+    ///
+    /// A crash in the command is caught and reported where Notepad++
+    /// catches one ([`crate::guard`]).
     pub unsafe fn run(self) {
         let _calling = CallingPlugin::enter(self.owner);
         // SAFETY: forwarded from the caller; `func` takes no arguments.
-        unsafe { (self.func)() };
+        unsafe { crate::guard::run_command(self.owner, self.func) };
     }
 }
 
@@ -211,13 +214,10 @@ impl PluginMessageProc {
     /// Call the plugin's `messageProc(msg, wparam, lparam)` as that
     /// plugin, marked with [`CallingPlugin`] for the length of the call.
     ///
-    /// No `catch_unwind` sits around the call, because it could never
-    /// catch anything: `messageProc` is a plain `extern "C"` function,
-    /// and a panic cannot unwind out of one — it aborts the process
-    /// inside the plugin, before control would return here. The same
-    /// holds for [`PluginCommand::run`] and for Win32's `SendMessageW`
-    /// to a plugin's window. A wrapper would only suggest a guarantee
-    /// that does not exist.
+    /// A crash in it is caught and reported where Notepad++ catches one,
+    /// and the answer is then 0 ([`crate::guard`]). A Rust plugin's panic
+    /// is not: it cannot unwind out of the plain `extern "C"` function and
+    /// aborts the process inside the plugin.
     ///
     /// # Safety
     ///
@@ -231,7 +231,7 @@ impl PluginMessageProc {
         let _calling = CallingPlugin::enter(self.owner);
         // SAFETY: forwarded from the caller; `func` is the plugin's
         // exported `messageProc`, whose C signature this matches.
-        unsafe { (self.func)(msg, wparam, lparam) }
+        unsafe { crate::guard::message(self.owner, self.func, msg, wparam, lparam) }
     }
 
     /// Tell the plugin that the menu command `id`, one a plugin allocated

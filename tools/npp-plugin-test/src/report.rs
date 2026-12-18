@@ -76,6 +76,10 @@ pub struct Report {
     pub dialogs: Vec<DialogReport>,
     /// Warnings and errors the host logged: `(text, count)`.
     pub host_warnings: Vec<(String, u32)>,
+    /// Crashes in a plugin that the host caught, as Notepad++ catches
+    /// them: what crashed, where, and how, and whether it happened while
+    /// the plugin loaded, which its load's failure already reports.
+    pub crashes: Vec<(String, bool)>,
     /// The harness buffer's text after the last step.
     pub buffer: Option<String>,
     /// Why the run failed, if it did.
@@ -268,6 +272,12 @@ impl Report {
             }
         }
         failures.extend(self.dialogs.iter().filter_map(DialogReport::failure));
+        failures.extend(
+            self.crashes
+                .iter()
+                .filter(|(_, while_loading)| !while_loading)
+                .map(|(crash, _)| crash.clone()),
+        );
         for command in &self.commands {
             if command.resolved.is_none() {
                 failures.push(format!("no menu command matches {:?}", command.spec));
@@ -359,6 +369,9 @@ impl Report {
 
     /// The lines for what the plugins did once loaded.
     fn render_activity(&self, out: &mut String) {
+        for (crash, _) in &self.crashes {
+            push(out, format_args!("crash: {}", clean(crash)));
+        }
         for command in &self.commands {
             match &command.resolved {
                 Some((label, cmd)) => {
@@ -603,6 +616,41 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("verdict: PASS\n"), "{text}");
+    }
+
+    /// A caught crash is a `crash:` line and a failure, but one while
+    /// loading fails the run once, through the load's own failure.
+    #[test]
+    fn a_caught_crash_fails_the_run_once() {
+        let mut report = Report {
+            plugins: vec![loaded("x.dll")],
+            crashes: vec![
+                (
+                    "x.dll crashed in one of its menu commands: boom".to_string(),
+                    false,
+                ),
+                (
+                    "y.dll crashed in setInfo, while loading: boom".to_string(),
+                    true,
+                ),
+            ],
+            ..Report::default()
+        };
+        report.judge(false);
+        assert_eq!(report.verdict(), Verdict::Fail);
+        assert_eq!(
+            report.failures,
+            ["x.dll crashed in one of its menu commands: boom"]
+        );
+        let text = report.render();
+        assert!(
+            text.contains("crash: x.dll crashed in one of its menu commands: boom\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("crash: y.dll crashed in setInfo, while loading: boom\n"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub mod codepp_ext;
 pub mod dispatch;
 pub mod docking;
 pub mod ffi;
+pub mod guard;
 pub mod host;
 pub mod idm;
 pub mod menu_checks;
@@ -92,6 +93,7 @@ pub use host::{
     PLUGIN_ALLOC_MARKER_BASE, PLUGIN_ALLOC_MARKER_LIMIT, PLUGIN_CMD_ID_BASE, PLUGIN_CMD_ID_LIMIT,
 };
 
+pub use guard::{set_crash_reporter, PluginCrash, PluginEntry};
 pub use menu_checks::PluginMenuChecks;
 
 pub use plugin_limits::{

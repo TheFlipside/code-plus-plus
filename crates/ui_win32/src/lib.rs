@@ -101,6 +101,7 @@ mod instance;
 mod menu_bar_plus;
 mod panes;
 mod plugin_command;
+mod plugin_crash;
 mod preferences;
 mod print;
 mod print_preview;
@@ -656,7 +657,9 @@ const WM_APP_QUIT: u32 = WM_APP + 4;
 /// destroyed, or re-parented away by its plugin — so the main window
 /// drops the registration and closes the panel once control is back in
 /// a message loop. See `dock_panels::request_departure_sweep`.
-/// `WM_APP + 5` is `instance::WM_APP_FORWARDED`.
+/// `WM_APP + 5` is `instance::WM_APP_FORWARDED`, `+ 7`
+/// `panes::WM_APP_VIEW_FOCUSED` and `+ 8`
+/// `plugin_crash::WM_APP_PLUGIN_CRASH`.
 const WM_APP_DOCK_SWEEP: u32 = WM_APP + 6;
 
 /// Timer id used by `SetTimer` for the periodic session auto-save.
@@ -19162,6 +19165,10 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         let mut shell = Shell::new(wake)
             .map_err(|e| windows::core::Error::new(E_FAIL, format!("shell init: {e}")))?;
 
+        // What tells the user that a plugin crashed, before any plugin
+        // is loaded (`plugin_crash`).
+        plugin_crash::install(main_hwnd);
+
         // The colour scheme, from Preferences → Dark Mode and Windows' app
         // mode, before anything is styled or any plugin is loaded, so the
         // first paint is in it and no plugin is told of a change. The
@@ -27098,6 +27105,10 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 panes::on_view_focused(hwnd);
                 LRESULT(0)
             }
+            plugin_crash::WM_APP_PLUGIN_CRASH => {
+                plugin_crash::show_pending(hwnd);
+                LRESULT(0)
+            }
             WM_APP_WAKE => {
                 // Frozen for the span of a tab close — see
                 // [`DrainFreeze`]. The close's modal pumps dispatch
@@ -29062,6 +29073,12 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         scheme::on_retry_timer(hwnd);
                     }));
+                    return LRESULT(0);
+                }
+                if wparam.0 == plugin_crash::RETRY_TIMER_ID {
+                    // A plugin's crash is still waiting for the window to
+                    // be free to say so.
+                    plugin_crash::show_pending(hwnd);
                     return LRESULT(0);
                 }
                 if wparam.0 == instance::FORWARDED_TIMER_ID {

@@ -26,5 +26,10 @@ codepp-editor   = { workspace = true }
 codepp-platform = { workspace = true }
 tracing         = { workspace = true }
 
+[build-dependencies]
+# Compiles the calls into a plugin that catch a crash in it, on 64-bit
+# Windows only (build.rs).
+cc = "1.2"
+
 [dev-dependencies]
 tempfile = { workspace = true }

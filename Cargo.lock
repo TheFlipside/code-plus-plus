@@ -252,6 +252,7 @@ dependencies = [
 name = "codepp-plugin-host"
 version = "0.2.2"
 dependencies = [
+ "cc",
  "codepp-core",
  "codepp-editor",
  "codepp-platform",

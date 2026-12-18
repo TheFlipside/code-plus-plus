@@ -519,7 +519,7 @@ pub(crate) unsafe fn on_view_focused(hwnd: HWND) {
 /// Whether a view the keyboard came to may be brought to the front now: no
 /// state borrow is live, no document is telling of itself, and no prompt
 /// holds the tab in front to what it was asked about.
-fn host_may_act() -> bool {
+pub(crate) fn host_may_act() -> bool {
     sci_relay::frame_is_free()
         && !NppmDispatchUnderWay::active()
         && !document_is_notifying()

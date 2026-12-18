@@ -450,9 +450,9 @@ fn deliver(notification: &SCNotification) {
         // SAFETY: `be_notified` has the C ABI declared in
         // PluginInterface.h and its library is never unmapped; `copy`
         // is a valid `SCNotification` that outlives the call, and is
-        // the plugin's to write. No panic boundary: the function is
-        // `extern "C"`, out of which nothing unwinds.
-        unsafe { be_notified(&raw mut copy) };
+        // the plugin's to write. A crash in it is caught and reported
+        // where Notepad++ catches one (`crate::guard`).
+        unsafe { crate::guard::notify(idx, be_notified, &raw mut copy) };
     }
 }
 
