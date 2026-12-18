@@ -183,6 +183,42 @@ struct PluginLexerState {
     /// A lexer took a reserved number over, so the status bar may name
     /// the reservation for the tab in front, which is plain text now.
     status_stale: bool,
+    /// The module keys of the plugins whose lexer file names a lexer
+    /// ([`Shell::lexer_plugin_modules`]), read once.
+    modules: Option<Vec<String>>,
+}
+
+/// Where a plugin's lexer file is: `<module stem>.xml` in the plugins'
+/// configuration folder, where Notepad++ looks for it.
+fn plugin_lexer_file(module: &str) -> Option<PathBuf> {
+    let stem = Path::new(module).file_stem()?;
+    let dir = codepp_platform::plugins_config_dir()?;
+    let mut name = stem.to_os_string();
+    name.push(".xml");
+    Some(dir.join(name))
+}
+
+/// Whether plugin `module` has a lexer file that names a lexer. A plugin
+/// with none is not looked at again; one whose file cannot be read is
+/// logged at `debug`, since most plugins keep other files there.
+fn names_a_lexer(module: &str) -> bool {
+    plugin_lexer_file(module).is_some_and(|path| file_names_a_lexer(&path, module))
+}
+
+/// Whether the lexer file at `path`, `module`'s, names a lexer: one
+/// Code++ reads, regular, within its bounds, with at least one `LexerType`
+/// or `Language` of a usable name.
+fn file_names_a_lexer(path: &Path, module: &str) -> bool {
+    match codepp_platform::open_regular_file(path) {
+        Ok(Some(file)) => match codepp_core::plugin_lexer::read_from(file) {
+            Ok(defs) => !defs.is_empty(),
+            Err(e) => {
+                tracing::debug!(module = ?module, error = ?e.to_string(), "a plugin's XML file names no lexer Code++ can read");
+                false
+            }
+        },
+        _ => false,
+    }
 }
 
 /// What a plugin lexer's name is written after in `session.xml`'s
@@ -196,15 +232,9 @@ const PLUGIN_LEXER_SESSION_PREFIX: &str = "plugin:";
 /// extension. Nothing when there is no such file or it cannot be read,
 /// which the log says.
 fn read_plugin_lexer_file(module: &str) -> Vec<codepp_core::plugin_lexer::PluginLexerDef> {
-    let Some(stem) = Path::new(module).file_stem() else {
+    let Some(path) = plugin_lexer_file(module) else {
         return Vec::new();
     };
-    let Some(dir) = codepp_platform::plugins_config_dir() else {
-        return Vec::new();
-    };
-    let mut name = stem.to_os_string();
-    name.push(".xml");
-    let path = dir.join(name);
     let read = match codepp_platform::open_regular_file(&path) {
         Ok(Some(f)) => codepp_core::plugin_lexer::read_from(f).map_err(|e| e.to_string()),
         Ok(None) => Err(codepp_platform::not_a_regular_file().to_string()),
@@ -4598,6 +4628,41 @@ impl Shell {
     #[must_use]
     pub fn has_plugin_load_to_start(&self) -> bool {
         self.plugins.has_load_to_start()
+    }
+
+    /// [`Self::next_plugin_to_load`], restricted to the plugins that
+    /// supply lexers: those whose lexer file
+    /// ([`Self::lexer_plugin_modules`]) names one.
+    ///
+    /// Each backend runs a pass of these once the window has first
+    /// painted, so that a file a plugin's lexer claims is shown in it
+    /// without waiting for the Plugins menu. Notepad++ loads every plugin
+    /// at startup; this loads, after the first paint, only the ones that
+    /// colour text.
+    pub fn next_lexer_plugin_to_load(&mut self) -> Option<PendingLoad> {
+        let modules = self.lexer_plugin_modules();
+        if modules.is_empty() {
+            return None;
+        }
+        self.plugins.next_pending_load_in(Some(&modules))
+    }
+
+    /// The module keys of the discovered plugins whose lexer file, in the
+    /// plugins' configuration folder, names a lexer. Read the first time
+    /// it is asked and kept: the files are read on the UI thread, each
+    /// bounded as [`codepp_core::plugin_lexer::read_from`] bounds it.
+    pub fn lexer_plugin_modules(&mut self) -> Vec<String> {
+        if let Some(modules) = &self.plugin_lexers.modules {
+            return modules.clone();
+        }
+        let modules: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|p| !p.is_loaded() && names_a_lexer(&p.filename()))
+            .map(codepp_plugin_host::PluginInfo::module_key)
+            .collect();
+        self.plugin_lexers.modules = Some(modules.clone());
+        modules
     }
 
     /// [`Self::next_plugin_to_load`], restricted to the plugins that
@@ -22786,6 +22851,44 @@ mod tests {
         assert!(!shell.set_active_lang(&mut ui, next));
         assert_eq!(shell.active().unwrap().lang, csv);
         codepp_editor::external::clear_for_test();
+    }
+
+    #[test]
+    fn a_plugin_is_a_lexer_plugin_when_its_lexer_file_names_a_lexer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let lexer = file(
+            "Csv.xml",
+            r#"<NotepadPlus><LexerStyles><LexerType name="Csv" ext="csv"/></LexerStyles></NotepadPlus>"#,
+        );
+        assert!(file_names_a_lexer(&lexer, "Csv.dll"));
+        let language = file(
+            "Lang.xml",
+            r#"<NotepadPlus><Languages><Language name="L" ext="l"/></Languages></NotepadPlus>"#,
+        );
+        assert!(file_names_a_lexer(&language, "Lang.dll"));
+        // Another plugin's settings, kept in the same folder.
+        let settings = file("Other.xml", "<Settings><Option name=\"x\"/></Settings>");
+        assert!(!file_names_a_lexer(&settings, "Other.dll"));
+        let unnamed = file(
+            "Unnamed.xml",
+            r#"<NotepadPlus><LexerStyles><LexerType name=""/></LexerStyles></NotepadPlus>"#,
+        );
+        assert!(!file_names_a_lexer(&unnamed, "Unnamed.dll"));
+        let broken = file("Broken.xml", "<NotepadPlus><LexerStyles>");
+        assert!(!file_names_a_lexer(&broken, "Broken.dll"));
+        assert!(!file_names_a_lexer(
+            &dir.path().join("Missing.xml"),
+            "Missing.dll"
+        ));
+        assert!(
+            !file_names_a_lexer(dir.path(), "Folder.dll"),
+            "a folder is no file"
+        );
     }
 
     #[test]

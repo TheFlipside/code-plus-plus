@@ -3361,6 +3361,54 @@ enum LoadScope {
     /// plugin until the user opens a menu they have no reason to connect
     /// with the panel they are missing.
     RestoredPanels,
+    /// Only the plugins whose lexer file names a lexer — the pass the
+    /// first paint asks for ([`lexer_plugins_after_paint`]), so that a
+    /// file a plugin's lexer claims is shown in it without waiting for
+    /// the Plugins menu.
+    LexerPlugins,
+}
+
+thread_local! {
+    /// Whether a paint has asked for the lexer plugins' load pass.
+    static LEXER_LOAD_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// How long a busy host is left before the lexer plugins' pass asks again.
+const LEXER_LOAD_RETRY_SECS: f64 = 0.2;
+
+/// Called after each paint of an editor view: the first time, ask for
+/// the load pass of the plugins that supply lexers
+/// (`Shell::next_lexer_plugin_to_load`), and nothing after. The pass runs
+/// from the main run loop's default mode ([`crate::command::later`]),
+/// once the host is free ([`load_lexer_plugins`]).
+pub(crate) fn lexer_plugins_after_paint() {
+    if LEXER_LOAD_ASKED.with(|asked| asked.replace(true)) {
+        return;
+    }
+    crate::command::later(0.0, load_lexer_plugins);
+}
+
+/// The lexer plugins' load pass, once nothing holds the state, no
+/// plugin is being called (a plugin's own loop, the startup restore's
+/// included, runs the default mode too), no document is telling of
+/// itself, and no prompt holds the drain back; otherwise asked again in
+/// a moment. Then a drain delivers what showing the lexers queued.
+fn load_lexer_plugins() {
+    if crate::quitting() {
+        return;
+    }
+    if !crate::state::state_is_free()
+        || codepp_plugin_host::calling_plugin().is_some()
+        || codepp_plugin_host::sci_relay::document_is_notifying()
+        || crate::DrainFreeze::active()
+    {
+        crate::command::later(LEXER_LOAD_RETRY_SECS, load_lexer_plugins);
+        return;
+    }
+    load_plugins_where(LoadScope::LexerPlugins);
+    if !crate::quitting() {
+        crate::drain_shell();
+    }
 }
 
 /// Lazy-load every pending plugin. See [`load_plugins_where`].
@@ -3438,6 +3486,7 @@ fn load_plugins_where(scope: LoadScope) {
         let pending = with_state(|st| match scope {
             LoadScope::All => st.shell.next_plugin_to_load(),
             LoadScope::RestoredPanels => st.shell.next_restored_panel_plugin_to_load(),
+            LoadScope::LexerPlugins => st.shell.next_lexer_plugin_to_load(),
         })
         .flatten();
         let Some(pending) = pending else {
@@ -4540,6 +4589,43 @@ mod shortcut_tests {
         // Plain ⌘ and a named key.
         assert_eq!(chord_menu_suffix(true, false, false, 0x31), "\u{2318}1");
         assert_eq!(chord_menu_suffix(true, false, false, 0x2E), "\u{2318}Del");
+    }
+}
+
+#[cfg(test)]
+mod lexer_plugin_load_guard {
+    /// The lexer plugins' pass asked for by the first paint runs only
+    /// when the host is free, and otherwise asks again later: a plugin's
+    /// own loop, the startup restore's included, runs the default mode.
+    #[test]
+    fn the_lexer_plugins_pass_waits_for_a_free_host() {
+        let src = include_str!("plugin.rs");
+        let src = &src[..src
+            .find("#[cfg(test)]\nmod lexer_plugin_load_guard")
+            .unwrap()];
+        let start = src.find("fn load_lexer_plugins(").expect("the pass");
+        let body: String = src[start..]
+            .split("\n}\n")
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let check = body
+            .find("if!crate::state::state_is_free()||codepp_plugin_host::calling_plugin().is_some()||codepp_plugin_host::sci_relay::document_is_notifying()||crate::DrainFreeze::active(){crate::command::later(LEXER_LOAD_RETRY_SECS,load_lexer_plugins);return;}")
+            .expect("the pass no longer waits for a free host");
+        let quit = body
+            .find("ifcrate::quitting(){return;}")
+            .expect("no quit check");
+        let pass = body
+            .find("load_plugins_where(LoadScope::LexerPlugins);")
+            .expect("the pass is no longer run");
+        assert!(quit < check && check < pass);
+        let lib = include_str!("lib.rs");
+        assert_eq!(
+            lib.matches("plugin::lexer_plugins_after_paint();").count(),
+            1
+        );
     }
 }
 

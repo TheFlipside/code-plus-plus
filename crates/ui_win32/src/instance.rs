@@ -1127,7 +1127,7 @@ fn receive(hwnd: HWND, bytes: &[u8], accepting: bool) -> isize {
 ///
 /// `hwnd` must be the main window. UI thread only, with no
 /// `WindowState` borrow held.
-unsafe fn quiet(hwnd: HWND) -> bool {
+pub(crate) unsafe fn quiet(hwnd: HWND) -> bool {
     // SAFETY: `hwnd` is the main window, per this function's contract.
     let enabled = unsafe { IsWindowEnabled(hwnd) }.as_bool();
     enabled

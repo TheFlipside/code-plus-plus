@@ -923,6 +923,9 @@ unsafe fn on_sci_notify_inner(pane: Pane, message: u32, lparam: usize) {
             // The updater starts once a frame is on screen, and not
             // before (DESIGN.md §11.2). This only queues its start.
             updater::after_paint();
+            // The plugins that supply lexers load once a frame is on
+            // screen too. This only queues their pass, once.
+            plugin::lexer_plugins_after_paint();
             // After a resize, a zoom or a margin change, which reach the
             // caret's place only through a paint. No borrow taken.
             if pane == Pane::Main {
@@ -8351,10 +8354,20 @@ let msg = \"found scintilla_cocoa_new() calls\";
         let all = all_production_code();
         assert_eq!(
             all.matches("load_plugins_where(").count(),
-            // The two load functions, plus the definition itself.
-            3,
-            "the scoped loader has a caller beyond the lazy triggers and the \
-             startup restore"
+            // The three load functions, plus the definition itself.
+            4,
+            "the scoped loader has a caller beyond the lazy triggers, the \
+             startup restore and the lexer plugins' pass after the first paint"
+        );
+        assert!(
+            fn_body(&src, "load_lexer_plugins")
+                .contains("load_plugins_where(LoadScope::LexerPlugins)"),
+            "the lexer plugins' pass no longer limits itself to lexer plugins"
+        );
+        assert_eq!(
+            all.matches("next_lexer_plugin_to_load").count(),
+            1,
+            "the lexer plugins' scope is asked for somewhere other than the scoped loader"
         );
         assert!(
             fn_body(&src, "load_pending_plugins").contains("load_plugins_where(LoadScope::All)"),

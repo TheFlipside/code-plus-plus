@@ -1990,6 +1990,48 @@ enum LoadScope {
     /// the plugin until the user opens a menu they have no reason to
     /// connect with the panel they are missing.
     RestoredPanels,
+    /// Only the plugins whose lexer file names a lexer — the pass the
+    /// first paint asks for ([`lexer_plugins_after_paint`]), so that a
+    /// file a plugin's lexer claims is shown in it without waiting for
+    /// the Plugins menu.
+    LexerPlugins,
+}
+
+thread_local! {
+    /// Whether a paint has asked for the lexer plugins' load pass.
+    static LEXER_LOAD_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Called after each paint of an editor view: the first time, ask for
+/// the load pass of the plugins that supply lexers
+/// (`Shell::next_lexer_plugin_to_load`), and nothing after.
+///
+/// The pass runs from Code++'s own main loop at its top level
+/// (`crate::attach_at_top_level`): never inside a plugin's loop, a
+/// dialog's, or the startup restore, which runs before the main loop.
+pub(crate) fn lexer_plugins_after_paint() {
+    if LEXER_LOAD_ASKED.with(|asked| asked.replace(true)) {
+        return;
+    }
+    if !crate::attach_at_top_level(None, load_lexer_plugins) {
+        // Nothing would run it; the next paint asks again.
+        LEXER_LOAD_ASKED.with(|asked| asked.set(false));
+    }
+}
+
+/// The lexer plugins' load pass, then what a lazy load does after one:
+/// the Plugins menu and the plugins' chords, and a drain that delivers
+/// what showing their lexers queued.
+fn load_lexer_plugins() {
+    if crate::quit_requested() {
+        return;
+    }
+    load_plugins_where(LoadScope::LexerPlugins);
+    refresh_plugins_menu();
+    rebuild_plugin_accel_group();
+    if !crate::quit_requested() {
+        crate::drain_shell();
+    }
 }
 
 /// Lazy-load every pending plugin (see [`load_plugins_where`]), then
@@ -2088,6 +2130,7 @@ fn load_plugins_where(scope: LoadScope) {
         let pending = with_state(|st| match scope {
             LoadScope::All => st.shell.next_plugin_to_load(),
             LoadScope::RestoredPanels => st.shell.next_restored_panel_plugin_to_load(),
+            LoadScope::LexerPlugins => st.shell.next_lexer_plugin_to_load(),
         })
         .flatten();
         let Some(pending) = pending else {
@@ -3923,6 +3966,24 @@ mod menu_load_guards {
     }
 
     #[test]
+    fn the_lexer_plugins_pass_runs_at_the_top_level_after_a_quit_check() {
+        let src = plugin_src();
+        let lexers = fn_body(&src, "load_lexer_plugins");
+        let quit = depth_one_position(&lexers, "if crate::quit_requested()")
+            .expect("the lexer plugins' pass no longer stops for a quit");
+        let ran = depth_one_position(&lexers, "load_plugins_where(LoadScope::LexerPlugins);")
+            .expect("the lexer plugins' pass is no longer run");
+        let rebuilt = depth_one_position(&lexers, "refresh_plugins_menu();")
+            .expect("the lexer plugins' pass must rebuild the Plugins menu after it");
+        assert!(quit < ran && ran < rebuilt);
+        // Run from Code++'s own main loop at its top level, never from a
+        // plugin's loop or a dialog's, and asked for once.
+        let asks = fn_body(&src, "lexer_plugins_after_paint");
+        assert!(asks.contains("crate::attach_at_top_level(None, load_lexer_plugins)"));
+        assert_eq!(src.matches("load_lexer_plugins").count(), 2, "one way in");
+    }
+
+    #[test]
     fn the_menu_load_runs_from_one_high_priority_idle() {
         let src = plugin_src();
         // A load reaches the menu only from the idle; the other load
@@ -3935,11 +3996,12 @@ mod menu_load_guards {
              and a plugin's chord"
         );
         assert!(fn_body(&src, "fire_plugin_chord").contains("load_pending_plugins();"));
-        // And a pass runs only from the lazy entry point and the startup
-        // restore, each counted while it runs.
+        // And a pass runs only from the lazy entry point, the startup
+        // restore and the lexer plugins' pass after the first paint, each
+        // counted while it runs.
         assert_eq!(
             src.matches("load_plugins_where(").count(),
-            3,
+            4,
             "`load_plugins_where` is defined or called somewhere new"
         );
         let lazy = fn_body(&src, "load_pending_plugins");

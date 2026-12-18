@@ -98,6 +98,7 @@ mod dialog_text;
 mod dlgtemplate;
 mod dock_panels;
 mod instance;
+mod lexer_plugins;
 mod menu_bar_plus;
 mod panes;
 mod plugin_command;
@@ -21142,6 +21143,10 @@ enum PluginLoadScope {
     /// it until the user opens a menu they have no reason to connect
     /// with the empty band they are looking at.
     RestoredPanels,
+    /// Only the plugins whose lexer file names a lexer — the pass the
+    /// first paint asks for (`lexer_plugins`), so that a file a plugin's
+    /// lexer claims is shown in it without waiting for the Plugins menu.
+    LexerPlugins,
 }
 
 /// One load pass: load the plugins `scope` allows, install their menus,
@@ -21187,6 +21192,7 @@ unsafe fn load_plugins_where(hwnd: HWND, scope: PluginLoadScope) {
         let pending = unsafe { state_from_hwnd(hwnd) }.and_then(|s| match scope {
             PluginLoadScope::All => s.shell.next_plugin_to_load(),
             PluginLoadScope::RestoredPanels => s.shell.next_restored_panel_plugin_to_load(),
+            PluginLoadScope::LexerPlugins => s.shell.next_lexer_plugin_to_load(),
         });
         let Some(pending) = pending else { break };
         // With a plugin to load, the second view it is handed.
@@ -27217,6 +27223,10 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 plugin_crash::show_pending(hwnd);
                 LRESULT(0)
             }
+            lexer_plugins::WM_APP_LOAD_LEXER_PLUGINS => {
+                lexer_plugins::on_message(hwnd);
+                LRESULT(0)
+            }
             WM_APP_WAKE => {
                 // Frozen for the span of a tab close — see
                 // [`DrainFreeze`]. The close's modal pumps dispatch
@@ -29191,6 +29201,12 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     }));
                     return LRESULT(0);
                 }
+                if wparam.0 == lexer_plugins::RETRY_TIMER_ID {
+                    // The lexer plugins' load pass is still waiting for
+                    // the window to be free.
+                    lexer_plugins::on_message(hwnd);
+                    return LRESULT(0);
+                }
                 if wparam.0 == plugin_crash::RETRY_TIMER_ID {
                     // A plugin's crash is still waiting for the window to
                     // be free to say so.
@@ -29931,6 +29947,13 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 && updater::paint_asks()
                             {
                                 let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+                            }
+                            // The plugins that supply lexers load once a
+                            // frame is on screen, so a file their lexer
+                            // claims need not wait for the Plugins menu.
+                            // Asked once, by a posted message.
+                            if !STARTUP_RESTORE.with(std::cell::Cell::get) && !quit_requested() {
+                                lexer_plugins::after_paint(hwnd);
                             }
                         }
                     } else if nmhdr.code == SCN_MODIFIED {

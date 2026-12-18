@@ -655,6 +655,9 @@ fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle, pane: Pane
                 // can change them, and each ends in a paint. Five direct
                 // calls when nothing changed.
                 editor.fit_line_number_width(platform::LINE_NUMBER_MARGIN);
+                // The plugins that supply lexers load once a frame is on
+                // screen; the first paint asks, and nothing after.
+                plugin::lexer_plugins_after_paint();
             }
             None
         })
