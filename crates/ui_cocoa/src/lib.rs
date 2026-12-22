@@ -727,6 +727,8 @@ pub(crate) unsafe fn connect_view(view: *mut std::ffi::c_void, pane: Pane) {
 ///     the strip there is cheap — but the strip is also rebuilt from
 ///     `SCN_UPDATEUI` when the cached marker disagrees with reality
 ///     ([`refresh_shown_dirty`]), which the common case finds it does not.
+///   * `SCN_URIDROPPED` is a file dropped on the view
+///     ([`dropview::dropped_on_editor`]).
 ///   * `SCN_FOCUSIN` brings the view to the front, if the other is there
 ///     ([`panes::view_focused`]).
 ///
@@ -882,6 +884,9 @@ unsafe fn on_sci_notify_inner(pane: Pane, message: u32, lparam: usize) {
                 udl::on_style_needed(pane, target);
             }
         }
+        // A file dropped on the editor, which takes it before the content
+        // view could.
+        codepp_scintilla_sys::SCN_URIDROPPED => dropview::dropped_on_editor(),
         codepp_scintilla_sys::SCN_FOCUSIN => {
             if pane == Pane::Main {
                 caret::focus_in();
@@ -996,6 +1001,12 @@ fn create_map_miniature() -> Result<(Retained<NSView>, EditorHandle), CocoaUiErr
     // SAFETY: the non-null view just returned, still owned by `view`.
     let editor =
         unsafe { EditorHandle::from_cocoa_view(ptr) }.ok_or(CocoaUiError::DirectCallCapture)?;
+    // Scintilla's view takes drops, and text dropped here would go into the
+    // document the editor shows. A file goes on to the window's content
+    // view, which opens it; a floating map's window has none, and refuses.
+    if let Some(content) = editor_scroll_view(&view).and_then(|scroll| scroll.documentView()) {
+        content.unregisterDraggedTypes();
+    }
     Ok((view, editor))
 }
 
@@ -5198,6 +5209,39 @@ mod source_invariants {
             fn_body(&all, "other_mouse_down").contains("crate::close_tab_in("),
             "the tab's middle click no longer closes through `close_tab_in`"
         );
+    }
+
+    /// A file dropped on an editor is opened, and only after Scintilla is
+    /// done with the drop, whose document an open can take off the view.
+    #[test]
+    fn a_file_dropped_on_an_editor_is_opened_after_the_drop() {
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        let notify = squash(&code_only(&fn_body(
+            production_src(),
+            "on_sci_notify_inner",
+        )));
+        assert!(notify.contains("SCN_URIDROPPED=>dropview::dropped_on_editor(),"));
+        let view = include_str!("dropview.rs");
+        let noted = squash(&code_only(&fn_body(view, "dropped_on_editor")));
+        assert!(noted.contains("==count{return;}"));
+        assert!(noted.contains("letfiles=file_paths(&drag);"));
+        assert!(noted.contains("if!waiting{crate::command::later(0.0,open_dropped_on_editor);}"));
+        assert!(!noted.contains("open_dropped_path") && !noted.contains("open_path"));
+        // Not while quitting, and not where the open could be lost or take
+        // a document off the view.
+        let open = squash(&code_only(&fn_body(view, "open_dropped_on_editor")));
+        let at = |what: &str| open.find(what).unwrap_or_else(|| panic!("no {what}"));
+        let quit = at("ifcrate::quitting(){DROPPED_ON_EDITOR.with(|dropped|dropped.borrow_mut().clear());return;}");
+        let waits = at(
+            "ifcodepp_plugin_host::sci_relay::document_is_notifying()||!crate::state::state_is_free(){\
+             crate::command::later(RETRY_SECS,open_dropped_on_editor);return;}",
+        );
+        assert!(quit < waits && waits < at("crate::open_dropped_path(path);"));
+        let map = squash(&code_only(&fn_body(
+            production_src(),
+            "create_map_miniature",
+        )));
+        assert!(map.contains(".unregisterDraggedTypes();"));
     }
 
     /// A drop delivers once the run loop is back in its default mode, not

@@ -2688,13 +2688,12 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         }
 
         NPPM_HIDETABBAR => {
-            // wparam: BOOL — TRUE hides the tab strip, FALSE shows
-            // it. Returns the *previous* hidden state per the N++
-            // contract, so a plugin can detect "I just changed it"
-            // (return != hidden) vs. "it was already in this state"
-            // (return == hidden).
-            let hidden = wparam != 0;
-            isize::from(services.set_tabbar_hidden(hidden))
+            // lparam: BOOL — TRUE hides the tab strip, FALSE shows
+            // it; wparam is not used, as in Notepad++. Returns the
+            // *previous* hidden state per the N++ contract, so a plugin
+            // can detect "I just changed it" (return != hidden) vs. "it
+            // was already in this state" (return == hidden).
+            isize::from(services.set_tabbar_hidden(lparam != 0))
         }
 
         NPPM_ISTABBARHIDDEN => {
@@ -2703,26 +2702,26 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         }
 
         NPPM_HIDETOOLBAR => {
-            // wparam: BOOL — TRUE hides, FALSE shows. Returns the
+            // lparam: BOOL — TRUE hides, FALSE shows. Returns the
             // *previous* hidden state. Same contract shape as
             // `NPPM_HIDETABBAR`.
-            isize::from(services.set_toolbar_hidden(wparam != 0))
+            isize::from(services.set_toolbar_hidden(lparam != 0))
         }
 
         NPPM_ISTOOLBARHIDDEN => isize::from(services.is_toolbar_hidden()),
 
         NPPM_HIDEMENU => {
-            // wparam: BOOL. Returns previous hidden state. The host
+            // lparam: BOOL. Returns previous hidden state. The host
             // implementation flips between `SetMenu(main_hwnd, NULL)`
             // and `SetMenu(main_hwnd, main_menu)` + `DrawMenuBar`.
-            isize::from(services.set_menu_hidden(wparam != 0))
+            isize::from(services.set_menu_hidden(lparam != 0))
         }
 
         NPPM_ISMENUHIDDEN => isize::from(services.is_menu_hidden()),
 
         NPPM_HIDESTATUSBAR => {
-            // wparam: BOOL. Returns previous hidden state.
-            isize::from(services.set_statusbar_hidden(wparam != 0))
+            // lparam: BOOL. Returns previous hidden state.
+            isize::from(services.set_statusbar_hidden(lparam != 0))
         }
 
         NPPM_ISSTATUSBARHIDDEN => isize::from(services.is_statusbar_hidden()),
@@ -8276,12 +8275,12 @@ mod tests {
     fn hide_tabbar_returns_previous_state_and_flips() {
         let mut s = MockServices::default();
         // Hide for the first time — previous state was visible (0).
-        let r = unsafe { dispatch_nppm(&mut s, NPPM_HIDETABBAR, 1, 0) };
+        let r = unsafe { dispatch_nppm(&mut s, NPPM_HIDETABBAR, 0, 1) };
         assert_eq!(r, Some(0));
         assert!(s.tabbar_hidden);
 
         // Hide again — previous state was hidden (1), no real change.
-        let r = unsafe { dispatch_nppm(&mut s, NPPM_HIDETABBAR, 1, 0) };
+        let r = unsafe { dispatch_nppm(&mut s, NPPM_HIDETABBAR, 0, 1) };
         assert_eq!(r, Some(1));
         assert!(s.tabbar_hidden);
 
@@ -8289,6 +8288,35 @@ mod tests {
         let r = unsafe { dispatch_nppm(&mut s, NPPM_HIDETABBAR, 0, 0) };
         assert_eq!(r, Some(1));
         assert!(!s.tabbar_hidden);
+    }
+
+    /// The four hide messages take their BOOL in lParam. Notepad++ does
+    /// not use wParam, so whatever a plugin leaves there changes nothing.
+    #[test]
+    fn the_hide_messages_read_lparam_and_ignore_wparam() {
+        for msg in [
+            NPPM_HIDETABBAR,
+            NPPM_HIDETOOLBAR,
+            NPPM_HIDEMENU,
+            NPPM_HIDESTATUSBAR,
+        ] {
+            let mut s = MockServices::default();
+            let hidden = |s: &MockServices| {
+                [
+                    (NPPM_HIDETABBAR, s.tabbar_hidden),
+                    (NPPM_HIDETOOLBAR, s.toolbar_hidden),
+                    (NPPM_HIDEMENU, s.menu_hidden),
+                    (NPPM_HIDESTATUSBAR, s.statusbar_hidden),
+                ]
+                .map(|(of, is_hidden)| (of == msg, is_hidden))
+            };
+            unsafe { dispatch_nppm(&mut s, msg, 1, 0) };
+            assert!(hidden(&s).iter().all(|(_, is)| !is), "{msg}: wParam hid");
+            unsafe { dispatch_nppm(&mut s, msg, 0, 1) };
+            assert!(hidden(&s).iter().all(|(own, is)| own == is), "{msg}");
+            unsafe { dispatch_nppm(&mut s, msg, 1, 0) };
+            assert!(hidden(&s).iter().all(|(_, is)| !is), "{msg}: not shown");
+        }
     }
 
     // --- NPPM_SAVEALLFILES, NPPM_GETPOSFROMBUFFERID,
@@ -9575,14 +9603,14 @@ mod tests {
         // First hide: previous was visible (0). Same return-value
         // contract as `NPPM_HIDETABBAR` — the *previous* state.
         assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_HIDETOOLBAR, 1, 0) },
+            unsafe { dispatch_nppm(&mut s, NPPM_HIDETOOLBAR, 0, 1) },
             Some(0)
         );
         assert!(s.toolbar_hidden);
         // Second hide: previous was hidden (1) — confirms the
         // contract reports prior state, not the new state.
         assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_HIDETOOLBAR, 1, 0) },
+            unsafe { dispatch_nppm(&mut s, NPPM_HIDETOOLBAR, 0, 1) },
             Some(1)
         );
         // Show: prior was hidden (1), flips to visible.
@@ -9611,7 +9639,7 @@ mod tests {
     fn hide_menu_returns_previous_and_flips() {
         let mut s = MockServices::default();
         assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_HIDEMENU, 1, 0) },
+            unsafe { dispatch_nppm(&mut s, NPPM_HIDEMENU, 0, 1) },
             Some(0)
         );
         assert!(s.menu_hidden);
@@ -9640,7 +9668,7 @@ mod tests {
     fn hide_statusbar_returns_previous_and_flips() {
         let mut s = MockServices::default();
         assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_HIDESTATUSBAR, 1, 0) },
+            unsafe { dispatch_nppm(&mut s, NPPM_HIDESTATUSBAR, 0, 1) },
             Some(0)
         );
         assert!(s.statusbar_hidden);

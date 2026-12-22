@@ -990,7 +990,7 @@ pub struct Sci_NotifyHeader {
 }
 
 /// Fired when the user drops a URI (a file, on every desktop) onto the
-/// Scintilla view. The dropped `text/uri-list` arrives in
+/// Scintilla view. What was dropped arrives in
 /// [`Sci_NotificationText::text`]; the host opens the referenced files.
 /// `2015` in `Scintilla.h`.
 pub const SCN_URIDROPPED: u32 = 2015;
@@ -1014,8 +1014,10 @@ pub struct Sci_NotificationText {
     pub ch: i32,
     pub modifiers: i32,
     pub modification_type: i32,
-    /// For `SCN_URIDROPPED`, a NUL-terminated `text/uri-list` — the
-    /// newline-separated `file://` URIs the user dropped.
+    /// For `SCN_URIDROPPED`, what was dropped, NUL-terminated: on GTK a
+    /// `text/uri-list`, the newline-separated `file://` URIs; on Cocoa the
+    /// path of one URL, with a notification for each, or null for a URL
+    /// without one.
     pub text: *const u8,
 }
 

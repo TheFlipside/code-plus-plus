@@ -756,9 +756,9 @@ typedef struct CommunicationInfo_ {
  *     has a message for that. */
 #define NPPM_GETNPPVERSION                (NPPMSG + 50)
 
-/* v2: hide or show the tab strip. wParam = BOOL (TRUE hides,
- *     FALSE shows). Returns the *previous* hidden state so a
- *     plugin can detect "I just changed it" (return != wparam)
+/* v2: hide or show the tab strip. wParam: not used. lParam = BOOL
+ *     (TRUE hides, FALSE shows). Returns the *previous* hidden state
+ *     so a plugin can detect "I just changed it" (return != lParam)
  *     vs. "it was already in this state". The Scintilla view
  *     auto-resizes to fill the freed space when hidden, and
  *     shrinks back to its original height when shown — driven
@@ -853,7 +853,7 @@ typedef struct CommunicationInfo_ {
 /* UI chrome toggles ------------------------------------------------ */
 
 /* v2: hide / show the toolbar.
- *     wParam: BOOL (TRUE hides, FALSE shows).
+ *     wParam: not used. lParam: BOOL (TRUE hides, FALSE shows).
  *     Returns: the *previous* hidden state — same contract shape
  *     as `NPPM_HIDETABBAR`. The editor area auto-relayouts to fill
  *     the freed band (Win32 routes via deferred `WM_SIZE`). */
@@ -862,11 +862,11 @@ typedef struct CommunicationInfo_ {
 #define NPPM_ISTOOLBARHIDDEN              (NPPMSG + 71)
 /* v2: hide / show the main menu bar. Win32 swaps via
  *     `SetMenu(NULL)` / `SetMenu(main_menu)` + `DrawMenuBar`.
- *     Same wParam / return contract as `NPPM_HIDETOOLBAR`. */
+ *     Same lParam / return contract as `NPPM_HIDETOOLBAR`. */
 #define NPPM_HIDEMENU                     (NPPMSG + 72)
 /* v2: BOOL — current menu bar hidden state. */
 #define NPPM_ISMENUHIDDEN                 (NPPMSG + 73)
-/* v2: hide / show the status bar. Same wParam / return contract. */
+/* v2: hide / show the status bar. Same lParam / return contract. */
 #define NPPM_HIDESTATUSBAR                (NPPMSG + 74)
 /* v2: BOOL — current status bar hidden state. */
 #define NPPM_ISSTATUSBARHIDDEN            (NPPMSG + 75)
