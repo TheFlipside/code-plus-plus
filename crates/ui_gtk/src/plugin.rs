@@ -5616,7 +5616,7 @@ pub(crate) mod host_made_tests {
     /// and leaves the plugin's mark showing, not GTK's toggle, where the
     /// host's own changes to the mark run nothing.
     fn plugin_toolbar_buttons() {
-        let toolbar = gtk::Toolbar::new();
+        let toolbar = lasting_toolbar();
         toolbar.insert(
             &gtk::ToolButton::new(None::<&gtk::Widget>, Some("built-in")),
             -1,
@@ -5716,6 +5716,15 @@ pub(crate) mod host_made_tests {
             .is_some_and(|item| item.is::<gtk::ToggleToolButton>()));
     }
 
+    /// A toolbar that is never destroyed, as the app's is not: its plugin
+    /// buttons stay listed after the test, and a later image swap reaches
+    /// them.
+    fn lasting_toolbar() -> gtk::Toolbar {
+        let toolbar = gtk::Toolbar::new();
+        std::mem::forget(toolbar.clone());
+        toolbar
+    }
+
     /// `NPPM_ADDTOOLBARICON`: a button with one image, in the light scheme.
     fn add_light(toolbar: &gtk::Toolbar, cmd_id: i32, icon: *mut c_void) -> bool {
         add_toolbar_icon(
@@ -5737,7 +5746,7 @@ pub(crate) mod host_made_tests {
         use codepp_shell::ColourScheme;
         const DARK_CMD: i32 = 52_003;
         const LIGHT_ONLY_CMD: i32 = 52_004;
-        let toolbar = gtk::Toolbar::new();
+        let toolbar = lasting_toolbar();
         COMMAND_LABELS.with(|labels| {
             let mut labels = labels.borrow_mut();
             labels.insert(DARK_CMD, "Dark Command".to_owned());

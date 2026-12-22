@@ -1138,8 +1138,10 @@ fn dropped_uri_list(values: &[glib::Value]) -> Option<String> {
 ///   `SCN_URIDROPPED` (rather than inserting the URIs as text), so a file
 ///   dropped on the editing surface opens instead of pasting its path.
 /// * **The chrome.** A toplevel `text/uri-list` target catches drops onto
-///   the menu bar, tab strip and status bar — the areas outside the
-///   editor's own drop window.
+///   the menu bar, the status bar and the empty part of a tab strip —
+///   the areas outside the editor's own drop window. A tab itself refuses
+///   a file: `GtkNotebook` takes a drag held over one as a wish to see it,
+///   and switches to it, so the drop goes on the editor below.
 ///
 /// Both funnel into the shared [`menu::open_paths`]; the two regions never
 /// overlap, so a drop is handled exactly once.

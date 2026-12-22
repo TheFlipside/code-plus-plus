@@ -5257,6 +5257,14 @@ These are not blockers for the phase that surfaced them, but get addressed in Ph
     * A file dropped on a floating panel is refused, the Document Map's included.
     * `NPPM_HIDEMENU` still hides nothing on macOS, which has no way to for an ordinary app.
 
+- **The second view on GTK, driven the same way (checked, Phase 5).** The real app, a debug build on Xephyr with metacity and `G_DEBUG=fatal-criticals`, with `xdotool`, a GTK drag source and a probe plugin in C (GTK 3.24.41). Neither fault the macOS run found is there: a file dropped on either view opens, and the hide messages read lParam.
+  * **Checked:** moves, clones and closes; a click, F8 and a press on a strip bringing a view to the front; typing, saving, Find and a line-ending conversion in the second view; word wrap, the dark scheme, Rust and the Markdown UDL there; the splitter and a window resize; a reorder on the second strip; `SCI_*` from a worker thread; and a restart with a clone, after which `session.xml` is written back unchanged. Dropped: one file and two at once, a name with an umlaut, a file already open in either view, and an `http:` URL, which opens nothing. The Document Map refuses text; a file dropped on it opens while it is docked.
+  * **Fixed, in the tests only:** the display scenarios aborted here under `G_DEBUG=fatal-warnings` before they reached the two-view scenario. A toolbar test's bar was destroyed and its plugin buttons stayed listed, and the next test swapped images on them. The app never destroys its toolbar.
+  * **What stays.**
+    * A file dropped on a tab is refused, in either strip. `GtkNotebook` switches to a tab a drag is held over, and the file can then be dropped on the editor. The empty part of a strip takes it.
+    * A file dropped on the view that is not in front opens in the one that is, and a floating panel refuses one, as on macOS.
+    * Wayland, a file manager as the source and input methods were not tried.
+
 ### 7.5 Phase 5 cross-platform parity checklist
 
 A user opening Code++ on Linux or macOS in Phase 5 should see *every* user-visible feature that's already in Win32, behaving the same way. The Phase 5 demo (DESIGN.md §7.2) is the functional gate; this checklist is the explicit work list so nothing slips. It splits cleanly into "already cross-platform — just plug in `UiPlatform`" and "needs new per-platform plumbing."
