@@ -8,7 +8,7 @@
 //! are loaded in a pass of their own, after the first paint, and the
 //! files are shown in their lexers as that pass ends.
 //!
-//! The paint only asks ([`paint_asks`]), and posts [`WM_APP_LOAD_LEXER_PLUGINS`]:
+//! The paint only asks ([`after_paint`]), and posts [`WM_APP_LOAD_LEXER_PLUGINS`]:
 //! the notification can arrive below a frame that has the window's
 //! state borrowed. The message's handler runs the pass when the window
 //! is free, as a handed-over file is opened, and otherwise tries again

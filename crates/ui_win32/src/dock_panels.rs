@@ -1196,6 +1196,9 @@ unsafe fn reconcile_tree(main_hwnd: HWND) {
         // Phase 4 (no borrow): parent + show/hide the panel
         // contents, show the right chrome, position everything.
         //
+        // Plugin panels registered since the last pass are styled for
+        // the scheme first, before they are first shown.
+        crate::dark_dialogs::adopt_queued(main_hwnd);
         // A plugin's window is asked once more whether its
         // registration stands, right before each thing done to it.
         // Phases 2 to 4 send messages to plugin windows — every

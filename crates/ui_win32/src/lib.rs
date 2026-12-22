@@ -93,6 +93,7 @@
 )]
 
 mod dark_chrome;
+mod dark_dialogs;
 mod dark_menus;
 mod dialog_text;
 mod dlgtemplate;
@@ -2881,8 +2882,11 @@ impl UiPlatform for Win32Ui {
         // The palette `apply_default_style` and `apply_lang` use next,
         // which the shell calls straight after this, and the one printing
         // reads. The main window's title bar, the menus and the chrome
-        // follow at once, plugin toolbar images included; the dialogs are
-        // still drawn light (DESIGN.md §7.4, the dark-mode entry).
+        // follow at once, plugin toolbar images included. A plugin's
+        // dialogs follow once the shell has let go of the state
+        // (`scheme::check`), since restyling them runs the plugin's own
+        // window procedures; Code++'s own dialogs are still drawn light
+        // (DESIGN.md §7.4, the dark-mode entry).
         scheme::set_current(scheme);
         // SAFETY: `GetParent` on a live child HWND; a failure leaves the
         // title bar as it was.
@@ -3923,6 +3927,13 @@ impl UiPlatform for Win32Ui {
             // for that next, unless the plugin is loading, so that one
             // registering at `setInfo` time makes nothing appear.
             let _ = ShowWindow(h_client, SW_HIDE);
+            // Styled for the scheme as Notepad++ styles a plugin's
+            // panel, unless the plugin draws it itself: by the dock
+            // reconciler, with no state borrow held, before the panel is
+            // first shown.
+            if params.u_mask & codepp_plugin_host::DWS_USEOWNDARKMODE == 0 {
+                dark_dialogs::queue_dock_panel(h_client);
+            }
             // Converted now rather than per paint: `DrawIconEx`
             // into a DIB plus a premultiply pass is far too much for
             // every tab-bar repaint, and the `HICON` is only
@@ -29148,6 +29159,17 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         dark_menus::apply(hwnd, scheme::current());
                         dark_chrome::apply(hwnd, scheme::current());
+                        // It sends plugins' controls messages, which their
+                        // plugins may answer with messages to the host, so
+                        // only where the host may act; otherwise the
+                        // dialogs follow at the next scheme change.
+                        if panes::host_may_act() {
+                            dark_dialogs::apply();
+                        } else {
+                            tracing::debug!(
+                                "high contrast switched mid-call; dialogs not restyled"
+                            );
+                        }
                     }));
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -29535,7 +29557,25 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     state_from_hwnd(hwnd).and_then(|s| s.shell.last_load())
                 };
                 let answer = if let Some(message) =
-                    codepp_plugin_host::plugin_save(m, wparam.0, lparam.0)
+                    codepp_plugin_host::plugin_dark_mode_theme(m, wparam.0, lparam.0)
+                {
+                    // A plugin's dialog styled for the scheme, here too:
+                    // it needs no state, and styling a control sends it
+                    // messages its plugin may answer with messages of
+                    // its own to the host. Not from inside a dispatch,
+                    // which holds the state, as a save is not made there:
+                    // the styling would run the plugin's handlers under
+                    // that borrow.
+                    LRESULT(if NppmDispatchUnderWay::active() {
+                        0
+                    } else {
+                        dark_dialogs::subclass_and_theme(
+                            hwnd,
+                            HWND(message.window() as *mut core::ffi::c_void),
+                            message.flags(),
+                        ) as isize
+                    })
+                } else if let Some(message) = codepp_plugin_host::plugin_save(m, wparam.0, lparam.0)
                 {
                     LRESULT(answer_plugin_save(hwnd, message.save()))
                 } else if let Some(message) =
@@ -34407,7 +34447,12 @@ mod drain_freeze_guards {
                 "(CODEPPMSG..CODEPPMSG+CODEPPMSG_RANGE).contains(&m)=>{\
                  letloads=ifNppmDispatchUnderWay::active(){None}else{\
                  state_from_hwnd(hwnd).and_then(|s|s.shell.last_load())};letanswer=\
-                 ifletSome(message)=codepp_plugin_host::plugin_save(m,wparam.0,lparam.0){\
+                 ifletSome(message)=codepp_plugin_host::plugin_dark_mode_theme(m,wparam.0,lparam.0){\
+                 LRESULT(ifNppmDispatchUnderWay::active(){0}else{\
+                 dark_dialogs::subclass_and_theme(hwnd,\
+                 HWND(message.window()as*mutcore::ffi::c_void),\
+                 message.flags(),)asisize})}\
+                 elseifletSome(message)=codepp_plugin_host::plugin_save(m,wparam.0,lparam.0){\
                  LRESULT(answer_plugin_save(hwnd,message.save()))}\
                  elseifletSome(message)=codepp_plugin_host::plugin_command(m,wparam.0,lparam.0){\
                  plugin_command::run_menu_command(hwnd,message.id());LRESULT(1)}\

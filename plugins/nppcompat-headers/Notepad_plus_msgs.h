@@ -1097,9 +1097,10 @@ typedef struct toolbarIconsWithDarkMode_ {
  * theme: dark when the theme's text is lighter than its window
  * background. On Windows and macOS it follows Preferences → Dark
  * Mode: light, dark, or the system's appearance. On Windows the
- * editor, the title bar, the menus and the main window's chrome
- * follow it, and the dialogs are still drawn light (DESIGN.md §7.4,
- * the dark-mode entry). */
+ * editor, the title bar, the menus, the main window's chrome and
+ * the plugin dialogs themed through NPPM_DARKMODESUBCLASSANDTHEME
+ * follow it; Code++'s own dialogs are still drawn light (DESIGN.md
+ * §7.4, the dark-mode entry). */
 
 /* v3: returns BOOL — TRUE iff the host is currently rendering
  *     its own chrome in dark mode. The user can override the
@@ -1150,14 +1151,30 @@ typedef struct NppDarkModeColors_ {
 
 /* v3: asks the host to subclass and theme a plugin dialog so it
  *     follows the host's dark mode.
- *     wParam: flags — 0x0B once the dialog's children exist,
- *             0x0C from NPPN_DARKMODECHANGED.
- *     lParam: the dialog's HWND.
- *     Returns: the flags the host applied. Code++ has no dark mode
- *             for a dialog to follow, so it applies none and
- *             returns 0. Notepad++ themes in light mode too and
- *             returns 7 for 0x0B and 4 for 0x0C on a dialog, 0 for
- *             a NULL HWND. */
+ *     wParam: flags — 0x01 subclass the dialog, 0x02 subclass and
+ *             theme its controls, 0x04 theme its controls, 0x08 its
+ *             title bar, 0x10 the dark Explorer style on the dialog
+ *             itself; 0x0B once the dialog's children exist, 0x0C
+ *             from NPPN_DARKMODECHANGED.
+ *     lParam: the dialog's HWND, a window of the host's UI thread.
+ *     Returns: the flags the host applied, as Notepad++ answers them
+ *             (measured against 8.9.9.1): 0x02 answers 0x06, 0x08
+ *             only for a window with a caption, 0x0B 0x0F on a
+ *             captioned dialog and 0x07 on one without, in either
+ *             scheme; 0 for a NULL HWND or no flag it knows. Code++
+ *             also answers 0 for a window of another thread, for one
+ *             of its own, and for a call made from inside another
+ *             NPPM_* message or from a control's handler while it is
+ *             being styled. On Windows a dialog subclassed this way
+ *             is themed again at each scheme change, so it follows
+ *             even without the 0x0C call; Notepad++ leaves that to
+ *             the plugin. In the light scheme only what the host made
+ *             dark is undone: a control it never styled keeps the
+ *             style and colours its plugin gave it, and one it styled
+ *             gets its colours back with the default visual style.
+ *             On Linux and macOS the toolkit draws a
+ *             plugin's dialog in the scheme already, and the host
+ *             answers 0. */
 #define NPPM_DARKMODESUBCLASSANDTHEME     (NPPMSG + 112)
 
 /* v3: BOOL NPPM_ADDSCNMODIFIEDFLAGS(0, unsigned long flags).

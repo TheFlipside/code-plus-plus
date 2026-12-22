@@ -328,6 +328,12 @@ typedef struct tTbData_ {
 #define DWS_ICONBAR         0x00000002  /* hIconTab visible in the title bar */
 #define DWS_ADDINFO         0x00000004  /* pszAddInfo visible in title bar */
 #define DWS_USEOWNDARKMODE  0x00000008  /* plugin renders its own dark mode */
+/* Without DWS_USEOWNDARKMODE, the Windows host subclasses a panel's
+ * window and its controls when the panel is registered, and styles them
+ * for the dark scheme while it is on, at registration and at each scheme
+ * change; Notepad++ themes the panel at registration (measured). The
+ * panel's title bar is the host's own. On Linux and macOS the toolkit
+ * draws a panel in the scheme already. */
 
 #define DWS_DF_CONT_LEFT    (CONT_LEFT   << 28)  /* 0x00000000 */
 #define DWS_DF_CONT_RIGHT   (CONT_RIGHT  << 28)  /* 0x10000000 */

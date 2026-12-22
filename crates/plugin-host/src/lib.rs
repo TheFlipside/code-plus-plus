@@ -68,14 +68,15 @@ pub use ffi::{
 };
 
 pub use dispatch::{
-    dispatch_nppm, notify_all, path_message_answer, plugin_command, plugin_relay, plugin_save,
-    read_dock_disp_info, relay_to, BufferPathName, DockDialogParams, DockDispInfo, HostServices,
-    Notification, NotifyTargets, PluginCommandMessage, PluginRelayMessage, PluginSave,
-    PluginSaveMessage, ALL_OPEN_FILES, LINENUMWIDTH_CONSTANT, LINENUMWIDTH_DYNAMIC, MAC_FORMAT,
-    MODELESSDIALOGADD, MODELESSDIALOGREMOVE, NPPMAINMENU, NPPMSG, NPPMSG_RANGE, NPPPLUGINMENU,
-    PRIMARY_VIEW, RUNCOMMAND_RANGE, RUNCOMMAND_USER, SECOND_VIEW, UNIX_FORMAT, UNI_7BIT, UNI_8BIT,
-    UNI_COOKIE, UNI_END, UNI_UTF16BE, UNI_UTF16BE_NO_BOM, UNI_UTF16LE, UNI_UTF16LE_NO_BOM,
-    UNI_UTF8, WIN_FORMAT,
+    dispatch_nppm, notify_all, path_message_answer, plugin_command, plugin_dark_mode_theme,
+    plugin_relay, plugin_save, read_dock_disp_info, relay_to, BufferPathName, DockDialogParams,
+    DockDispInfo, HostServices, Notification, NotifyTargets, PluginCommandMessage,
+    PluginDarkModeMessage, PluginRelayMessage, PluginSave, PluginSaveMessage, ALL_OPEN_FILES,
+    LINENUMWIDTH_CONSTANT, LINENUMWIDTH_DYNAMIC, MAC_FORMAT, MODELESSDIALOGADD,
+    MODELESSDIALOGREMOVE, NPPMAINMENU, NPPMSG, NPPMSG_RANGE, NPPM_DARKMODESUBCLASSANDTHEME,
+    NPPPLUGINMENU, PRIMARY_VIEW, RUNCOMMAND_RANGE, RUNCOMMAND_USER, SECOND_VIEW, UNIX_FORMAT,
+    UNI_7BIT, UNI_8BIT, UNI_COOKIE, UNI_END, UNI_UTF16BE, UNI_UTF16BE_NO_BOM, UNI_UTF16LE,
+    UNI_UTF16LE_NO_BOM, UNI_UTF8, WIN_FORMAT,
 };
 
 /// Part of [`HostServices`]: which text at the caret a cursor message

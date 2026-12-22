@@ -46,7 +46,8 @@ use windows::Win32::UI::Controls::{
     TB_CHANGEBITMAP, TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, IsWindow, SendMessageW, GWL_STYLE, WM_GETFONT, WS_CHILD,
+    GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SendMessageW, GWL_STYLE,
+    WM_GETFONT, WS_CHILD,
 };
 
 /// The dark chrome's colours, as `0x00BBGGRR`.
@@ -488,7 +489,12 @@ unsafe fn style(hwnd: HWND, kind: Kind, dark: bool) {
                 set_theme(hwnd, dark, w!("DarkMode_Explorer"));
                 let header =
                     HWND(SendMessageW(hwnd, LVM_GETHEADER, None, None).0 as *mut core::ffi::c_void);
-                if !header.is_invalid() {
+                // A real header is the list's own, on its thread; a list
+                // a plugin subclassed to answer otherwise is not followed.
+                if !header.is_invalid()
+                    && GetWindowThreadProcessId(header, None)
+                        == GetWindowThreadProcessId(hwnd, None)
+                {
                     set_theme(header, dark, w!("DarkMode_ItemsView"));
                 }
                 // The light scheme gives the list back the colours it had
@@ -524,17 +530,37 @@ unsafe fn style(hwnd: HWND, kind: Kind, dark: bool) {
             }
             // Only a floating group has a frame of its own; a docked one
             // is a child window, which DWM would refuse.
-            Kind::Redraw if !is_child(hwnd) => crate::scheme::apply_title_bar(
-                hwnd,
-                if dark {
-                    ColourScheme::Dark
-                } else {
-                    ColourScheme::Light
-                },
-            ),
+            Kind::Redraw if !is_child(hwnd) => {
+                crate::scheme::apply_title_bar(
+                    hwnd,
+                    if dark {
+                        ColourScheme::Dark
+                    } else {
+                        ColourScheme::Light
+                    },
+                );
+            }
             Kind::Redraw => {}
         }
     }
+}
+
+/// Styles one of the host's controls, or a plugin's that a dialog's
+/// theming reaches (`dark_dialogs`), for the scheme, without recording
+/// it.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window of the UI thread.
+pub(crate) unsafe fn style_control(hwnd: HWND, kind: Kind, dark: bool) {
+    // SAFETY: the caller's contract.
+    unsafe { style(hwnd, kind, dark) };
+}
+
+/// Sets whether the chrome is dark, for a test of code that reads it.
+#[cfg(test)]
+pub(crate) fn set_dark_for_test(dark: bool) {
+    DARK_NOW.with(|d| d.set(dark));
 }
 
 /// Makes the chrome follow `scheme`: restyles the registered controls

@@ -192,7 +192,7 @@ struct UxTheme {
 
 /// The Windows build number, from `RtlGetVersion`, which is not lied to
 /// by compatibility shims as `GetVersionExW` is.
-fn windows_build() -> Option<u32> {
+pub(crate) fn windows_build() -> Option<u32> {
     type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
     // SAFETY: ntdll is mapped in every process; the name is a literal.
     let proc = unsafe {

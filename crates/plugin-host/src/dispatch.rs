@@ -263,16 +263,16 @@ pub const NPPM_GETDARKMODECOLORS: u32 = NPPMSG + 108;
 ///         children exist, `dmfHandleChange` (`0x0C`) from
 ///         `NPPN_DARKMODECHANGED`.
 /// lparam: the plugin dialog's `HWND`.
-/// Returns the flags the host applied, which in Code++ is none: 0.
+/// Returns the flags the host applied.
 ///
 /// The host is asked to subclass and theme a plugin dialog so it
-/// follows the host's dark mode. Code++ has no dark mode to follow
-/// (DESIGN.md §7.4), so it applies nothing and says so. Notepad++
-/// applies its theming in light mode too and answers 7 for `dmfInit`
-/// and 4 for `dmfHandleChange` on a dialog, 0 for a NULL `HWND`
-/// (measured against 8.9.8.1); a plugin that reads the 0 as an older
-/// host that lacks the message falls back to its own handling, which
-/// with dark mode off does nothing either.
+/// follows the host's dark mode. The Windows backend answers it before
+/// its dispatch takes the state (`ui_win32::dark_dialogs`, DESIGN.md
+/// §7.4, the dark-mode entry), with Notepad++'s answers. A host that
+/// hands it here has nothing to theme: on Linux and macOS the toolkit
+/// draws a plugin's dialog in the scheme already. So the dispatcher
+/// answers 0, which a plugin reads as an older host and falls back to
+/// its own handling.
 pub const NPPM_DARKMODESUBCLASSANDTHEME: u32 = NPPMSG + 112;
 /// wparam: capacity in TCHARs, the NUL included.
 /// lparam: TCHAR* OUT, or NULL to ask for the length.
@@ -3492,8 +3492,9 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         | NPPM_ISAUTOINDENTON
         | NPPM_GETCURRENTMACROSTATUS
         | NPPM_GETNATIVELANGFILENAME
-        // No theme for a plugin's dialog either, so no flag was applied.
-        // See the constant for what Notepad++ answers.
+        // A plugin's dialog is the toolkit's to theme where this is
+        // reached; Windows answers the message before the dispatch.
+        // See the constant.
         | NPPM_DARKMODESUBCLASSANDTHEME => 0,
 
         NPPM_GETAPPDATAPLUGINSALLOWED => isize::from(services.appdata_plugins_allowed()),
@@ -4363,6 +4364,57 @@ impl PluginSaveMessage {
     #[must_use]
     pub fn save(&self) -> &PluginSave {
         &self.save
+    }
+}
+
+/// `NPPM_DARKMODESUBCLASSANDTHEME`, read before [`dispatch_nppm`] by a
+/// host that styles a plugin's dialog itself: on Windows, where styling a
+/// control sends it messages its plugin may answer with messages of its
+/// own to the host, so it cannot run inside a dispatch. `None` for every
+/// other message.
+///
+/// As for a save ([`plugin_save`]), the `NPPM_GETFULLPATHFROMBUFFERID`
+/// probe before this message does not hold through it, and one a plugin's
+/// handler sends while its controls are styled ends with it. The host
+/// holds what this returns until it has answered the message.
+#[must_use]
+pub fn plugin_dark_mode_theme(
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> Option<PluginDarkModeMessage> {
+    if msg != NPPM_DARKMODESUBCLASSANDTHEME {
+        return None;
+    }
+    FULL_PATH_PROBE.set(None);
+    Some(PluginDarkModeMessage {
+        // The flags are a `ULONG`; a wider value names no flags.
+        flags: u32::try_from(wparam).unwrap_or(0),
+        window: lparam,
+        _ends_the_probe: NextProbe(None),
+    })
+}
+
+/// An `NPPM_DARKMODESUBCLASSANDTHEME` a host answers itself, as
+/// [`plugin_dark_mode_theme`] reads it.
+pub struct PluginDarkModeMessage {
+    flags: u32,
+    window: isize,
+    _ends_the_probe: NextProbe,
+}
+
+impl PluginDarkModeMessage {
+    /// What the plugin asks for, `wParam`.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// The dialog, `lParam`, as the plugin passed it: a handle the host
+    /// has yet to check.
+    #[must_use]
+    pub fn window(&self) -> isize {
+        self.window
     }
 }
 
@@ -6217,6 +6269,50 @@ mod tests {
         assert_eq!(
             full_path_into(&mut s, 7, &mut buf),
             Some(MAX_PATH_TCHARS as isize)
+        );
+    }
+
+    #[test]
+    fn a_dark_mode_theming_ends_the_full_path_probe() {
+        let long = "z".repeat(MAX_PATH_TCHARS);
+        let mut s = MockServices {
+            buffer_paths: vec![(7, PathBuf::from(&long))],
+            ..Default::default()
+        };
+        let probe =
+            |s: &mut MockServices| unsafe { dispatch_nppm(s, NPPM_GETFULLPATHFROMBUFFERID, 7, 0) };
+        let mut buf = vec![0xFFFFu16; 2 * MAX_PATH_TCHARS];
+        probe(&mut s);
+        let message =
+            plugin_dark_mode_theme(NPPM_DARKMODESUBCLASSANDTHEME, 0x0B, 0x1234).expect("it");
+        assert_eq!((message.flags(), message.window()), (0x0B, 0x1234));
+        assert_eq!(
+            full_path_into(&mut s, 7, &mut buf),
+            Some(-1),
+            "ended on arrival"
+        );
+        // A probe a control's handler sends while it is styled.
+        probe(&mut s);
+        drop(message);
+        assert_eq!(
+            full_path_into(&mut s, 7, &mut buf),
+            Some(-1),
+            "ended with it"
+        );
+        assert!(buf.iter().all(|&u| u == 0xFFFF), "nothing written");
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            plugin_dark_mode_theme(NPPM_DARKMODESUBCLASSANDTHEME, 1 << 32 | 0x0B, 0)
+                .map(|m| m.flags()),
+            Some(0),
+            "a wider value names no flags"
+        );
+        probe(&mut s);
+        assert!(plugin_dark_mode_theme(NPPM_GETCURRENTBUFFERID, 0x0B, 0).is_none());
+        assert_eq!(
+            full_path_into(&mut s, 7, &mut buf),
+            Some(MAX_PATH_TCHARS as isize),
+            "another message leaves the probe to the dispatcher"
         );
     }
 

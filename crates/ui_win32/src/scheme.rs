@@ -12,9 +12,11 @@
 //! The editor, the Document Map's miniature, the caret line and the fold
 //! margin, printing and the main window's title bar follow the scheme,
 //! and so do the menus (`dark_menus`) and the main window's chrome
-//! (`dark_chrome`). The dialogs are still drawn light: Windows has no
-//! supported dark mode for classic controls, and drawing them dark is
-//! left to the next slice of the entry.
+//! (`dark_chrome`), and a plugin's dialogs themed through
+//! `NPPM_DARKMODESUBCLASSANDTHEME` and its dock panels (`dark_dialogs`).
+//! Code++'s own dialogs are still drawn light: Windows has no supported
+//! dark mode for classic controls, and drawing them dark is left to the
+//! next slice of the entry.
 //!
 //! The scheme in effect is kept here as well as in the shell, for code
 //! that runs with no state borrow (printing) and for `Win32Ui`, which is
@@ -119,8 +121,9 @@ pub(crate) fn initial(appearance: Appearance) -> ColourScheme {
 
 /// Draw `hwnd`'s title bar in `scheme`, through DWM's
 /// `DWMWA_USE_IMMERSIVE_DARK_MODE` (documented from Windows 11; older
-/// Windows refuse it, and the title bar stays light).
-pub(crate) fn apply_title_bar(hwnd: HWND, scheme: ColourScheme) {
+/// Windows refuse it, and the title bar stays light). Whether DWM took
+/// it.
+pub(crate) fn apply_title_bar(hwnd: HWND, scheme: ColourScheme) -> bool {
     let dark = BOOL::from(scheme == ColourScheme::Dark);
     // SAFETY: `dark` is a live local of the size passed; DWM checks the
     // window handle.
@@ -132,9 +135,10 @@ pub(crate) fn apply_title_bar(hwnd: HWND, scheme: ColourScheme) {
             u32::try_from(std::mem::size_of::<BOOL>()).unwrap_or(4),
         )
     };
-    if let Err(e) = result {
+    if let Err(e) = &result {
         tracing::debug!(error = ?e, "the title bar's dark mode was refused");
     }
+    result.is_ok()
 }
 
 /// Resolve the scheme again, from the Preferences' choice and the
@@ -179,8 +183,14 @@ pub(crate) unsafe fn check(hwnd: HWND) {
         shell.set_colour_scheme(&mut ui, scheme)
     };
     if changed {
-        // SAFETY: the caller's contract; no borrow is held here.
-        unsafe { crate::fire_queued_notifications(hwnd) };
+        // SAFETY: the caller's contract; no borrow is held here. The
+        // dialogs follow first, so that a plugin told of the change
+        // finds its dialogs styled already, and its own restyling comes
+        // after the host's.
+        unsafe {
+            crate::dark_dialogs::apply();
+            crate::fire_queued_notifications(hwnd);
+        }
     }
 }
 
