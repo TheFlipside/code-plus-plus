@@ -1091,7 +1091,7 @@ impl PluginHost {
 /// plugin whose `DllMain` then waits for one of its own never lets the
 /// process end. So on Windows the loaded plugins are let go of after all,
 /// once, after the message loop and with every window gone
-/// ([`unload_plugins_at_exit`]). DESIGN.md §6.4 has both measurements.
+/// (`unload_plugins_at_exit`). DESIGN.md §6.4 has both measurements.
 ///
 /// Applied on every platform. The teardown crash was measured on
 /// Windows, with a real third-party plugin, and the crash after a
