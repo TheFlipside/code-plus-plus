@@ -522,17 +522,24 @@ pub const DARK: Palette = Palette {
 pub const EDGE_LIGHT: u32 = 0x00_FF_FF_80;
 
 /// How Scintilla renders colour on paper in `scheme`, for
-/// `SCI_SETPRINTCOLOURMODE`, on every backend. The light scheme prints
-/// each style in its own colour on white
-/// (`SC_PRINT_COLOURONWHITEDEFAULTBG`). The dark scheme's light text would
-/// be faint on white, so it prints with every colour's lightness turned
-/// over, on white (`SC_PRINT_INVERTLIGHT`): dark text of the same hues,
-/// which is what Scintilla offers for a dark screen.
+/// `SCI_SETPRINTCOLOURMODE`, on every backend: each style in its own
+/// colour on plain white, in both schemes.
+///
+/// The light scheme prints with `SC_PRINT_COLOURONWHITEDEFAULTBG`, which
+/// whitens the backgrounds of styles 0 to 33 (the default style and the
+/// line numbers among them) and keeps the rest. The dark scheme needs
+/// `SC_PRINT_COLOURONWHITE`, which whitens every style: after
+/// `SCI_STYLECLEARALL` every style carries the dark editor background,
+/// and the styles above 33 (C's inactive preprocessor code, a script
+/// embedded in HTML, PHP, Perl, Ruby) would otherwise print as black
+/// bars. The dark scheme's light text is faint on white; the maintainer
+/// chose that over `SC_PRINT_INVERTLIGHT`, which turns the backgrounds
+/// over with the text and prints a grey band behind each line.
 #[must_use]
 pub const fn print_colour_mode(scheme: ColourScheme) -> usize {
     let mode = match scheme {
         ColourScheme::Light => codepp_scintilla_sys::SC_PRINT_COLOURONWHITEDEFAULTBG,
-        ColourScheme::Dark => codepp_scintilla_sys::SC_PRINT_INVERTLIGHT,
+        ColourScheme::Dark => codepp_scintilla_sys::SC_PRINT_COLOURONWHITE,
     };
     // Both are small positive constants.
     mode.unsigned_abs() as usize
@@ -31879,17 +31886,19 @@ mod palette_tests {
         }
     }
 
-    /// The light scheme prints its colours on white; the dark one turns
-    /// every colour's lightness over first, so light text prints dark.
+    /// Both schemes print their colours on plain white. The dark one
+    /// needs the mode that whitens every style, not only styles 0 to 33:
+    /// its styles above 33 carry the dark background (see
+    /// `print_colour_mode`).
     #[test]
-    fn the_dark_scheme_prints_with_its_lightness_turned_over() {
+    fn both_schemes_print_on_plain_white() {
         assert_eq!(
             super::print_colour_mode(super::ColourScheme::Light),
             codepp_scintilla_sys::SC_PRINT_COLOURONWHITEDEFAULTBG as usize
         );
         assert_eq!(
             super::print_colour_mode(super::ColourScheme::Dark),
-            codepp_scintilla_sys::SC_PRINT_INVERTLIGHT as usize
+            codepp_scintilla_sys::SC_PRINT_COLOURONWHITE as usize
         );
     }
 

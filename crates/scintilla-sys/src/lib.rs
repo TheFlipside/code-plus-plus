@@ -348,10 +348,9 @@ pub const SCI_GETPRINTWRAPMODE: u32 = 2407;
 /// * `SC_PRINT_BLACKONWHITE` — every glyph prints as pure black.
 /// * `SC_PRINT_COLOURONWHITE` — glyphs keep their editor colour, but
 ///   every background is forced white.
-/// * `SC_PRINT_COLOURONWHITEDEFAULTBG` — as above, but styles that use
-///   the default background inherit white too (i.e. "syntax colours on
-///   plain white paper", matching Notepad++'s default and what nearly
-///   every editor does when printing).
+/// * `SC_PRINT_COLOURONWHITEDEFAULTBG` — as above, but only for styles
+///   0 to 32 and the line numbers (33); every style above keeps its own
+///   background (read from `EditView.cxx`). Notepad++'s default.
 /// * `SC_PRINT_SCREENCOLOURS` — same as `SC_PRINT_NORMAL`, kept as a
 ///   distinct name for API-parity with Scintilla.
 pub const SC_PRINT_NORMAL: i32 = 0;

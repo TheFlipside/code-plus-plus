@@ -475,11 +475,11 @@ fn default_printer_job() -> Option<PrintJob> {
 /// real print pipeline and the on-screen Print Preview need.
 ///
 /// * The scheme's print colour mode
-///   ([`codepp_editor::theme::print_colour_mode`]): in the light scheme
-///   `SC_PRINT_COLOURONWHITEDEFAULTBG`, lexer colours preserved but
-///   every "default background" style forced to white, N++'s default;
-///   in the dark scheme every colour's lightness turned over, on white,
-///   so its light text prints dark.
+///   ([`codepp_editor::theme::print_colour_mode`]): lexer colours
+///   preserved on white. In the light scheme
+///   `SC_PRINT_COLOURONWHITEDEFAULTBG`, N++'s default, which whitens the
+///   backgrounds of styles 0 to 33; in the dark scheme
+///   `SC_PRINT_COLOURONWHITE`, which whitens every style's.
 /// * Magnification zero — use the same point-size the on-screen
 ///   editor uses. Scintilla scales font metrics to the target DC
 ///   via `hdc_target` automatically.

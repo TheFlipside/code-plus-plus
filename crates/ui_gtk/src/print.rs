@@ -28,12 +28,11 @@
 //! 3. **`end-print`** — `SCI_FORMATRANGEFULL(0, NULL)` releases Scintilla's
 //!    format cache built up across the passes.
 //!
-//! Print settings mirror `ui_win32`: colours preserved but default-coloured
-//! backgrounds forced to white (`SC_PRINT_COLOURONWHITEDEFAULTBG`), no
+//! Print settings mirror `ui_win32`: colours preserved, with the backgrounds
+//! of styles 0 to 33 forced to white (`SC_PRINT_COLOURONWHITEDEFAULTBG`), no
 //! magnification, word-wrap on so long lines are not clipped at the margin.
-//! In the dark scheme every colour's lightness is turned over instead, on
-//! white (`SC_PRINT_INVERTLIGHT`), so its light text prints dark
-//! ([`codepp_editor::theme::print_colour_mode`]).
+//! In the dark scheme every style's background is forced to white
+//! (`SC_PRINT_COLOURONWHITE`) ([`codepp_editor::theme::print_colour_mode`]).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
