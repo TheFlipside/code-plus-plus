@@ -71,6 +71,8 @@ fn main() {
     println!("cargo:rerun-if-changed=vendor/lexilla/include");
     println!("cargo:rerun-if-changed=cxx/LexillaShim.cxx");
     println!("cargo:rerun-if-changed=cxx/CopySelectionRange.cxx");
+    println!("cargo:rerun-if-changed=cxx/TickFor.cxx");
+    println!("cargo:rerun-if-changed=cxx/PaintSelMargin.cxx");
     println!("cargo:rerun-if-changed=cxx/ScintillaCocoaShim.mm");
     println!("cargo:rerun-if-changed=cxx/CodeppCaret.mm");
 
@@ -285,68 +287,95 @@ fn stage_include(scintilla: &Path) -> PathBuf {
     staged
 }
 
-/// The fingerprint of `Editor::CopySelectionRange` in the vendored
-/// `src/Editor.cxx`, from its first line to the brace that closes it, at
-/// submodule pin rel-5-5-2.
-///
-/// Checked on every build, for the reason
-/// [`VENDORED_QUARTZ_TEXT_LAYOUT_FINGERPRINT`] is: a Scintilla bump that
-/// changes the function fails loudly rather than having its change
-/// silently overwritten by Code++'s copy, or Code++'s silently dropped.
-/// Only the function is fingerprinted, so a bump that leaves it alone
-/// carries the replacement over unchanged. The bump procedure is to diff
-/// upstream's new function against the old, port whatever changed into
-/// `cxx/CopySelectionRange.cxx`, and update this constant.
-const VENDORED_COPY_SELECTION_RANGE_FINGERPRINT: u64 = 0x5d22_dcf8_ef10_2a36;
+/// A function of the vendored `src/Editor.cxx` that Code++ replaces.
+struct EditorReplacement {
+    /// Its first line, which must occur exactly once.
+    head: &'static str,
+    /// The file under `cxx/` that takes its place. Its header says what
+    /// changed and why.
+    file: &'static str,
+    /// The [`fingerprint`] of upstream's function, from its first line to
+    /// the brace that closes it, at submodule pin rel-5-5-2.
+    ///
+    /// Checked on every build, for the reason
+    /// [`VENDORED_QUARTZ_TEXT_LAYOUT_FINGERPRINT`] is: a Scintilla bump
+    /// that changes the function fails loudly rather than having its
+    /// change silently overwritten by Code++'s copy. Only the function is
+    /// fingerprinted, so a bump that leaves it alone carries the
+    /// replacement over. The bump procedure is to diff upstream's new
+    /// function against the old, port whatever changed into `file`, and
+    /// update this value.
+    fingerprint: u64,
+}
 
-/// Copy the vendored `src/Editor.cxx` into `OUT_DIR` with
-/// `cxx/CopySelectionRange.cxx` in place of upstream's
-/// `Editor::CopySelectionRange`, and return the staged file, which every
-/// backend compiles in place of the vendored one.
+/// What [`stage_patched_editor`] replaces: how a selection of several
+/// ranges is copied, what a caret blink repaints, and the margin's copy
+/// to the window.
+const EDITOR_REPLACEMENTS: [EditorReplacement; 3] = [
+    EditorReplacement {
+        head: "void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {\n",
+        file: "cxx/CopySelectionRange.cxx",
+        fingerprint: 0x5d22_dcf8_ef10_2a36,
+    },
+    EditorReplacement {
+        head: "void Editor::TickFor(TickReason reason) {\n",
+        file: "cxx/TickFor.cxx",
+        fingerprint: 0xc0f7_0960_f22e_c60e,
+    },
+    EditorReplacement {
+        head: "void Editor::PaintSelMargin(Surface *surfaceWindow, const PRectangle &rc) {\n",
+        file: "cxx/PaintSelMargin.cxx",
+        fingerprint: 0xcd33_78e6_5917_a4eb,
+    },
+];
+
+/// Copy the vendored `src/Editor.cxx` into `OUT_DIR` with each of
+/// [`EDITOR_REPLACEMENTS`] in place of upstream's function, and return
+/// the staged file, which every backend compiles in place of the vendored
+/// one.
 ///
-/// The replacement copies a selection of several ranges as Notepad++
-/// does, each range followed by the document's line end, which reaches
-/// the clipboard, drags, GTK's primary selection and `SCI_GETSELTEXT`
-/// alike; the file's header says what changed and why. It is staged
-/// rather than patched into the submodule for the reasons
+/// Staged rather than patched into the submodule for the reasons
 /// [`stage_cocoa_sources`] gives. Every include in `Editor.cxx` is a bare
 /// name resolved through the include path, which already holds `src/`,
 /// so the staged copy compiles as the vendored one does.
 fn stage_patched_editor(scintilla: &Path) -> PathBuf {
-    let upstream = std::fs::read_to_string(scintilla.join("src").join("Editor.cxx"))
+    let mut text = std::fs::read_to_string(scintilla.join("src").join("Editor.cxx"))
         .expect("read the vendored Editor.cxx")
         .replace("\r\n", "\n");
-    let head = "void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {\n";
-    assert!(
-        upstream.matches(head).count() == 1,
-        "vendored src/Editor.cxx no longer defines Editor::CopySelectionRange as expected.\n\
-         Code++ replaces that function with cxx/CopySelectionRange.cxx; see\n\
-         stage_patched_editor in this file."
-    );
-    let start = upstream.find(head).expect("counted above");
-    let end = start
-        + upstream[start..]
-            .find("\n}\n")
-            .expect("the function's closing brace")
-        + "\n}\n".len();
-    let actual = fingerprint(&upstream.as_bytes()[start..end]);
-    let expected = VENDORED_COPY_SELECTION_RANGE_FINGERPRINT;
-    assert!(
-        actual == expected,
-        "vendored Editor::CopySelectionRange has changed (fingerprint {actual:#x}, expected {expected:#x}).\n\
-         Code++ replaces it with cxx/CopySelectionRange.cxx to copy a selection of several\n\
-         ranges as Notepad++ does — see DESIGN.md §7.4. Diff upstream's new function against\n\
-         the old, port any change, then update VENDORED_COPY_SELECTION_RANGE_FINGERPRINT here."
-    );
-    let replacement = std::fs::read_to_string("cxx/CopySelectionRange.cxx")
-        .expect("read cxx/CopySelectionRange.cxx")
-        .replace("\r\n", "\n");
+    for EditorReplacement {
+        head,
+        file,
+        fingerprint: expected,
+    } in EDITOR_REPLACEMENTS
+    {
+        assert!(
+            text.matches(head).count() == 1,
+            "vendored src/Editor.cxx no longer defines this function as expected:\n{head}\
+             Code++ replaces it with {file}; see stage_patched_editor in this file."
+        );
+        let start = text.find(head).expect("counted above");
+        let end = start
+            + text[start..]
+                .find("\n}\n")
+                .expect("the function's closing brace")
+            + "\n}\n".len();
+        let actual = fingerprint(&text.as_bytes()[start..end]);
+        assert!(
+            actual == expected,
+            "a vendored Editor.cxx function has changed (fingerprint {actual:#x}, expected {expected:#x}):\n{head}\
+             Code++ replaces it with {file}, whose header says why. Diff upstream's new\n\
+             function against the old, port any change, then update its fingerprint here."
+        );
+        let replacement = std::fs::read_to_string(file)
+            .unwrap_or_else(|e| panic!("read {file}: {e}"))
+            .replace("\r\n", "\n");
+        text.replace_range(start..end, &replacement);
+    }
     let staged = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"))
         .join("scintilla-src-staged");
     std::fs::create_dir_all(&staged).expect("create the staging directory");
     let path = staged.join("Editor.cxx");
-    let patched = format!("{}{replacement}{}", &upstream[..start], &upstream[end..]);
-    std::fs::write(&path, patched).expect("stage the patched Editor.cxx");
+    std::fs::write(&path, text).expect("stage the patched Editor.cxx");
     path
 }
 

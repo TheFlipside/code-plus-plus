@@ -4298,6 +4298,29 @@ These are not blockers for the phase that surfaced them, but get addressed in Ph
     * The padding is 8 of Scintilla's units at every DPI, as in Notepad++: at 200% it is half as wide beside digits twice as wide.
     * `NPPM_SETLINENUMBERWIDTHMODE` still pins nothing: there is no constant-width mode.
 
+- **~~A long line flickered with word wrap on.~~ Fixed (Phase 5): a caret blink repaints the caret's row, and a repaint no longer blanks the text's left edge.** Reported by the maintainer with the source of `mcsindex.com` open: the whole page is one line of 17,386 bytes, 123 rows once wrapped, and the editor flickered while word wrap was on.
+  * **The cause is two things in Scintilla 5.5.2 that meet on such a line.**
+    * *A blink repainted the whole line.* `Editor::InvalidateCaret` invalidates every row of the document line the caret is in. Here that is every row on screen, twice a second.
+    * *Every repaint blanked a column.* The first glyph of a row may reach one pixel into the margin's last column, and the text paints that column with each row. With Windows' buffered GDI drawing the finished margin was copied to the window first, over that column, so the overhanging pixels of all rows went blank and came back as their rows were drawn, some 60 ms later in the captures. On a short line this is one row, for a moment.
+  * **Measured** with release builds before and after, the page open and wrapped in a window of 1280 by 720 on a Windows desktop of its own, the editor captured some 30 to 80 times a second and compared frame by frame. One run each:
+
+    | | Before | After |
+    | --- | --- | --- |
+    | Left-edge pixels changing while idle, 3 s | 80 | 0 |
+    | The same while the caret moves, and while typing, 2 s each | 176, 120 | 0, 0 |
+    | CPU while idle, 3 s | 172 to 203 ms | 31 to 47 ms |
+    | The same text broken into lines of 140, idle, 3 s | 16 ms | 0 ms |
+
+  * **What ships.** Two more functions of the staged `Editor.cxx` are Code++'s own, spliced in and fingerprinted by `build.rs` as `CopySelectionRange` is, which now does it from a table (`EDITOR_REPLACEMENTS`):
+    * `cxx/TickFor.cxx`: a blink invalidates the caret's row and one either side of it. A caret in a line of three rows or fewer, several selections, a drag's caret and lines still waiting to be wrapped keep upstream's whole line.
+    * `cxx/PaintSelMargin.cxx`: beside text, the margin is copied without the column the text paints. Below the last line it still fills it.
+  * **Verified.** After caret moves, typing, End and Down with the caret blinking, a deletion of the end, a deletion of nearly everything and an undo, the window was pixel for pixel what a forced full repaint gives, in both builds. Two tests against a real Scintilla control in `ui_win32` (`caret_blink_tests`) pin what a blink invalidates; they stand down on a desktop that shows no window, as the CI runner's (DEVELOPMENT.md §2.7). With `TickFor`'s change disabled the first fails. No test pins the margin's copy: the captures above are its check.
+  * **What the pre-commit gate found.** A code review, which passed, and a security audit, which came back secure with nothing above informational. Taken from them: the margin's split applies only where the margin shares the text's window, so a plugin that switches buffered drawing on cannot reach it on macOS; the caret's place is found in a statement of its own, since finding it can refresh the line height it is added to; the tests stand down only where the desktop window reads as hidden, and fail otherwise if the control has no update region; and the second test pins that a line of three rows is still repainted whole.
+  * **What stays.**
+    * Moving the caret in such a line, and typing in it, still repaint all its rows, some 30 to 40 ms on that desktop. The rows no longer blank, but the repaint costs what any full repaint does.
+    * Scrolling and typing repaint top to bottom, row by row, not in one step. Drawing through Direct2D would present a frame at once; that is a change of renderer and was not tried.
+    * The blink's change is in code all three backends compile. macOS draws its usual caret in a layer of its own (§8), so it gains only where Scintilla draws the caret. Neither GTK nor macOS was measured. The margin's change is for buffered drawing, which macOS switches off.
+
 - **A vertical edge marks chosen columns, set in Preferences → Margins/Border/Edge (landed, Phase 5).** Asked for by the maintainer: a line at a column, to see a line-length limit, off by default.
   * **The setting** (`core::preferences::EdgeConfig`, `<edge>` in `config.xml`): the columns, written as decimal numbers separated by white space, and "Background mode". With no column nothing is drawn. Each column gets a vertical line (Scintilla's `EDGE_MULTILINE`). With exactly one column and Background mode on, the text past it is drawn on the edge colour instead (`EDGE_BACKGROUND`, which takes one column only). With more than one column the checkbox is greyed and changes nothing, but keeps its state, so it comes back with a single column (`EdgeConfig::mode`). A column is counted as Scintilla counts an edge: characters of the default style's width from 0. The reader keeps the numbers in order without repeats, at most `MAX_EDGE_COLUMNS` (32) of them, each at most `MAX_EDGE_COLUMN` (99 999), and drops any token that is not such a number, so a hand edit costs only that token.
   * **The colour** is the palette's (`Palette::edge`): `#80FFFF` in the light scheme, the light cyan Notepad++'s default theme gives its edge (its `stylers.model.xml`, "Edge colour", read from the installed 8.9.8.1), and `#1F5A60`, a dark cyan, in the dark one. Notepad++'s dark theme uses a grey-teal `#4F5F5F`; Code++ keeps the hue cyan, as asked. Both hold the scheme's default text to 4.5:1 for Background mode, which a test checks.

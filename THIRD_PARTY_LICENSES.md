@@ -15,10 +15,11 @@ This file has two parts:
 
 Scintilla is vendored under `crates/scintilla-sys/vendor/scintilla/` and statically linked into the Code++ binary.
 
-Code++ ships **two modifications of Scintilla**, each kept in a file of its own, with the vendored submodule itself left unmodified:
+Code++ ships **modifications of Scintilla**, each kept in a file of its own, with the vendored submodule itself left unmodified:
 
 - `crates/scintilla-sys/cxx/QuartzTextLayout.h`, a copy of the vendored `cocoa/QuartzTextLayout.h` that memoises CoreText line layout — the macOS keystroke-latency fix recorded in `docs/DESIGN.md` §8. `crates/scintilla-sys/build.rs` overlays the copy at build time.
 - `crates/scintilla-sys/cxx/CopySelectionRange.cxx`, Code++'s version of `Editor::CopySelectionRange` from the vendored `src/Editor.cxx`, which copies a selection of several ranges as Notepad++ does — recorded in `docs/DESIGN.md` §7.4. `crates/scintilla-sys/build.rs` compiles a copy of `Editor.cxx` with this function in place of upstream's.
+- `crates/scintilla-sys/cxx/TickFor.cxx` and `crates/scintilla-sys/cxx/PaintSelMargin.cxx`, Code++'s versions of `Editor::TickFor` and `Editor::PaintSelMargin`, which keep a long wrapped line from flickering — recorded in `docs/DESIGN.md` §7.4 and compiled into the same copy.
 
 Each file retains upstream's attribution and states what was changed, which is what the licence below requires of a modified copy.
 

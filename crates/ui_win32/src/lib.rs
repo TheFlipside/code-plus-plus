@@ -38347,6 +38347,132 @@ mod change_history_tests {
 }
 
 #[cfg(test)]
+mod caret_blink_tests {
+    //! What a caret blink repaints, against a real Scintilla control. The
+    //! change is Code++'s own `Editor::TickFor`
+    //! (`crates/scintilla-sys/cxx/TickFor.cxx`): upstream repaints every
+    //! row of a wrapped line, which on a page of HTML in one line is the
+    //! whole window, twice a second.
+
+    use codepp_editor::EditorHandle;
+    use codepp_scintilla_sys::{
+        SCI_GETCURRENTPOS, SCI_GOTOPOS, SCI_POINTYFROMPOSITION, SCI_SETWRAPMODE, SCI_TEXTHEIGHT,
+        SCI_WRAPCOUNT, SC_WRAP_WORD,
+    };
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        GetUpdateRect, InvalidateRect, UpdateWindow, ValidateRect,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetDesktopWindow, IsWindowVisible, SendMessageW, ShowWindow, SW_SHOWNOACTIVATE, WM_TIMER,
+    };
+
+    use super::change_history_tests::sci;
+    use super::view_position_tests::{scintilla, Control};
+
+    /// `ScintillaWin`'s timer id for the caret's blink: `fineTimerStart`
+    /// plus `TickReason::caret`, which is 0.
+    const CARET_TIMER: usize = 3;
+
+    /// A control showing `text` wrapped, on screen as far as Windows is
+    /// concerned, with the caret blinking at `caret`. `None` on a desktop
+    /// where no window is shown, as the CI runner's (DEVELOPMENT.md §2.7):
+    /// Windows keeps no update region there.
+    fn blinking(text: &str, caret: usize) -> Option<Control> {
+        // SAFETY: plain queries.
+        if !unsafe { IsWindowVisible(GetDesktopWindow()).as_bool() } {
+            eprintln!("no window is shown on this desktop; nothing to check");
+            return None;
+        }
+        let control = scintilla(400, 400, text.as_bytes());
+        let hwnd = control.hwnd();
+        control.editor.send(SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
+        control.editor.send(sci("SCI_SETFOCUS"), 1, 0);
+        control.editor.send(SCI_GOTOPOS, caret, 0);
+        // SAFETY: the control's own window, on the thread that made it.
+        let shown = unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            GetUpdateRect(hwnd, None, false).as_bool()
+        };
+        // The paint wraps the text; what it leaves pending is dropped.
+        // SAFETY: as above.
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        assert!(shown, "a shown control keeps an update region");
+        Some(control)
+    }
+
+    /// The rows one blink invalidates, top and bottom in pixels.
+    fn blink(control: &Control) -> (isize, isize) {
+        let mut rect = RECT::default();
+        // SAFETY: the control's own window, on the thread that made it.
+        unsafe {
+            let _ = ValidateRect(Some(control.hwnd()), None);
+            SendMessageW(
+                control.hwnd(),
+                WM_TIMER,
+                Some(WPARAM(CARET_TIMER)),
+                Some(LPARAM(0)),
+            );
+            let _ = GetUpdateRect(control.hwnd(), Some(&raw mut rect), false);
+        }
+        (rect.top as isize, rect.bottom as isize)
+    }
+
+    fn caret_row(editor: &EditorHandle) -> (isize, isize) {
+        let pos = editor.send(SCI_GETCURRENTPOS, 0, 0);
+        let top = editor.send(SCI_POINTYFROMPOSITION, 0, pos);
+        (top, top + editor.send(SCI_TEXTHEIGHT, 0, 0))
+    }
+
+    #[test]
+    fn a_blink_in_a_long_wrapped_line_repaints_the_carets_row_and_not_the_line() {
+        let text = "word ".repeat(2000);
+        // Deep enough that rows lie above and below on screen.
+        let Some(control) = blinking(&text, 500) else {
+            return;
+        };
+        let editor = &control.editor;
+        assert!(editor.send(SCI_WRAPCOUNT, 0, 0) > 30, "the line wraps");
+        let (top, bottom) = caret_row(editor);
+        let height = bottom - top;
+        assert!(top > height && bottom < 400 - 2 * height, "mid-window");
+        for _ in 0..2 {
+            let (from, to) = blink(&control);
+            assert!(from <= top && to >= bottom, "{from}..{to} misses the caret");
+            assert!(
+                to - from <= 3 * height,
+                "{from}..{to} is more than the caret's row and its neighbours"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blink_in_a_line_of_three_rows_repaints_all_three() {
+        // As many words as make three rows in whatever the default font is.
+        for words in (3..200).step_by(3) {
+            let Some(control) = blinking(&"word ".repeat(words), 0) else {
+                return;
+            };
+            if control.editor.send(SCI_WRAPCOUNT, 0, 0) < 3 {
+                continue;
+            }
+            assert_eq!(control.editor.send(SCI_WRAPCOUNT, 0, 0), 3);
+            let (top, bottom) = caret_row(&control.editor);
+            let (from, to) = blink(&control);
+            assert!(
+                from <= top && to >= top + 3 * (bottom - top),
+                "{from}..{to} is not all three rows"
+            );
+            return;
+        }
+        panic!("no text wrapped to three rows");
+    }
+}
+
+#[cfg(test)]
 mod line_number_margin_tests {
     //! The line-number strip's width, against a real Scintilla control: it
     //! has room for the largest line number on screen, whatever the
