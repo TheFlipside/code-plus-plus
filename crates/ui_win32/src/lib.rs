@@ -10775,6 +10775,11 @@ fn show_color_picker_popup(
         .ok()?;
         let font = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
         apply_dialog_font(more, font);
+        // Dark in the dark scheme, as the dialog it opens from: its
+        // background and its button follow the scheme, and the swatches'
+        // outline does through `swatch_border_colour`. Its `WS_BORDER`
+        // frame is Windows' own in both.
+        dark_dialogs::adopt_host_dialog(popup);
 
         let _ = ShowWindow(popup, SW_SHOW);
         let _ = SetFocus(Some(more));
@@ -10893,10 +10898,11 @@ unsafe extern "system" fn color_picker_popup_wnd_proc_inner(
                         FillRect(hdc, &raw const rect, brush);
                         let _ = DeleteObject(brush.into());
                     }
-                    // 1px dark border so light swatches stay
-                    // visually distinct from the popup
-                    // background.
-                    let border = CreatePen(PS_SOLID, 1, COLORREF(0x00_30_30_30));
+                    // 1px border so a swatch stays distinct from the
+                    // popup's background: dark on the light face, the
+                    // edge grey on the dark one, where dark swatches
+                    // would otherwise disappear.
+                    let border = CreatePen(PS_SOLID, 1, COLORREF(swatch_border_colour()));
                     if !border.is_invalid() {
                         let prev = SelectObject(hdc, border.into());
                         let mut last = POINT::default();
@@ -10934,6 +10940,15 @@ unsafe extern "system" fn color_picker_popup_wnd_proc_inner(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The outline of a colour picker swatch, for the scheme in effect.
+fn swatch_border_colour() -> u32 {
+    if dark_chrome::is_dark() {
+        dark_dialogs::EDGE
+    } else {
+        0x00_30_30_30
     }
 }
 

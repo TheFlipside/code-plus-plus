@@ -37,9 +37,9 @@
 //! reconciler adopts it ([`adopt_queued`]) with no state borrow held,
 //! since styling a control runs the plugin's own window procedures.
 //!
-//! Code++'s own dialogs are adopted at the end of their `WM_INITDIALOG`
-//! ([`adopt_host_dialog`]), with a subclass of their own ([`host_proc`]):
-//! each answers its controls' colours itself, a red status line or a blue
+//! Code++'s own dialogs are adopted at the end of their `WM_INITDIALOG`,
+//! and the colour picker popup before it is shown ([`adopt_host_dialog`]),
+//! with a subclass of their own ([`host_proc`]): each answers its controls' colours itself, a red status line or a blue
 //! link among them, and in the dark scheme that answer is turned dark
 //! rather than replaced, so the hues stay. Etched frames and lines are
 //! drawn in the border grey, by a subclass of each static that has one.
@@ -111,6 +111,10 @@ pub(crate) const ALL_FLAGS: u32 =
 
 /// The subclass id, shared by the procedures here: "CPDD".
 const SUBCLASS_ID: usize = 0x4350_4444;
+
+/// The grey the dark scheme draws edges in, an edit's border and an etched
+/// frame among them; the colour picker's swatches are outlined in it too.
+pub(crate) const EDGE: u32 = colours::EDGE;
 
 /// The colours a dialog takes in the dark scheme, beyond the chrome's.
 mod colours {
@@ -1095,16 +1099,18 @@ unsafe extern "system" fn parent_proc(
     }
 }
 
-/// Adopts one of Code++'s own dialogs: subclasses it with [`host_proc`],
-/// and styles its controls as a plugin's dialog is styled, now if the
-/// scheme is dark and at every scheme change. Called at the end of each
-/// dialog's `WM_INITDIALOG`, once its controls exist and before it is
-/// first shown.
+/// Adopts one of Code++'s own dialogs, or a window that serves as one:
+/// subclasses it with [`host_proc`], and styles its controls as a
+/// plugin's dialog is styled, now if the scheme is dark and at every
+/// scheme change. Called once the window's controls exist and before it
+/// is first shown: at the end of each dialog's `WM_INITDIALOG`, and for
+/// the Style Configurator's colour picker popup, a plain window, before
+/// its `ShowWindow`.
 ///
 /// # Safety
 ///
-/// On the UI thread, from the dialog's own `WM_INITDIALOG`, with no
-/// `WindowState` borrow held: styling sends the controls messages.
+/// On the UI thread, with a live window of it, and with no `WindowState`
+/// borrow held: styling sends the controls messages.
 pub(crate) unsafe fn adopt_host_dialog(hwnd: HWND) {
     if !of_this_thread(hwnd) {
         return;
@@ -3244,6 +3250,14 @@ mod tests {
     }
 
     #[test]
+    fn the_colour_picker_s_swatches_are_outlined_for_the_scheme() {
+        dark_chrome::set_dark_for_test(true);
+        assert_eq!(crate::swatch_border_colour(), EDGE);
+        dark_chrome::set_dark_for_test(false);
+        assert_eq!(crate::swatch_border_colour(), 0x0030_3030, "as before");
+    }
+
+    #[test]
     fn a_light_dialog_that_had_the_texture_gets_it_back() {
         let d = window(w!("STATIC"), None, WS_POPUP.0, 0);
         // SAFETY: windows of this thread.
@@ -3447,6 +3461,22 @@ mod wiring_guards {
             production.matches("EnableThemeDialogTexture(").count(),
             2,
             "one call takes the texture away, the other gives it back"
+        );
+    }
+
+    #[test]
+    fn the_colour_picker_popup_is_adopted_before_it_is_shown() {
+        let lib = squashed(include_str!("lib.rs"));
+        assert!(
+            lib.contains(
+                "apply_dialog_font(more,font);dark_dialogs::adopt_host_dialog(popup);\
+                 let_=ShowWindow(popup,SW_SHOW);"
+            ),
+            "the colour picker popup is no longer adopted before it is shown"
+        );
+        assert!(
+            lib.contains("CreatePen(PS_SOLID,1,COLORREF(swatch_border_colour()));"),
+            "the swatches' outline no longer follows the scheme"
         );
     }
 }
