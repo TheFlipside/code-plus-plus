@@ -1,5 +1,6 @@
 //! Dialogs in the dark scheme: a plugin's, through
-//! `NPPM_DARKMODESUBCLASSANDTHEME` and when it docks a panel.
+//! `NPPM_DARKMODESUBCLASSANDTHEME` and when it docks a panel, and Code++'s
+//! own ([`adopt_host_dialog`]).
 //!
 //! Step 3's fourth slice of dark mode (DESIGN.md §7.4, the dark-mode
 //! entry). Classic Win32 dialogs have no dark mode of their own, so a
@@ -36,10 +37,20 @@
 //! reconciler adopts it ([`adopt_queued`]) with no state borrow held,
 //! since styling a control runs the plugin's own window procedures.
 //!
+//! Code++'s own dialogs are adopted at the end of their `WM_INITDIALOG`
+//! ([`adopt_host_dialog`]), with a subclass of their own ([`host_proc`]):
+//! each answers its controls' colours itself, a red status line or a blue
+//! link among them, and in the dark scheme that answer is turned dark
+//! rather than replaced, so the hues stay. Etched frames and lines are
+//! drawn in the border grey, by a subclass of each static that has one.
+//!
 //! Only windows of the UI thread are taken: subclassing a window of
 //! another thread fails, and styling one would send it messages across
-//! threads. The host's own windows are refused, as a dock registration
-//! refuses them: what this does to a window is meant for a plugin's.
+//! threads. The plugin's routes, the message and a dock panel's
+//! adoption, refuse the host's main window and chrome, as a dock
+//! registration does; they do not tell Code++'s own dialogs from a
+//! plugin's (`is_host_window`). The host adopts its own dialogs itself
+//! ([`adopt_host_dialog`]).
 
 use std::cell::{Cell, RefCell};
 
@@ -48,11 +59,12 @@ use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    DrawFocusRect, DrawTextW, EndPaint, ExcludeClipRect, FillRect, FrameRect, GetWindowDC,
-    InvalidateRect, MapWindowPoints, RedrawWindow, ReleaseDC, RestoreDC, SaveDC, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, DT_CALCRECT, DT_CENTER, DT_HIDEPREFIX, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HDC, HGDIOBJ, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE,
-    RDW_FRAME, RDW_INVALIDATE, SRCCOPY, TRANSPARENT,
+    DrawFocusRect, DrawTextW, EndPaint, ExcludeClipRect, FillRect, FrameRect, GetObjectW,
+    GetSysColor, GetTextColor, GetWindowDC, InvalidateRect, MapWindowPoints, RedrawWindow,
+    ReleaseDC, RestoreDC, SaveDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, BS_SOLID,
+    COLOR_BTNTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DT_CALCRECT, DT_CENTER, DT_HIDEPREFIX, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBRUSH, HDC, HGDIOBJ, LOGBRUSH, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{
@@ -72,7 +84,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetClientRect, GetParent, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
     SendMessageW, BM_GETCHECK, BM_GETSTATE, BM_SETCHECK, BM_SETSTATE, GWL_EXSTYLE, GWL_STYLE,
-    GW_HWNDFIRST, GW_HWNDNEXT, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    GW_HWNDFIRST, GW_HWNDNEXT, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
     WM_CTLCOLORSTATIC, WM_ENABLE, WM_ERASEBKGND, WM_GETFONT, WM_KILLFOCUS, WM_NCDESTROY,
     WM_NCPAINT, WM_PAINT, WM_PRINTCLIENT, WM_QUERYUISTATE, WM_SETFOCUS, WM_SETTEXT,
     WM_UPDATEUISTATE, WS_CAPTION, WS_EX_CLIENTEDGE, WS_VISIBLE,
@@ -600,6 +612,36 @@ unsafe fn theme_one(hwnd: HWND, dark: bool, class: PCWSTR) {
     }
 }
 
+/// A list box's dark style: `DarkMode_Explorer` for its scroll bar, but
+/// without uxtheme's per-window dark mode, under which a list box draws
+/// its selected item as a white bar with the text white on it (seen in
+/// Code++'s Preferences and Style Configurator, whatever the class).
+///
+/// # Safety
+///
+/// `hwnd` must be a live list box of the UI thread.
+unsafe fn theme_list_box(hwnd: HWND, dark: bool) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        restyle(
+            hwnd,
+            dark,
+            || None,
+            |d, _| {
+                let _ = if d {
+                    SetWindowTheme(hwnd, w!("DarkMode_Explorer"), PCWSTR::null())
+                } else {
+                    // A plugin may have had it themed directly
+                    // (`THEME_DIRECTLY`), which allows the per-window dark
+                    // mode: that is taken back too.
+                    crate::dark_menus::allow_dark_mode_for_window(hwnd, false);
+                    SetWindowTheme(hwnd, PCWSTR::null(), PCWSTR::null())
+                };
+            },
+        );
+    }
+}
+
 fn subclass_parent(hwnd: HWND) -> bool {
     // SAFETY: a window of this thread, which `SetWindowSubclass` needs;
     // it refuses any other.
@@ -658,8 +700,8 @@ unsafe fn style_children(parent: HWND, what: &Children) {
                     t.retain(|&h| h != key);
                     had
                 });
-                if asked || was_off {
-                    let _ = EnableThemeDialogTexture(parent, ETDT_ENABLE | ETDT_USETABTEXTURE);
+                if let Some(texture) = texture_in_light(asked, was_off) {
+                    let _ = EnableThemeDialogTexture(parent, texture);
                 }
             }
         }
@@ -668,6 +710,21 @@ unsafe fn style_children(parent: HWND, what: &Children) {
             Some(style_child),
             LPARAM(std::ptr::from_ref(what) as isize),
         );
+    }
+}
+
+/// The dialog texture the light scheme gives a dialog, if any: the tab's,
+/// where the plugin asked for its dialog to be themed (Notepad++'s
+/// answer), and otherwise the plain one a dialog has by default where
+/// the dark scheme took it away. The tab's texture there would draw the
+/// dialog as a tab page, which Code++'s own dialogs never were.
+fn texture_in_light(asked: bool, was_off: bool) -> Option<u32> {
+    if asked {
+        Some(ETDT_ENABLE | ETDT_USETABTEXTURE)
+    } else if was_off {
+        Some(ETDT_ENABLE)
+    } else {
+        None
     }
 }
 
@@ -766,7 +823,7 @@ unsafe fn style_control(hwnd: HWND, class: &str, what: &Children) {
                     ..Default::default()
                 };
                 if GetComboBoxInfo(hwnd, &raw mut info).is_ok() && of_this_thread(info.hwndList) {
-                    theme_one(info.hwndList, dark, explorer);
+                    theme_list_box(info.hwndList, dark);
                 }
                 theme_one(hwnd, dark, w!("DarkMode_CFD"));
             }
@@ -780,7 +837,7 @@ unsafe fn style_control(hwnd: HWND, class: &str, what: &Children) {
             }
             "listbox" => {
                 if what.theme {
-                    theme_one(hwnd, dark, explorer);
+                    theme_list_box(hwnd, dark);
                 }
                 if what.subclass
                     && ex_style_of(hwnd) & WS_EX_CLIENTEDGE.0 != 0
@@ -793,6 +850,9 @@ unsafe fn style_control(hwnd: HWND, class: &str, what: &Children) {
             "systreeview32" if what.theme => tree_colours(hwnd, dark),
             "msctls_updown32" | "richedit20w" | "richedit50w" if what.theme => {
                 theme_one(hwnd, dark, explorer);
+            }
+            "static" if what.subclass && etched(style).is_some() => {
+                let _ = SetWindowSubclass(hwnd, Some(etched_proc), SUBCLASS_ID, 0);
             }
             "syslink" if what.theme => {
                 restyle(hwnd, dark, || None, |d, _| link_colours(hwnd, d));
@@ -1033,6 +1093,167 @@ unsafe extern "system" fn parent_proc(
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
     }
+}
+
+/// Adopts one of Code++'s own dialogs: subclasses it with [`host_proc`],
+/// and styles its controls as a plugin's dialog is styled, now if the
+/// scheme is dark and at every scheme change. Called at the end of each
+/// dialog's `WM_INITDIALOG`, once its controls exist and before it is
+/// first shown.
+///
+/// # Safety
+///
+/// On the UI thread, from the dialog's own `WM_INITDIALOG`, with no
+/// `WindowState` borrow held: styling sends the controls messages.
+pub(crate) unsafe fn adopt_host_dialog(hwnd: HWND) {
+    if !of_this_thread(hwnd) {
+        return;
+    }
+    let Some(_busy) = Busy::enter() else {
+        return;
+    };
+    // SAFETY: the caller's contract; a window of this thread.
+    unsafe {
+        if !SetWindowSubclass(hwnd, Some(host_proc), SUBCLASS_ID, 0).as_bool() {
+            return;
+        }
+        record(hwnd);
+        let dark = dark_chrome::is_dark();
+        style_children(
+            hwnd,
+            &Children {
+                subclass: true,
+                theme: dark,
+                dark,
+                asked: false,
+            },
+        );
+        add_flags(hwnd, SUBCLASS_CHILDREN | THEME_CHILDREN | TITLE_BAR);
+        if dark && of_this_thread(hwnd) {
+            title_bar(hwnd, true);
+        }
+    }
+}
+
+/// The subclass of Code++'s own dialogs. Each dialog answers its
+/// controls' colours itself, a status line in red or a link in blue
+/// among them; in the dark scheme this takes the answer and makes it
+/// dark ([`darken_answer`]), and erases the dialog with the chrome's face.
+/// In the light scheme it passes everything on.
+unsafe extern "system" fn host_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: a subclass procedure, called by Windows with this window's
+    // messages on its thread.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            forget(hwnd);
+            let _ = RemoveWindowSubclass(hwnd, Some(host_proc), id);
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        if !dark_chrome::is_dark() {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+        match msg {
+            WM_ERASEBKGND | WM_PRINTCLIENT => dark_chrome::erase(hwnd, wparam),
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
+            | WM_CTLCOLORLISTBOX => {
+                let answer = DefSubclassProc(hwnd, msg, wparam, lparam);
+                darken_answer(HDC(wparam.0 as *mut core::ffi::c_void), answer)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+/// `0x00BBGGRR` as `0xRRGGBB`, and back: the swap is its own inverse.
+const fn swap_rb(c: u32) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+}
+
+/// The dark scheme's answer to a control-colour message one of Code++'s
+/// own dialogs answered as it does in light: a light solid brush becomes
+/// the field's colour if it was the window colour and the dialog face's
+/// otherwise; a dark or patterned one is kept. The text colour becomes
+/// the chrome's where it was the system's default, and otherwise keeps
+/// its hue, made readable on the new background
+/// ([`codepp_core::colour::readable_on`]).
+///
+/// # Safety
+///
+/// `hdc` must be the DC the message carried.
+unsafe fn darken_answer(hdc: HDC, answer: LRESULT) -> LRESULT {
+    let colours = dark_chrome::colours();
+    // SAFETY: the caller's contract; the brush is only asked about.
+    unsafe {
+        let brush = HBRUSH(answer.0 as *mut core::ffi::c_void);
+        let mut log = LOGBRUSH::default();
+        let solid = !brush.is_invalid()
+            && GetObjectW(
+                HGDIOBJ(brush.0),
+                i32::try_from(std::mem::size_of::<LOGBRUSH>()).unwrap_or(0),
+                Some((&raw mut log).cast()),
+            ) != 0
+            && log.lbStyle == BS_SOLID;
+        let (brush, back) = match dark_background(solid.then_some(log.lbColor.0)) {
+            Background::Replace(back) => (dark_chrome::brush(back), back),
+            Background::Keep(back) => (brush, back),
+            Background::Hollow => (brush, colours.face),
+        };
+        if solid {
+            SetBkColor(hdc, COLORREF(back));
+        }
+        let text = GetTextColor(hdc).0;
+        SetTextColor(hdc, COLORREF(dark_text(text, back)));
+        LRESULT(brush.0 as isize)
+    }
+}
+
+/// What [`darken_answer`] does with the background a dialog answered.
+#[derive(Debug, PartialEq, Eq)]
+enum Background {
+    /// A light brush: this dark colour instead.
+    Replace(u32),
+    /// A dark brush, kept: its colour.
+    Keep(u32),
+    /// No solid brush: kept, with the face behind it.
+    Hollow,
+}
+
+/// [`darken_answer`]'s rule for a background, a `COLORREF` or none.
+fn dark_background(solid: Option<u32>) -> Background {
+    let Some(colour) = solid else {
+        return Background::Hollow;
+    };
+    if codepp_core::colour::relative_luminance(swap_rb(colour)) < 0.5 {
+        return Background::Keep(colour);
+    }
+    // SAFETY: takes a value.
+    let window = unsafe { GetSysColor(COLOR_WINDOW) };
+    Background::Replace(if colour == window {
+        colours::FIELD
+    } else {
+        dark_chrome::colours().face
+    })
+}
+
+/// [`darken_answer`]'s rule for a text colour on `back`, both
+/// `COLORREF`s.
+fn dark_text(text: u32, back: u32) -> u32 {
+    // SAFETY: takes values.
+    let defaults = unsafe { [GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_BTNTEXT)] };
+    if defaults.contains(&text) {
+        return dark_chrome::colours().text;
+    }
+    swap_rb(codepp_core::colour::readable_on(
+        swap_rb(text),
+        swap_rb(back),
+    ))
 }
 
 /// Whether the button's keyboard cues are hidden: the accelerator's
@@ -1604,6 +1825,91 @@ unsafe extern "system" fn check_proc(
             paint_check,
             true,
             check_can_paint,
+        )
+    }
+}
+
+/// `SS_ETCHEDHORZ`, `SS_ETCHEDVERT` and `SS_ETCHEDFRAME`, in a static's
+/// `SS_TYPEMASK`.
+const SS_TYPEMASK: u32 = 0x1F;
+const SS_ETCHEDHORZ: u32 = 0x10;
+const SS_ETCHEDVERT: u32 = 0x11;
+const SS_ETCHEDFRAME: u32 = 0x12;
+
+/// Which of the etched lines a static with `style` draws, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Etched {
+    Horizontal,
+    Vertical,
+    Frame,
+}
+
+fn etched(style: u32) -> Option<Etched> {
+    match style & SS_TYPEMASK {
+        SS_ETCHEDHORZ => Some(Etched::Horizontal),
+        SS_ETCHEDVERT => Some(Etched::Vertical),
+        SS_ETCHEDFRAME => Some(Etched::Frame),
+        _ => None,
+    }
+}
+
+/// An etched static's line in the dark scheme: one pixel of the border
+/// grey where Windows draws a white and a grey line. Its inside is left
+/// as it is, as Windows leaves it.
+///
+/// # Safety
+///
+/// `hwnd` must be a live static of the UI thread, `hdc` a DC for it.
+unsafe fn paint_etched(hwnd: HWND, hdc: HDC) {
+    let mut rect = RECT::default();
+    // SAFETY: the caller's contract; the rectangles outlive the calls.
+    unsafe {
+        let _ = GetClientRect(hwnd, &raw mut rect);
+        let brush = dark_chrome::brush(colours::EDGE);
+        match etched(style_of(hwnd)) {
+            Some(Etched::Frame) => {
+                FrameRect(hdc, &raw const rect, brush);
+            }
+            Some(Etched::Horizontal) => {
+                let line = RECT {
+                    bottom: rect.top + 1,
+                    ..rect
+                };
+                FillRect(hdc, &raw const line, brush);
+            }
+            Some(Etched::Vertical) => {
+                let line = RECT {
+                    right: rect.left + 1,
+                    ..rect
+                };
+                FillRect(hdc, &raw const line, brush);
+            }
+            None => {}
+        }
+    }
+}
+
+/// An etched static's subclass, as [`check_proc`].
+unsafe extern "system" fn etched_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: as above.
+    unsafe {
+        control_proc(
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+            id,
+            etched_proc,
+            paint_etched,
+            false,
+            |hwnd| etched(style_of(hwnd)).is_some(),
         )
     }
 }
@@ -2613,6 +2919,331 @@ mod tests {
     }
 
     #[test]
+    fn a_host_dialog_s_light_answers_are_turned_dark() {
+        let c = dark_chrome::colours();
+        // SAFETY: values only.
+        let window = unsafe { GetSysColor(COLOR_WINDOW) };
+        let face = unsafe { GetSysColor(windows::Win32::Graphics::Gdi::COLOR_3DFACE) };
+        assert_eq!(dark_background(None), Background::Hollow);
+        assert_eq!(
+            dark_background(Some(window)),
+            Background::Replace(colours::FIELD)
+        );
+        assert_eq!(dark_background(Some(face)), Background::Replace(c.face));
+        assert_eq!(
+            dark_background(Some(0x00FF_E0C0)),
+            Background::Replace(c.face),
+            "a light blue"
+        );
+        assert_eq!(
+            dark_background(Some(0x00D4_7800)),
+            Background::Keep(0x00D4_7800),
+            "a dark blue"
+        );
+        assert_eq!(
+            dark_background(Some(colours::EDGE)),
+            Background::Keep(colours::EDGE)
+        );
+        // SAFETY: values only.
+        let (window_text, button_text) =
+            unsafe { (GetSysColor(COLOR_WINDOWTEXT), GetSysColor(COLOR_BTNTEXT)) };
+        assert_eq!(dark_text(window_text, c.face), c.text);
+        assert_eq!(dark_text(button_text, colours::FIELD), c.text);
+        // The Find dialog's red status line, and a link's blue, keep their
+        // hue and become readable.
+        for colour in [0x0000_00DC_u32, 0x00EE_0000, 0x00FF_0000] {
+            let dark = dark_text(colour, c.face);
+            assert!(
+                codepp_core::colour::contrast_ratio(swap_rb(dark), swap_rb(c.face))
+                    >= codepp_core::colour::MIN_TEXT_CONTRAST,
+                "{colour:#08x} -> {dark:#08x}"
+            );
+            let channel = |x: u32| [x & 0xFF, (x >> 8) & 0xFF, (x >> 16) & 0xFF];
+            let (old, new) = (channel(colour), channel(dark));
+            let largest = |v: [u32; 3]| (0..3).max_by_key(|&i| v[i]).unwrap_or(0);
+            assert_eq!(largest(old), largest(new), "{colour:#08x} -> {dark:#08x}");
+        }
+        assert_eq!(swap_rb(swap_rb(0x0012_3456)), 0x0012_3456);
+        assert_eq!(swap_rb(0x0012_3456), 0x0056_3412);
+    }
+
+    /// The dialog procedure of [`a_host_dialog_is_styled_and_its_answers_made_dark`]:
+    /// it answers a static as Code++'s Find dialog answers its status line,
+    /// red on the face brush, an edit with the window brush, and a third
+    /// static with no brush.
+    unsafe extern "system" fn test_host_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> isize {
+        use windows::Win32::Graphics::Gdi::GetSysColorBrush;
+        use windows::Win32::Graphics::Gdi::{GetStockObject, NULL_BRUSH};
+        use windows::Win32::UI::WindowsAndMessaging::GetDlgCtrlID;
+        let hdc = HDC(wparam.0 as *mut core::ffi::c_void);
+        // SAFETY: a dialog procedure, with the message's own DC.
+        unsafe {
+            match msg {
+                WM_CTLCOLORSTATIC => match GetDlgCtrlID(HWND(lparam.0 as *mut core::ffi::c_void)) {
+                    1 => {
+                        SetTextColor(hdc, COLORREF(0x0000_00DC));
+                        GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_3DFACE).0 as isize
+                    }
+                    2 => {
+                        let _ = SetBkMode(hdc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                        GetStockObject(NULL_BRUSH).0 as isize
+                    }
+                    _ => dark_chrome::brush(colours::EDGE).0 as isize,
+                },
+                WM_CTLCOLOREDIT => GetSysColorBrush(COLOR_WINDOW).0 as isize,
+                _ => {
+                    let _ = hwnd;
+                    0
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_dialog_is_styled_and_its_answers_made_dark() {
+        use windows::Win32::Graphics::Gdi::{GetBkColor, GetStockObject, NULL_BRUSH};
+        use windows::Win32::Graphics::Gdi::{GetDC, GetSysColorBrush};
+        use windows::Win32::UI::WindowsAndMessaging::HMENU;
+        let template = crate::dlgtemplate::DialogTemplate::new(
+            "Host",
+            crate::dlgtemplate::dialog_style(),
+            0,
+            100,
+            60,
+        )
+        .finish();
+        // SAFETY: windows of this thread; the DC is this test's.
+        unsafe {
+            let instance =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).expect("the module");
+            let d = crate::dlgtemplate::create_modeless(
+                instance,
+                &template,
+                HWND::default(),
+                Some(test_host_proc),
+                0,
+            )
+            .expect("a dialog");
+            let child = |class: PCWSTR, id: isize, style: u32| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!("x"),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
+                    0,
+                    0,
+                    40,
+                    20,
+                    Some(d),
+                    Some(HMENU(id as *mut core::ffi::c_void)),
+                    None,
+                    None,
+                )
+                .expect("a control")
+            };
+            let status = child(w!("STATIC"), 1, 0);
+            let hollow = child(w!("STATIC"), 2, 0);
+            let custom = child(w!("STATIC"), 3, 0);
+            let edit = child(w!("EDIT"), 4, 0);
+            let frame = child(w!("STATIC"), 5, SS_ETCHEDFRAME);
+            let check = child(w!("BUTTON"), 6, BS_AUTOCHECKBOX);
+            let dc = CreateCompatibleDC(None);
+            let ask = |msg: u32, control: HWND| {
+                SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                SendMessageW(
+                    d,
+                    msg,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(control.0 as isize)),
+                )
+                .0
+            };
+            let c = dark_chrome::colours();
+            dark_chrome::set_dark_for_test(true);
+            adopt_host_dialog(d);
+            assert!(is_recorded(d));
+            assert!(
+                styled(check).is_some() == windows_11(),
+                "the check box is styled"
+            );
+            assert_eq!(
+                ask(WM_CTLCOLORSTATIC, status),
+                dark_chrome::brush(c.face).0 as isize
+            );
+            assert_eq!(GetBkColor(dc).0, c.face);
+            let red = GetTextColor(dc).0;
+            assert!(
+                red & 0xFF > (red >> 8) & 0xFF && red & 0xFF > (red >> 16) & 0xFF,
+                "{red:#08x}"
+            );
+            assert_ne!(red, 0x0000_00DC, "made readable on the dark face");
+            assert_eq!(
+                ask(WM_CTLCOLOREDIT, edit),
+                dark_chrome::brush(colours::FIELD).0 as isize
+            );
+            assert_eq!(GetBkColor(dc).0, colours::FIELD);
+            assert_eq!(GetTextColor(dc).0, c.text);
+            assert_eq!(
+                ask(WM_CTLCOLORSTATIC, hollow),
+                GetStockObject(NULL_BRUSH).0 as isize
+            );
+            assert_eq!(GetTextColor(dc).0, c.text);
+            assert_eq!(
+                ask(WM_CTLCOLORSTATIC, custom),
+                dark_chrome::brush(colours::EDGE).0 as isize
+            );
+            // The etched frame is drawn in the border grey.
+            let mem = CreateCompatibleDC(None);
+            let screen = GetDC(None);
+            let bitmap = windows::Win32::Graphics::Gdi::CreateCompatibleBitmap(screen, 40, 20);
+            let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
+            let old = windows::Win32::Graphics::Gdi::SelectObject(mem, bitmap.into());
+            SendMessageW(
+                frame,
+                WM_PRINTCLIENT,
+                Some(WPARAM(mem.0 as usize)),
+                Some(LPARAM(0)),
+            );
+            assert_eq!(
+                windows::Win32::Graphics::Gdi::GetPixel(mem, 0, 0).0,
+                colours::EDGE
+            );
+            assert_eq!(
+                windows::Win32::Graphics::Gdi::GetPixel(mem, 39, 19).0,
+                colours::EDGE
+            );
+            windows::Win32::Graphics::Gdi::SelectObject(mem, old);
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(bitmap.into());
+            let _ = DeleteDC(mem);
+            // In the light scheme the dialog's own answers pass unchanged.
+            dark_chrome::set_dark_for_test(false);
+            apply();
+            assert_eq!(
+                ask(WM_CTLCOLORSTATIC, status),
+                GetSysColorBrush(windows::Win32::Graphics::Gdi::COLOR_3DFACE).0 as isize
+            );
+            assert_eq!(GetTextColor(dc).0, 0x0000_00DC);
+            assert_eq!(
+                ask(WM_CTLCOLOREDIT, edit),
+                GetSysColorBrush(COLOR_WINDOW).0 as isize
+            );
+            // On Windows 10 the check box was never styled, so this
+            // checks nothing there.
+            assert!(styled(check).is_none(), "given back");
+            let _ = DeleteDC(dc);
+            destroy(d);
+            assert!(!is_recorded(d));
+        }
+    }
+
+    #[test]
+    fn the_light_scheme_gives_back_the_texture_a_dialog_had() {
+        assert_eq!(
+            texture_in_light(true, false),
+            Some(ETDT_ENABLE | ETDT_USETABTEXTURE),
+            "asked for, as Notepad++"
+        );
+        assert_eq!(
+            texture_in_light(true, true),
+            Some(ETDT_ENABLE | ETDT_USETABTEXTURE)
+        );
+        assert_eq!(
+            texture_in_light(false, true),
+            Some(ETDT_ENABLE),
+            "a plain dialog's"
+        );
+        assert_eq!(texture_in_light(false, false), None);
+    }
+
+    /// A round trip leaves the dialog's texture on, and its answer to
+    /// `WM_CTLCOLORDLG` as it was. The test process has no Common Controls
+    /// 6 manifest, so no texture is drawn here, and this cannot tell the
+    /// plain texture from the tab's: that choice is pinned by
+    /// [`the_light_scheme_gives_back_the_texture_a_dialog_had`] and by
+    /// `wiring_guards::the_light_scheme_s_texture_is_the_one_decided`.
+    #[test]
+    fn a_host_dialog_s_texture_comes_back_as_it_was() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORDLG;
+        let template = crate::dlgtemplate::DialogTemplate::new(
+            "Host",
+            crate::dlgtemplate::dialog_style(),
+            0,
+            100,
+            60,
+        )
+        .finish();
+        // SAFETY: windows of this thread; the DC is this test's.
+        unsafe {
+            let instance =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).expect("the module");
+            let d = crate::dlgtemplate::create_modeless(
+                instance,
+                &template,
+                HWND::default(),
+                Some(test_host_proc),
+                0,
+            )
+            .expect("a dialog");
+            let dc = CreateCompatibleDC(None);
+            let brush_style = || {
+                let brush = SendMessageW(
+                    d,
+                    WM_CTLCOLORDLG,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(d.0 as isize)),
+                )
+                .0;
+                let mut log = LOGBRUSH::default();
+                let _ = GetObjectW(
+                    HGDIOBJ(brush as *mut core::ffi::c_void),
+                    i32::try_from(std::mem::size_of::<LOGBRUSH>()).unwrap_or(0),
+                    Some((&raw mut log).cast()),
+                );
+                (
+                    IsThemeDialogTextureEnabled(d).as_bool(),
+                    log.lbStyle,
+                    log.lbColor.0,
+                )
+            };
+            dark_chrome::set_dark_for_test(false);
+            let start = brush_style();
+            dark_chrome::set_dark_for_test(true);
+            adopt_host_dialog(d);
+            dark_chrome::set_dark_for_test(false);
+            apply();
+            assert_eq!(
+                brush_style(),
+                start,
+                "a plain dialog keeps the texture it had"
+            );
+            let _ = DeleteDC(dc);
+            destroy(d);
+        }
+    }
+
+    #[test]
+    fn an_owner_drawn_backdrop_follows_the_scheme() {
+        dark_chrome::set_dark_for_test(true);
+        assert_eq!(
+            crate::dialog_face_brush().0,
+            dark_chrome::brush(dark_chrome::colours().face).0
+        );
+        dark_chrome::set_dark_for_test(false);
+        // SAFETY: takes a value.
+        let light = unsafe {
+            windows::Win32::Graphics::Gdi::GetSysColorBrush(
+                windows::Win32::Graphics::Gdi::COLOR_3DFACE,
+            )
+        };
+        assert_eq!(crate::dialog_face_brush().0, light.0);
+    }
+
+    #[test]
     fn a_light_dialog_that_had_the_texture_gets_it_back() {
         let d = window(w!("STATIC"), None, WS_POPUP.0, 0);
         // SAFETY: windows of this thread.
@@ -2767,6 +3398,55 @@ mod wiring_guards {
                  ifpanes::host_may_act(){dark_dialogs::apply();}"
             ),
             "a high-contrast switch no longer restyles the dialogs"
+        );
+    }
+
+    #[test]
+    fn each_of_code_plus_plus_s_dialogs_is_adopted() {
+        let lib = squashed(include_str!("lib.rs"));
+        for site in [
+            "build_about_controls(hwnd,state){dark_dialogs::adopt_host_dialog(hwnd);",
+            "build_style_config_controls(hwnd,&mut*state_ptr){dark_dialogs::adopt_host_dialog(hwnd);",
+            "build_plugin_admin_controls(hwnd,state){dark_dialogs::adopt_host_dialog(hwnd);",
+            "populate_axis_boxes(state);lettarget=state.target_hwnd;dark_dialogs::adopt_host_dialog(hwnd);",
+            "EndDialog(hwnd,IDCANCEL.0asisize);return1;}letedit=state.edit_hwnd;dark_dialogs::adopt_host_dialog(hwnd);",
+            "build_find_replace_controls(hwnd,&mut*state_ptr).is_none(){",
+            "let_=DestroyWindow(hwnd);return1;}dark_dialogs::adopt_host_dialog(hwnd);0",
+            "build_fif_progress_controls(hwnd,HWND(lparam.0as*mutc_void)).is_none(){let_=DestroyWindow(hwnd);}else{dark_dialogs::adopt_host_dialog(hwnd);}",
+        ] {
+            assert!(lib.contains(site), "no longer adopted: {site}");
+        }
+        assert_eq!(
+            lib.matches("dark_dialogs::adopt_host_dialog(hwnd);")
+                .count(),
+            7,
+            "About, Style Configurator, Plugin Manager, Go To, Rename, Find, Find in Files"
+        );
+        let prefs = squashed(include_str!("preferences.rs"));
+        assert!(
+            prefs.contains("populate_controls(hwnd);crate::dark_dialogs::adopt_host_dialog(hwnd);")
+        );
+        let udl = squashed(include_str!("udl_editor.rs"));
+        assert!(
+            udl.contains("state.controls_ready=true;crate::dark_dialogs::adopt_host_dialog(hwnd);")
+        );
+    }
+
+    #[test]
+    fn the_light_scheme_s_texture_is_the_one_decided() {
+        let me = include_str!("dark_dialogs.rs");
+        let production = squashed(&me[..me.find("#[cfg(test)]").expect("the tests")]);
+        assert!(
+            production.contains(
+                "ifletSome(texture)=texture_in_light(asked,was_off){\
+                 let_=EnableThemeDialogTexture(parent,texture);}"
+            ),
+            "the light scheme no longer gives the texture `texture_in_light` decides"
+        );
+        assert_eq!(
+            production.matches("EnableThemeDialogTexture(").count(),
+            2,
+            "one call takes the texture away, the other gives it back"
         );
     }
 }

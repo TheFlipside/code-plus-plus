@@ -2882,11 +2882,10 @@ impl UiPlatform for Win32Ui {
         // The palette `apply_default_style` and `apply_lang` use next,
         // which the shell calls straight after this, and the one printing
         // reads. The main window's title bar, the menus and the chrome
-        // follow at once, plugin toolbar images included. A plugin's
-        // dialogs follow once the shell has let go of the state
-        // (`scheme::check`), since restyling them runs the plugin's own
-        // window procedures; Code++'s own dialogs are still drawn light
-        // (DESIGN.md §7.4, the dark-mode entry).
+        // follow at once, plugin toolbar images included. The dialogs,
+        // a plugin's and Code++'s own, follow once the shell has let go
+        // of the state (`scheme::check`), since restyling a plugin's runs
+        // its own window procedures (DESIGN.md §7.4, the dark-mode entry).
         scheme::set_current(scheme);
         // SAFETY: `GetParent` on a live child HWND; a failure leaves the
         // title bar as it was.
@@ -10369,6 +10368,7 @@ extern "system" fn about_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 let state = &mut *state_ptr;
                 if let Some(ok_btn) = build_about_controls(hwnd, state) {
+                    dark_dialogs::adopt_host_dialog(hwnd);
                     let _ = SetFocus(Some(ok_btn));
                     // FALSE: focus was assigned above.
                     0
@@ -11959,6 +11959,7 @@ unsafe fn style_config_dlg_proc_inner(
                 return 1;
             }
             if let Some(save_btn) = build_style_config_controls(hwnd, &mut *state_ptr) {
+                dark_dialogs::adopt_host_dialog(hwnd);
                 let _ = SetFocus(Some(save_btn));
                 // FALSE: focus was assigned above.
                 0
@@ -13825,6 +13826,7 @@ extern "system" fn plugin_admin_dlg_proc(
                 }
                 let state = &mut *state_ptr;
                 if let Some(close_btn) = build_plugin_admin_controls(hwnd, state) {
+                    dark_dialogs::adopt_host_dialog(hwnd);
                     let _ = SetFocus(Some(close_btn));
                     // FALSE: focus was assigned above.
                     0
@@ -14451,13 +14453,12 @@ extern "system" fn goto_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     return 1;
                 }
                 populate_axis_boxes(state);
-                let _ = SetFocus(Some(state.target_hwnd));
-                SendMessageW(
-                    state.target_hwnd,
-                    EM_SETSEL,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(-1)),
-                );
+                // Read before the styling, which sends the controls
+                // messages, so no `&mut` to the state is held across it.
+                let target = state.target_hwnd;
+                dark_dialogs::adopt_host_dialog(hwnd);
+                let _ = SetFocus(Some(target));
+                SendMessageW(target, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                 // FALSE: we assigned focus ourselves above, so the
                 // dialog manager must not override it with the first
                 // tabstop.
@@ -15009,13 +15010,12 @@ extern "system" fn rename_dlg_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     let _ = EndDialog(hwnd, IDCANCEL.0 as isize);
                     return 1;
                 }
-                let _ = SetFocus(Some(state.edit_hwnd));
-                SendMessageW(
-                    state.edit_hwnd,
-                    EM_SETSEL,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(-1)),
-                );
+                // Read before the styling, which sends the controls
+                // messages, so no `&mut` to the state is held across it.
+                let edit = state.edit_hwnd;
+                dark_dialogs::adopt_host_dialog(hwnd);
+                let _ = SetFocus(Some(edit));
+                SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                 // FALSE: focus was assigned above.
                 0
             }
@@ -15368,10 +15368,17 @@ const EDITOR_BORDER: u32 = 0x00A0_A0A0;
 /// (toolbar, status strip, FIF dock, workspace and document-map
 /// panels), which deliberately paints Code++'s own shade.
 ///
-/// The handle comes from `GetSysColorBrush`, which returns a
-/// system-owned cached brush — it must not be deleted, and it tracks
-/// the active theme, which is the whole reason this exists.
+/// In the light scheme the handle comes from `GetSysColorBrush`, which
+/// returns a system-owned cached brush that tracks the active theme; in
+/// the dark scheme it is `dark_chrome`'s cached brush of the chrome's
+/// face, which the dark dialogs erase with (`dark_dialogs`). Neither may
+/// be deleted.
 pub(crate) fn dialog_face_brush() -> HBRUSH {
+    // In the dark scheme the dialogs are drawn on the chrome's face
+    // (`dark_dialogs`), so an owner-drawn backdrop matches that.
+    if dark_chrome::is_dark() {
+        return dark_chrome::brush(dark_chrome::colours().face);
+    }
     unsafe { GetSysColorBrush(COLOR_3DFACE) }
 }
 
@@ -15659,6 +15666,7 @@ extern "system" fn find_replace_dlg_proc(
                     let _ = DestroyWindow(hwnd);
                     return 1;
                 }
+                dark_dialogs::adopt_host_dialog(hwnd);
                 // FALSE: `show_find_replace_dialog` assigns focus to
                 // the Find-what edit once the dialog is shown.
                 0
@@ -21784,6 +21792,8 @@ extern "system" fn fif_progress_dlg_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0);
                 if build_fif_progress_controls(hwnd, HWND(lparam.0 as *mut c_void)).is_none() {
                     let _ = DestroyWindow(hwnd);
+                } else {
+                    dark_dialogs::adopt_host_dialog(hwnd);
                 }
                 1
             }

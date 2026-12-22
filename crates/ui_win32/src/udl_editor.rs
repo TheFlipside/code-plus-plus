@@ -799,6 +799,7 @@ extern "system" fn udl_editor_dlg_proc(
                 populate_operators_delimiters_tab(state);
                 populate_styles_tab(state);
                 state.controls_ready = true;
+                crate::dark_dialogs::adopt_host_dialog(hwnd);
                 // TRUE: let the dialog manager assign initial focus
                 // to the first tabstop.
                 1

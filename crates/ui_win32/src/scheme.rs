@@ -12,11 +12,9 @@
 //! The editor, the Document Map's miniature, the caret line and the fold
 //! margin, printing and the main window's title bar follow the scheme,
 //! and so do the menus (`dark_menus`) and the main window's chrome
-//! (`dark_chrome`), and a plugin's dialogs themed through
-//! `NPPM_DARKMODESUBCLASSANDTHEME` and its dock panels (`dark_dialogs`).
-//! Code++'s own dialogs are still drawn light: Windows has no supported
-//! dark mode for classic controls, and drawing them dark is left to the
-//! next slice of the entry.
+//! (`dark_chrome`), and the dialogs (`dark_dialogs`): Code++'s own, a
+//! plugin's themed through `NPPM_DARKMODESUBCLASSANDTHEME`, and its dock
+//! panels.
 //!
 //! The scheme in effect is kept here as well as in the shell, for code
 //! that runs with no state borrow (printing) and for `Win32Ui`, which is

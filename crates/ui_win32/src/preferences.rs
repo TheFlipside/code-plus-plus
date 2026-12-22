@@ -296,6 +296,7 @@ unsafe extern "system" fn prefs_dlg_proc(
                 // and prime their values from the current
                 // Preferences snapshot.
                 populate_controls(hwnd);
+                crate::dark_dialogs::adopt_host_dialog(hwnd);
                 // Focus goes to the category listbox so the initial
                 // Tab order feels natural (Tab -> panel controls,
                 // Shift-Tab -> Close). Focusing Close would look
