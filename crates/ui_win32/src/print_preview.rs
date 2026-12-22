@@ -52,6 +52,12 @@
 //! background and `WM_CTLCOLOR*` defaults, and this window paints
 //! every pixel itself through a mem-DC double buffer (`WM_ERASEBKGND`
 //! returns 1, so even the class brush is never drawn).
+//!
+//! In the dark scheme it is adopted as the dialogs are
+//! (`dark_dialogs::adopt_self_painting_window`), so its buttons, its page
+//! label and its title bar are dark, and it fills the area around the
+//! page with the dark chrome's face ([`surround_brush`]). The page is
+//! paper, white in both schemes.
 
 use core::ffi::c_void;
 use std::sync::OnceLock;
@@ -95,7 +101,9 @@ use crate::{dialog_bg_brush, show_error_dialog, DlgDestroyGuard, OwnerEnableGuar
 // Constants
 // -------------------------------------------------------------------
 
-const PRINT_PREVIEW_CLASS: PCWSTR = w!("CodePP_PrintPreview");
+// Carries `HOST_CLASS_PREFIX`, as every class this crate registers, so a
+// plugin's `NPPM_DARKMODESUBCLASSANDTHEME` refuses it as the host's own.
+const PRINT_PREVIEW_CLASS: PCWSTR = w!("CodePlusPlusPrintPreview");
 
 // Toolbar button command IDs (child window IDs, WM_COMMAND). Chosen
 // outside the main-menu ID space so a stray dispatch never confuses
@@ -416,6 +424,11 @@ unsafe fn run_modal(owner: HWND, state: *mut PreviewState) -> bool {
         // every exit path (including panic).
         let _owner_guard = OwnerEnableGuard(owner);
         let _ = EnableWindow(owner, false);
+        // Dark in the dark scheme, as the dialogs: its buttons, its page
+        // label and its title bar follow the scheme. Its client area is
+        // its own to paint (`surround_brush`), so its erase stays its
+        // own too.
+        crate::dark_dialogs::adopt_self_painting_window(dlg);
         let _ = ShowWindow(dlg, SW_SHOW);
         let _ = SetFocus(Some(dlg));
 
@@ -798,6 +811,17 @@ pub(crate) fn preview_page_rect(
     (x, y, fit_w, fit_h)
 }
 
+/// The brush the area around the preview page is filled with: Code++'s
+/// chrome shade in the light scheme, as before, and the dark chrome's
+/// face in the dark one.
+pub(crate) fn surround_brush() -> HBRUSH {
+    if crate::dark_chrome::is_dark() {
+        crate::dark_chrome::brush(crate::dark_chrome::colours().face)
+    } else {
+        dialog_bg_brush()
+    }
+}
+
 unsafe fn paint_preview(hwnd: HWND, state: &PreviewState) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -805,13 +829,13 @@ unsafe fn paint_preview(hwnd: HWND, state: &PreviewState) {
         if dst_dc.is_invalid() {
             return;
         }
-        // Fill the whole client area with the dialog background
-        // so the toolbar strip + margins pick up the chrome
-        // colour. `dialog_bg_brush` is the same brush every other
-        // modal uses.
+        // Fill the whole client area with the chrome colour of the
+        // scheme in effect, so the toolbar strip and the margins around
+        // the page match the window. The page itself is paper, white in
+        // both schemes, as it prints.
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &raw mut client);
-        let _ = FillRect(dst_dc, &raw const client, dialog_bg_brush());
+        let _ = FillRect(dst_dc, &raw const client, surround_brush());
 
         // Content area: below the toolbar strip, with padding.
         let content_left = CONTENT_PAD;
@@ -939,6 +963,39 @@ unsafe fn paint_preview(hwnd: HWND, state: &PreviewState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_surround_follows_the_scheme() {
+        crate::dark_chrome::set_dark_for_test(true);
+        assert_eq!(
+            surround_brush().0,
+            crate::dark_chrome::brush(crate::dark_chrome::colours().face).0
+        );
+        crate::dark_chrome::set_dark_for_test(false);
+        assert_eq!(surround_brush().0, dialog_bg_brush().0, "as before");
+    }
+
+    #[test]
+    fn the_preview_is_adopted_before_it_is_shown_and_fills_with_the_surround() {
+        let me = include_str!("print_preview.rs");
+        let code: String = me[..me.find("#[cfg(test)]").expect("the tests")]
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            code.contains(
+                "crate::dark_dialogs::adopt_self_painting_window(dlg);\
+                 let_=ShowWindow(dlg,SW_SHOW);"
+            ),
+            "the preview is no longer adopted before it is shown"
+        );
+        assert!(
+            code.contains("FillRect(dst_dc,&rawconstclient,surround_brush());"),
+            "the area around the page no longer follows the scheme"
+        );
+    }
 
     #[test]
     fn preview_page_rect_letter_portrait_into_wide_content() {

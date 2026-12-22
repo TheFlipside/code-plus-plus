@@ -38,10 +38,13 @@
 //! since styling a control runs the plugin's own window procedures.
 //!
 //! Code++'s own dialogs are adopted at the end of their `WM_INITDIALOG`,
-//! and the colour picker popup before it is shown ([`adopt_host_dialog`]),
-//! with a subclass of their own ([`host_proc`]): each answers its controls' colours itself, a red status line or a blue
-//! link among them, and in the dark scheme that answer is turned dark
-//! rather than replaced, so the hues stay. Etched frames and lines are
+//! and the colour picker popup and Print Preview before they are shown
+//! ([`adopt_host_dialog`], [`adopt_self_painting_window`]), with a
+//! subclass of their own ([`host_proc`]): each answers its controls'
+//! colours itself, a red status line or a blue link among them, and in
+//! the dark scheme that answer is turned dark rather than replaced, so
+//! the hues stay. Print Preview paints its own client area, so its erase
+//! is left to it. Etched frames and lines are
 //! drawn in the border grey, by a subclass of each static that has one.
 //!
 //! Only windows of the UI thread are taken: subclassing a window of
@@ -1112,6 +1115,34 @@ unsafe extern "system" fn parent_proc(
 /// On the UI thread, with a live window of it, and with no `WindowState`
 /// borrow held: styling sends the controls messages.
 pub(crate) unsafe fn adopt_host_dialog(hwnd: HWND) {
+    // SAFETY: the caller's contract.
+    unsafe { adopt_host(hwnd, 0) }
+}
+
+/// [`adopt_host_dialog`] for a window that paints its whole client area
+/// itself and answers `WM_ERASEBKGND` so as not to flicker, Print
+/// Preview's: its erase is left to it, and only its controls and their
+/// colours follow the scheme. The window fills its client area in the
+/// scheme's colour itself.
+///
+/// # Safety
+///
+/// As [`adopt_host_dialog`].
+pub(crate) unsafe fn adopt_self_painting_window(hwnd: HWND) {
+    // SAFETY: the caller's contract.
+    unsafe { adopt_host(hwnd, PAINTS_ITSELF) }
+}
+
+/// [`host_proc`]'s data for a window whose erase is its own.
+const PAINTS_ITSELF: usize = 1;
+
+/// What [`adopt_host_dialog`] and [`adopt_self_painting_window`] do,
+/// with `data` handed to [`host_proc`].
+///
+/// # Safety
+///
+/// As [`adopt_host_dialog`].
+unsafe fn adopt_host(hwnd: HWND, data: usize) {
     if !of_this_thread(hwnd) {
         return;
     }
@@ -1120,7 +1151,7 @@ pub(crate) unsafe fn adopt_host_dialog(hwnd: HWND) {
     };
     // SAFETY: the caller's contract; a window of this thread.
     unsafe {
-        if !SetWindowSubclass(hwnd, Some(host_proc), SUBCLASS_ID, 0).as_bool() {
+        if !SetWindowSubclass(hwnd, Some(host_proc), SUBCLASS_ID, data).as_bool() {
             return;
         }
         record(hwnd);
@@ -1144,15 +1175,17 @@ pub(crate) unsafe fn adopt_host_dialog(hwnd: HWND) {
 /// The subclass of Code++'s own dialogs. Each dialog answers its
 /// controls' colours itself, a status line in red or a link in blue
 /// among them; in the dark scheme this takes the answer and makes it
-/// dark ([`darken_answer`]), and erases the dialog with the chrome's face.
-/// In the light scheme it passes everything on.
+/// dark ([`darken_answer`]), and erases the dialog with the chrome's face,
+/// but for a window adopted with [`adopt_self_painting_window`]
+/// ([`PAINTS_ITSELF`] in `data`), whose erase is its own. In the light
+/// scheme it passes everything on.
 unsafe extern "system" fn host_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     id: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
     // SAFETY: a subclass procedure, called by Windows with this window's
     // messages on its thread.
@@ -1166,7 +1199,9 @@ unsafe extern "system" fn host_proc(
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
         match msg {
-            WM_ERASEBKGND | WM_PRINTCLIENT => dark_chrome::erase(hwnd, wparam),
+            WM_ERASEBKGND | WM_PRINTCLIENT if data & PAINTS_ITSELF == 0 => {
+                dark_chrome::erase(hwnd, wparam)
+            }
             WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
             | WM_CTLCOLORLISTBOX => {
                 let answer = DefSubclassProc(hwnd, msg, wparam, lparam);
@@ -3255,6 +3290,87 @@ mod tests {
         assert_eq!(crate::swatch_border_colour(), EDGE);
         dark_chrome::set_dark_for_test(false);
         assert_eq!(crate::swatch_border_colour(), 0x0030_3030, "as before");
+    }
+
+    thread_local! {
+        static ERASED_ITSELF: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// A window that erases itself, as Print Preview does: it notes that
+    /// its own procedure saw the erase, and answers it.
+    unsafe extern "system" fn self_painting_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_ERASEBKGND {
+            ERASED_ITSELF.set(true);
+            return LRESULT(1);
+        }
+        // SAFETY: a window procedure passing on its message.
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    #[test]
+    fn a_self_painting_window_keeps_its_erase_and_a_dialog_does_not() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            RegisterClassExW, WM_ERASEBKGND, WNDCLASSEXW,
+        };
+        // SAFETY: a class and windows of this test, on this thread.
+        unsafe {
+            let instance =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(None).expect("the module");
+            let class = WNDCLASSEXW {
+                cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(0),
+                lpfnWndProc: Some(self_painting_proc),
+                hInstance: instance.into(),
+                lpszClassName: w!("CodeppTestSelfPainting"),
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&raw const class);
+            let painter = window(w!("CodeppTestSelfPainting"), None, WS_POPUP.0, 0);
+            let dialog = window(w!("CodeppTestSelfPainting"), None, WS_POPUP.0, 0);
+            dark_chrome::set_dark_for_test(true);
+            adopt_self_painting_window(painter);
+            adopt_host_dialog(dialog);
+            assert!(is_recorded(painter), "adopted");
+            let dc = CreateCompatibleDC(None);
+            // Its controls' colours are still made dark: the preview's
+            // buttons and page label rely on that.
+            let label = window(w!("STATIC"), Some(painter), WS_CHILD.0, 0);
+            assert_eq!(
+                SendMessageW(
+                    painter,
+                    WM_CTLCOLORSTATIC,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(label.0 as isize)),
+                )
+                .0,
+                dark_chrome::brush(dark_chrome::colours().face).0 as isize
+            );
+            assert_eq!(GetTextColor(dc).0, dark_chrome::colours().text);
+            let erase = |hwnd: HWND| {
+                ERASED_ITSELF.set(false);
+                SendMessageW(
+                    hwnd,
+                    WM_ERASEBKGND,
+                    Some(WPARAM(dc.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+                ERASED_ITSELF.get()
+            };
+            assert!(erase(painter), "its erase is its own");
+            assert!(!erase(dialog), "erased with the face");
+            dark_chrome::set_dark_for_test(false);
+            assert!(erase(dialog), "passed on in light");
+            let _ = DeleteDC(dc);
+            destroy(painter);
+            destroy(dialog);
+            assert!(!is_recorded(painter) && !is_recorded(dialog));
+        }
     }
 
     #[test]
