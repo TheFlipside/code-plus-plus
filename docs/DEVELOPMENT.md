@@ -752,16 +752,55 @@ integers, and writes nothing into the tree.
 ### Update vendored Scintilla / Lexilla
 
 **Source provenance.** Lexilla's canonical git source is
-`https://github.com/ScintillaOrg/lexilla.git` — the official mirror maintained
-by the Scintilla project. Scintilla itself does **not** have an official git
-mirror; its canonical source is on SourceForge using Mercurial, which cannot
-be a git submodule. We therefore use `https://github.com/mirror/scintilla.git`,
-a community Mercurial-to-git auto-bridge that has tracked Scintilla releases
-for years. The submodule is pinned to a specific commit SHA, which protects
-against history rewrites at our pinned point. **Whenever the Scintilla
-submodule is bumped, verify the new commit's tree against the upstream tarball
-from <https://www.scintilla.org/ScintillaDownload.html>** — diff the source
-tree and reject the bump if there is any unexpected divergence.
+`https://github.com/ScintillaOrg/lexilla.git`, the official repository of the
+Scintilla project. Scintilla has no official git repository; its source is on
+SourceForge in Mercurial, which cannot be a git submodule. The submodule is
+therefore `https://git.fiedler.live/tux/scintilla.git`, a repository of our
+own. Its history up to the tag `rel-5-5-2` is that of
+`https://github.com/mirror/scintilla`, a community bridge that stopped
+following upstream in September 2024. From `rel-5-7-0` on, each release is one
+commit made from the official tarball, whose URL and SHA-256 the commit
+message names. Nothing of Code++'s goes in there: our changes to Scintilla are
+in `crates/scintilla-sys/cxx/` and `build.rs`, which applies them to a copy.
+The submodule is pinned to a commit SHA, so a committed pin is safe from
+anything that later happens to that repository. Choosing a new pin is not,
+which is why a bump checks the source against the official tarball again.
+
+**Import a Scintilla release** into that repository first. Do it on Linux or
+macOS, since git on Windows does not record the tarball's executable bits. Set
+the version as the download page
+(<https://www.scintilla.org/ScintillaDownload.html>) and the tag write it:
+
+```sh
+v=XYZ tag=rel-X-Y-Z
+cd "$(mktemp -d)"
+git clone -c core.autocrlf=false ssh://git@git.fiedler.live/tux/scintilla.git import
+curl -fL --proto '=https' -O "https://www.scintilla.org/scintilla$v.tgz"
+shasum -a 256 "scintilla$v.tgz"
+mkdir upstream && tar xzf "scintilla$v.tgz" -C upstream
+cd import
+git rm -rq .
+cp -R ../upstream/scintilla/. .
+find . -name '*.orig' -not -path './.git/*'
+```
+
+The last line lists leftovers some tarballs contain. Delete them, then commit,
+naming the tarball's URL and SHA-256 in the message, and compare the result
+with the tarball:
+
+```sh
+git add -A -f .
+git commit
+git tag "$tag"
+mkdir ../check && git archive "$tag" | tar x -C ../check
+diff -r ../check ../upstream/scintilla
+```
+
+Push only if `diff` lists nothing but the files you deleted:
+
+```sh
+git push origin main "$tag"
+```
 
 The submodules pin specific Scintilla and Lexilla release tags. To bump:
 
@@ -777,7 +816,21 @@ cargo build -p codepp-scintilla-sys     # recompile against new source
 cargo test -p codepp-scintilla-sys      # smoke test must pass
 ```
 
+Before committing the new pin, compare each submodule's files with the release
+archive downloaded afresh from scintilla.org (`git archive HEAD` and `diff -r`,
+as above), and reject the bump if they differ in anything but leftovers and
+repository housekeeping files.
+
+The build stops if upstream changed something Code++ replaces: a function of
+`Editor.cxx`, a line `stage_include` rewrites or, in the macOS build only,
+`QuartzTextLayout.h`. Port the change, then update the fingerprint in
+`build.rs` if it has one. A bump is therefore not checked until it has built on
+macOS too, there or in CI.
+
 Commit the submodule pointer bumps in the same commit that adapts any code to API changes.
+
+The Scintilla submodule's address changed in December 2026. In a clone made
+before that, run `git submodule sync` once after pulling.
 
 ### Check the documentation
 
