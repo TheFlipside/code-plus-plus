@@ -8982,7 +8982,7 @@ const JSP_THEME: LangTheme = LangTheme {
 /// Every language switch runs `SCI_SETILEXER` which creates a
 /// fresh `ILexer5` instance — Scintilla does NOT preserve
 /// properties across the switch (verified against
-/// `Document.cxx:65`, `ScintillaBase.cxx:687-694`, and
+/// `Document.cxx:72`, `ScintillaBase.cxx:708-715`, and
 /// `LexCPP.cxx:400` where `OptionsCPP::fold` defaults to `false`).
 /// So every call site must re-issue every property; that's what
 /// this table is for.

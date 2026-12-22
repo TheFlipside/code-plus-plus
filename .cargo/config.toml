@@ -22,3 +22,12 @@
 # again (`.forgejo/scripts/package-windows.ps1`).
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The oldest macOS the build runs on, for rustc and for the vendored C++
+# alike (the `cc` crate reads it too). Scintilla 5.7 needs macOS 12, and
+# uses AppKit of that age without asking whether it is there. The bundle's
+# `LSMinimumSystemVersion` (`.forgejo/scripts/package-unix.sh`) says the
+# same, and the packaging holds the two against each other. Other targets
+# ignore it.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "12.0"

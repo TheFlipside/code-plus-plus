@@ -1399,9 +1399,9 @@ fn rebuild_recent_region(menu: &NSMenu, actions: &Actions) {
 /// Every item targets a **standard AppKit action selector with a nil
 /// target**, so AppKit sends it down the responder chain and it lands on
 /// whichever view is first responder. Scintilla's content view
-/// implements all of them (`cocoa/ScintillaView.mm:913` `selectAll:`,
-/// `:928` `copy:`, `:943` `undo:`, and the rest alongside) plus
-/// `validateUserInterfaceItem:` (`:966`), so the items also grey
+/// implements all of them (`cocoa/ScintillaView.mm:909` `selectAll:`,
+/// `:924` `copy:`, `:939` `undo:`, and the rest alongside) plus
+/// `validateUserInterfaceItem:` (`:962`), so the items also grey
 /// themselves out correctly with no work on our side.
 ///
 /// The one exception is EOL Conversion, below a separator as Notepad++

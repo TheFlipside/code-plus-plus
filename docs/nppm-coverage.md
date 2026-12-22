@@ -286,9 +286,12 @@ contract a plugin author needs is in `PluginInterface.h`.
 Known differences beside those in the table, each seen in the probe run:
 a plain-text buffer's `SCN_STYLENEEDED` is passed on, since
 Code++ styles such a buffer itself, where Notepad++ raises none;
-`SCN_UPDATEUI`'s `updated` differs: it lacks the 0x10 bit Notepad++'s has
+`SCN_UPDATEUI`'s `updated` differed with Scintilla 5.5.2, and was not
+measured again with 5.7.0, which sets the bits missing here
+(`SC_UPDATE_TEXT` 0x10, `SC_UPDATE_LINE_COUNT` 0x20): it lacked the 0x10
+bit Notepad++'s has
 after an edit (0x1 against 0x11 for a typed character, 0x1 against 0x31
-after a line-ending conversion), reads 0x3 against 0xa after a file's
+after a line-ending conversion), read 0x3 against 0xa after a file's
 open, and a buffer switch sends the notification twice where Notepad++
 sends it once; and a plugin hears nothing before it is loaded (§6.4), so not the
 `SCN_FOCUSIN` Notepad++'s plugins hear at startup.

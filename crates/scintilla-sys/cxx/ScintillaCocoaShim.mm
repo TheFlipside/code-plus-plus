@@ -16,13 +16,13 @@
 //
 // ARC.
 //   This file is compiled with `-fobjc-arc` because the vendored tree
-//   requires it: `cocoa/ScintillaView.mm:29` is a literal
+//   requires it: `cocoa/ScintillaView.mm:31` is a literal
 //   `#if !__has_feature(objc_arc)` / `#error ARC must be enabled`, and
 //   `cocoa/PlatCocoa.mm` is written throughout in `__bridge` casts. That
 //   is why `scintilla_cocoa_new` returns through `__bridge_retained`
 //   rather than a plain cast: it transfers a +1 reference out of ARC's
 //   control to the caller, the same idiom the vendored code itself uses
-//   at `PlatCocoa.mm:1989`. A plain `(__bridge void *)` would hand back a
+//   at `PlatCocoa.mm:1991`. A plain `(__bridge void *)` would hand back a
 //   pointer ARC releases at the end of this function, and the caller
 //   would be holding freed memory on its very first message.
 //
@@ -81,7 +81,7 @@ extern "C" {
 /// `NSScrollView` and two subviews.
 ///
 /// **Why the catch, and exactly what it does and does not guarantee.**
-/// `-[ScintillaView initWithFrame:]` (ScintillaView.mm:1451) does a bare
+/// `-[ScintillaView initWithFrame:]` (ScintillaView.mm:1437) does a bare
 /// `mBackend = new ScintillaCocoa(...)` with no handler of its own. This
 /// differs from the GTK backend, whose `scintilla_init` wraps
 /// construction in `catch (...)` and returns a well-formed widget with a
@@ -149,7 +149,7 @@ void *scintilla_cocoa_new(void) {
 /// depends on vendored code.** This forwards into arbitrary Scintilla
 /// message handling, which in isolation would mean an exception could
 /// unwind across this `extern "C"` boundary into Rust. It cannot today
-/// because `ScintillaCocoa::WndProc` (`cocoa/ScintillaCocoa.mm:895-966`)
+/// because `ScintillaCocoa::WndProc` (`cocoa/ScintillaCocoa.mm:891-964`)
 /// wraps its entire dispatch in `catch (std::bad_alloc &)` plus
 /// `catch (...)` and converts either into a status code — and both this
 /// slow path and `ScintillaCocoa::DirectFunction` (the hot path every
@@ -178,14 +178,14 @@ sptr_t scintilla_cocoa_send_message(void *view, unsigned int message,
 /// `delegate` property instead. The delegate is the wrong tool here,
 /// because the two are not equivalent:
 ///
-///   * `ScintillaCocoa::NotifyParent` (`ScintillaCocoa.mm:2119`) calls
+///   * `ScintillaCocoa::NotifyParent` (`ScintillaCocoa.mm:2090`) calls
 ///     `notifyProc` **and** its delegate — they are additive.
 ///   * `ScintillaView` installs *itself* as the backend's delegate
-///     (`ScintillaView.mm:1491`), and its `-notification:`
-///     (`:1376`) does the built-in fold-margin click handling. But when
+///     (`ScintillaView.mm:1477`), and its `-notification:`
+///     (`:1362`) does the built-in fold-margin click handling. But when
 ///     a *host* delegate is set, that method hands the notification over
 ///     and then `return`s for every code except Zoom and UpdateUI
-///     (`:1379-1384`) — so setting `ScintillaView.delegate` silently
+///     (`:1365-1370`) — so setting `ScintillaView.delegate` silently
 ///     disables folding by margin click.
 ///
 /// So the recommended replacement is destructive of behaviour Code++

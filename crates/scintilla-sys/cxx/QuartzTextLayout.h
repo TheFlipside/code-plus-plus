@@ -15,7 +15,7 @@
  * Provenance
  * ----------
  * This is Scintilla's `cocoa/QuartzTextLayout.h`, taken from the pinned
- * submodule (rel-5-5-2) and modified. Scintilla is under the HPND
+ * submodule (rel-5-7-0) and modified. Scintilla is under the HPND
  * licence, which permits modification provided the notice is retained;
  * the original attribution above is upstream's and is kept verbatim.
  * `THIRD_PARTY_LICENSES.md` carries the licence text.

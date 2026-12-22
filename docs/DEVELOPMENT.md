@@ -277,7 +277,7 @@ rather than skipping it.
 
 ## 4. macOS
 
-macOS support landed in Phase 5: the Cocoa backend builds, runs and hosts plugins, and `cargo run -p codepp-app` opens it.
+macOS support landed in Phase 5: the Cocoa backend builds, runs and hosts plugins, and `cargo run -p codepp-app` opens it. It runs on macOS 12 and later, which Scintilla 5.7 requires; `.cargo/config.toml` sets the build's target version.
 
 ### 4.1 Xcode Command Line Tools
 
@@ -822,9 +822,8 @@ as above), and reject the bump if they differ in anything but leftovers and
 repository housekeeping files.
 
 The build stops if upstream changed something Code++ replaces: a function of
-`Editor.cxx`, a line `stage_include` or `LEXER_PATCHES` rewrites or, in the
-macOS build only,
-`QuartzTextLayout.h`. Port the change, then update the fingerprint in
+`Editor.cxx`, a line `stage_include`, `CORE_PATCHES`,
+`GTK_PATCH` or `LEXER_PATCHES` rewrites or, in the macOS build only, `QuartzTextLayout.h`. Port the change, then update the fingerprint in
 `build.rs` if it has one. A bump is therefore not checked until it has built on
 macOS too, there or in CI.
 

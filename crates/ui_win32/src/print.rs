@@ -529,8 +529,8 @@ pub(crate) fn configure_scintilla_for_print(editor: &EditorHandle) {
 ///
 /// Notably, `Sci_RangeToFormatFull::rc_page` is **not** read by
 /// Scintilla's `Editor::FormatRange` / `EditView::FormatRange`
-/// implementation (`vendor/scintilla/src/Editor.cxx:1926-1934`
-/// and `vendor/scintilla/src/EditView.cxx:2679-2863` — verified
+/// implementation (`vendor/scintilla/src/Editor.cxx:1993-2001`
+/// and `vendor/scintilla/src/EditView.cxx:2707-2889` — verified
 /// during the fix review). We still populate `rc_page` with the
 /// printable-area extents both for wire-shape consistency and
 /// as a defensible value for any future consumer that starts

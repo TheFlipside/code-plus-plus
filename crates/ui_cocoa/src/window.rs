@@ -15,7 +15,7 @@
 //!
 //! `ui_gtk` says `miniature.set_can_focus(false)` and is done. AppKit has
 //! no per-view equivalent — `acceptsFirstResponder` is a *method on the
-//! view*, and the view here is vendored (`ScintillaView.mm:420` returns
+//! view*, and the view here is vendored (`ScintillaView.mm:416` returns
 //! `YES` unconditionally, and `SCIContentView` does the same). So the
 //! guard goes at the only place every route converges:
 //! `-[NSWindow makeFirstResponder:]`, which Tab-cycling, a click and any

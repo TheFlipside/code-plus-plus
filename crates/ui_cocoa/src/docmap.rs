@@ -520,7 +520,7 @@ fn scroll_main_to_y(y: f64) {
 ///
 /// That convention is taken from the vendored backend rather than from a
 /// synthetic event: `ScintillaCocoa::MouseWheel`
-/// (`cocoa/ScintillaCocoa.mm:2528-2537`) derives `dY` from `deltaY` with
+/// (`cocoa/ScintillaCocoa.mm:2499-2508`) derives `dY` from `deltaY` with
 /// the sign preserved and then treats `dY > 0.5` as `Message::ZoomIn`,
 /// i.e. positive delta is the "up" gesture. Its *scrolling* branch is
 /// empty — the Cocoa backend leaves that to `NSScrollView` — which is

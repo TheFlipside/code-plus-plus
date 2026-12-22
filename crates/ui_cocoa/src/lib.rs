@@ -16,7 +16,7 @@
 //! They are not decoration. AppKit routes ⌘-chords through menu-item key
 //! equivalents, so without a menu there is no path from a keypress to
 //! `-[SCIContentView undo:]` / `selectAll:` — the methods Scintilla
-//! already implements (`cocoa/ScintillaView.mm:913`, `:943`). Typing
+//! already implements (`cocoa/ScintillaView.mm:909`, `:939`). Typing
 //! works without a menu because that arrives through `keyDown:`; ⌘Z and
 //! ⌘A do not.
 //!
@@ -136,7 +136,7 @@ thread_local! {
     ///
     /// Note this is *not* an ordering guarantee inside
     /// `Editor::SetDocPointer` — that releases the outgoing document
-    /// **before** assigning the incoming one (`Editor.cxx:5451`), and
+    /// **before** assigning the incoming one (`Editor.cxx:5557`), and
     /// `Document::Release` deletes synchronously at refcount zero. An
     /// earlier version of this comment had that backwards. The safety
     /// comes from the caller side, not from Scintilla's ordering.
@@ -1772,7 +1772,7 @@ pub(crate) fn force_permanent_scrollers(sci_view: &NSView) {
 /// view, while the scroller frames stayed where they were.
 ///
 /// The vendored `//[scrollView setScrollerStyle:NSScrollerStyleLegacy];`
-/// at `ScintillaView.mm:1474` says upstream hit this too and backed out.
+/// at `ScintillaView.mm:1460` says upstream hit this too and backed out.
 /// Code++ cannot take the other exit — leaving the scrollers on their
 /// overlay default means they are drawn only during a wheel or trackpad
 /// gesture, and Scintilla scrolls its own content, so keyboard

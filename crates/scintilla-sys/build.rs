@@ -4,7 +4,7 @@
 // Layout:
 //   vendor/scintilla/src/*.cxx       — cross-platform editor core (33 files,
 //                                      see `scintilla_core_sources`)
-//   vendor/scintilla/win32/*.cxx     — Win32 backend (3 files; ScintillaDLL.cxx
+//   vendor/scintilla/win32/*.cxx     — Win32 backend (6 files; ScintillaDLL.cxx
 //                                      is intentionally excluded — it's the DLL
 //                                      entry point, we link statically)
 //   vendor/scintilla/gtk/*.cxx       — GTK 3 backend (3 files + one C
@@ -295,7 +295,7 @@ struct EditorReplacement {
     /// changed and why.
     file: &'static str,
     /// The [`fingerprint`] of upstream's function, from its first line to
-    /// the brace that closes it, at submodule pin rel-5-5-2.
+    /// the brace that closes it, at submodule pin rel-5-7-0.
     ///
     /// Checked on every build, for the reason
     /// [`VENDORED_QUARTZ_TEXT_LAYOUT_FINGERPRINT`] is: a Scintilla bump
@@ -315,7 +315,7 @@ const EDITOR_REPLACEMENTS: [EditorReplacement; 3] = [
     EditorReplacement {
         head: "void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {\n",
         file: "cxx/CopySelectionRange.cxx",
-        fingerprint: 0x5d22_dcf8_ef10_2a36,
+        fingerprint: 0x4196_510e_f097_2759,
     },
     EditorReplacement {
         head: "void Editor::TickFor(TickReason reason) {\n",
@@ -330,18 +330,17 @@ const EDITOR_REPLACEMENTS: [EditorReplacement; 3] = [
 ];
 
 /// Copy the vendored `src/Editor.cxx` into `OUT_DIR` with each of
-/// [`EDITOR_REPLACEMENTS`] in place of upstream's function, and return
-/// the staged file, which every backend compiles in place of the vendored
-/// one.
+/// [`EDITOR_REPLACEMENTS`] in place of upstream's function, then make the
+/// changes of [`CORE_PATCHES`] to it and to copies of the other files of
+/// [`STAGED_CORE_SOURCES`], and return their folder, which every backend
+/// compiles in place of the vendored ones.
 ///
 /// Staged rather than patched into the submodule for the reasons
 /// [`stage_cocoa_sources`] gives. Every include in `Editor.cxx` is a bare
 /// name resolved through the include path, which already holds `src/`,
 /// so the staged copy compiles as the vendored one does.
 fn stage_patched_editor(scintilla: &Path) -> PathBuf {
-    let mut text = std::fs::read_to_string(scintilla.join("src").join("Editor.cxx"))
-        .expect("read the vendored Editor.cxx")
-        .replace("\r\n", "\n");
+    let mut text = read_source(&scintilla.join("src").join("Editor.cxx"));
     for EditorReplacement {
         head,
         file,
@@ -374,36 +373,156 @@ fn stage_patched_editor(scintilla: &Path) -> PathBuf {
     let staged = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"))
         .join("scintilla-src-staged");
     std::fs::create_dir_all(&staged).expect("create the staging directory");
-    let path = staged.join("Editor.cxx");
-    std::fs::write(&path, text).expect("stage the patched Editor.cxx");
-    path
+    for name in STAGED_CORE_SOURCES {
+        let text = if name == "Editor" {
+            core::mem::take(&mut text)
+        } else {
+            read_source(&scintilla.join("src").join(format!("{name}.cxx")))
+        };
+        let patched = CORE_PATCHES
+            .iter()
+            .filter(|patch| patch.file == name)
+            .fold(text, |text, patch| patch.apply(&text));
+        std::fs::write(staged.join(format!("{name}.cxx")), patched)
+            .unwrap_or_else(|e| panic!("stage the patched {name}.cxx: {e}"));
+    }
+    staged
+}
+
+/// The core sources [`stage_patched_editor`] stages, without `.cxx`.
+const STAGED_CORE_SOURCES: [&str; 3] = ["Editor", "EditView", "DBCS"];
+
+/// A vendored source file's text, with LF line ends.
+fn read_source(path: &Path) -> String {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("read the vendored {}: {e}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 /// The core sources every backend compiles: `src/<name>.cxx` from the
-/// vendored tree, but `editor`, the staged copy
-/// [`stage_patched_editor`] returns, for `Editor`.
-fn core_source_files(scintilla: &Path, editor: &Path) -> Vec<PathBuf> {
+/// vendored tree, but from `staged`, the folder [`stage_patched_editor`]
+/// returns, for [`STAGED_CORE_SOURCES`].
+fn core_source_files(scintilla: &Path, staged: &Path) -> Vec<PathBuf> {
+    let src = scintilla.join("src");
     scintilla_core_sources()
         .iter()
         .map(|f| {
-            if *f == "Editor" {
-                editor.to_path_buf()
+            let folder = if STAGED_CORE_SOURCES.contains(f) {
+                staged
             } else {
-                scintilla.join("src").join(format!("{f}.cxx"))
-            }
+                &src
+            };
+            folder.join(format!("{f}.cxx"))
         })
         .collect()
 }
 
-/// A line of a vendored lexer that Code++ changes.
-struct LexerPatch {
-    /// The lexer, without its `.cxx`.
-    lexer: &'static str,
+/// A few lines of a vendored source file that Code++ changes.
+struct SourcePatch {
+    /// The file, without its `.cxx`.
+    file: &'static str,
     /// Upstream's text, which must occur exactly once.
     upstream: &'static str,
     /// What takes its place.
     ours: &'static str,
 }
+
+impl SourcePatch {
+    /// `text`, the file's, with the change made. The build stops when
+    /// upstream's text is not there exactly once.
+    fn apply(&self, text: &str) -> String {
+        let Self {
+            file,
+            upstream,
+            ours,
+        } = self;
+        assert!(
+            text.matches(upstream).count() == 1,
+            "vendored {file}.cxx no longer holds this text exactly once:\n{upstream}\
+             Code++ changes it; see the SourcePatch for {file} in this file. Drop the\n\
+             change if upstream makes it needless now, and port it otherwise."
+        );
+        text.replace(upstream, ours)
+    }
+}
+
+/// What [`stage_patched_editor`] changes beside the functions it
+/// replaces: three things Scintilla came to do between 5.5.2 and 5.7.0.
+///
+/// * An undo or a redo put the caret at the change, and scrolled to it,
+///   in the view that was asked for it. It came to do so in every view of
+///   the document, so that an undo in one view of a tab shown in two took
+///   the other's selection and place. The first three put that back, but
+///   for a view that keeps its selections with the undo history
+///   (`SCI_SETUNDOSELECTIONHISTORY`), which Code++ does not ask for: there
+///   it is as upstream has it.
+/// * A line of more than 2000 bytes is measured with the widths of the
+///   control characters' representations, read without a look whether each
+///   has one. A plugin may have cleared or emptied one
+///   (`SCI_CLEARREPRESENTATION`), which was a read through a null pointer.
+///   The line is measured the ordinary way then.
+/// * A document in a double-byte code page keeps a pointer to that code
+///   page's case folding, which lies in a list of all of them. The list
+///   was a `std::vector`, which moves what it holds as it grows, so a
+///   search in a second code page left the first document's pointer at
+///   freed memory. A `std::deque` moves nothing. Code++ keeps its documents
+///   in UTF-8; a plugin can set another code page.
+const CORE_PATCHES: [SourcePatch; 6] = [
+    SourcePatch {
+        file: "Editor",
+        upstream: "\t\tpdoc->Undo();\n",
+        ours: "\t\tconst Sci::Position newPos = pdoc->Undo();\n\
+               \t\tif (!FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled))\n\
+               \t\t\tRestoreSelection(newPos, UndoRedo::undo); // Code++: this view only, see build.rs\n",
+    },
+    SourcePatch {
+        file: "Editor",
+        upstream: "\t\tpdoc->Redo();\n",
+        ours: "\t\tconst Sci::Position newPos = pdoc->Redo();\n\
+               \t\tif (!FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled))\n\
+               \t\t\tRestoreSelection(newPos, UndoRedo::redo); // Code++: this view only, see build.rs\n",
+    },
+    SourcePatch {
+        file: "Editor",
+        upstream: "\tif (FlagSet(mh.modificationType, ModificationFlags::Undo | ModificationFlags::Redo)\n\
+                   \t\t&& FlagSet(mh.modificationType, ModificationFlags::LastStepInUndoRedo)\n",
+        ours: "\tif (FlagSet(mh.modificationType, ModificationFlags::Undo | ModificationFlags::Redo)\n\
+               \t\t&& FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled) // Code++\n\
+               \t\t&& FlagSet(mh.modificationType, ModificationFlags::LastStepInUndoRedo)\n",
+    },
+    SourcePatch {
+        file: "EditView",
+        upstream: "\t\t\tposCache->MeasureWidths(surface, vstyle, StyleControlChar, true, repr->stringRep,\n",
+        ours: "\t\t\tif (!repr || repr->stringRep.empty()) { // Code++: see build.rs\n\
+               \t\t\t\tsinglesState = SinglesState::impossible;\n\
+               \t\t\t\treturn;\n\
+               \t\t\t}\n\
+               \t\t\tposCache->MeasureWidths(surface, vstyle, StyleControlChar, true, repr->stringRep,\n",
+    },
+    SourcePatch {
+        file: "DBCS",
+        upstream: "#include <vector>\n",
+        ours: "#include <vector>\n#include <deque> // Code++: see build.rs\n",
+    },
+    SourcePatch {
+        file: "DBCS",
+        upstream: "using CodePageToFoldMap = std::vector<CodePageFoldMap>;\n",
+        ours: "using CodePageToFoldMap = std::deque<CodePageFoldMap>; // Code++: see build.rs\n",
+    },
+];
+
+/// What [`build_scintilla_gtk`] changes in `gtk/PlatGTK.cxx`: the picture
+/// beside an entry of an autocompletion list is made into a surface for
+/// each entry, and the list takes a reference of its own, so Scintilla's
+/// was never given back.
+const GTK_PATCH: SourcePatch = SourcePatch {
+    file: "PlatGTK",
+    upstream: "\t\t\t\t\t   PIXBUF_COLUMN, surface,\n\
+               \t\t\t\t\t   TEXT_COLUMN, s, -1);\n",
+    ours: "\t\t\t\t\t   PIXBUF_COLUMN, surface,\n\
+           \t\t\t\t\t   TEXT_COLUMN, s, -1);\n\
+           \t\t\tcairo_surface_destroy(surface); // Code++: see build.rs\n",
+};
 
 /// What [`stage_patched_lexers`] changes: two things Lexilla 5.5 and
 /// 5.6 added with no bound, which a crafted file turns into a hang. Code++
@@ -416,15 +535,15 @@ struct LexerPatch {
 /// * `LexLaTeX` looks for the `]` of a command's optional argument from
 ///   each command to the end of the document: 60 KB of `\a[` took 1.4 s,
 ///   16 times as long for 4 times as much. It looks 1000 bytes ahead now.
-const LEXER_PATCHES: [LexerPatch; 2] = [
-    LexerPatch {
-        lexer: "LexHTML",
+const LEXER_PATCHES: [SourcePatch; 2] = [
+    SourcePatch {
+        file: "LexHTML",
         upstream: "\t\t\t\tinterpolatingStack.push_back({type, 0}); // braceCount will be increased later\n",
         ours: "\t\t\t\tif (interpolatingStack.size() < 8) // Code++: bounded, see build.rs\n\
                \t\t\t\t\tinterpolatingStack.push_back({type, 0}); // braceCount will be increased later\n",
     },
-    LexerPatch {
-        lexer: "LexLaTeX",
+    SourcePatch {
+        file: "LexLaTeX",
         upstream: "\tbool beforeOptional = true;\n\tfor (; i < styler.Length(); i++) {\n",
         ours: "\tbool beforeOptional = true;\n\
                \tconst Sci_Position end = i + 1000; // Code++: bounded, see build.rs\n\
@@ -439,24 +558,10 @@ fn stage_patched_lexers(lexilla: &Path) -> PathBuf {
     let staged = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"))
         .join("lexilla-lexers-staged");
     std::fs::create_dir_all(&staged).expect("create the staging directory");
-    for LexerPatch {
-        lexer,
-        upstream,
-        ours,
-    } in LEXER_PATCHES
-    {
-        let name = format!("{lexer}.cxx");
-        let text = std::fs::read_to_string(lexilla.join("lexers").join(&name))
-            .unwrap_or_else(|e| panic!("read the vendored {name}: {e}"))
-            .replace("\r\n", "\n");
-        assert!(
-            text.matches(upstream).count() == 1,
-            "vendored lexers/{name} no longer holds this text:\n{upstream}\
-             Code++ adds a bound there; see LEXER_PATCHES in this file. Drop the\n\
-             change if upstream bounds it now, and port it otherwise."
-        );
-        std::fs::write(staged.join(&name), text.replace(upstream, ours))
-            .expect("stage a patched lexer");
+    for patch in LEXER_PATCHES {
+        let name = format!("{}.cxx", patch.file);
+        let text = read_source(&lexilla.join("lexers").join(&name));
+        std::fs::write(staged.join(&name), patch.apply(&text)).expect("stage a patched lexer");
     }
     staged
 }
@@ -526,13 +631,17 @@ fn build_scintilla_gtk(scintilla: &Path) {
         build.flag_if_supported(flag);
     }
 
-    let editor = stage_patched_editor(scintilla);
-    for f in core_source_files(scintilla, &editor) {
+    let staged = stage_patched_editor(scintilla);
+    for f in core_source_files(scintilla, &staged) {
         build.file(f);
     }
     // GTK backend. ScintillaGTKAccessible.cxx is required — ScintillaGTK.cxx
     // references `ScintillaGTKAccessible::` symbols directly.
-    for f in &["PlatGTK", "ScintillaGTK", "ScintillaGTKAccessible"] {
+    let plat = staged.join("PlatGTK.cxx");
+    let text = read_source(&scintilla.join("gtk").join("PlatGTK.cxx"));
+    std::fs::write(&plat, GTK_PATCH.apply(&text)).expect("stage the patched PlatGTK.cxx");
+    build.file(plat);
+    for f in &["ScintillaGTK", "ScintillaGTKAccessible"] {
         build.file(scintilla.join("gtk").join(format!("{f}.cxx")));
     }
     build.compile("scintilla");
@@ -561,7 +670,7 @@ fn build_scintilla_gtk(scintilla: &Path) {
 ///
 /// **Two builders, not one.** The cross-platform editor core is plain
 /// C++; the backend is Objective-C++ and *must* be compiled with
-/// `-fobjc-arc` (`cocoa/ScintillaView.mm:29` is a literal `#error ARC
+/// `-fobjc-arc` (`cocoa/ScintillaView.mm:31` is a literal `#error ARC
 /// must be enabled`, and `cocoa/PlatCocoa.mm` is written throughout in
 /// `__bridge` casts). `cc::Build` applies its flags to every file it is
 /// given, so mixing the two would push an Objective-C flag onto ~33
@@ -584,7 +693,7 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 
 /// The fingerprint of the vendored `cocoa/QuartzTextLayout.h` that
 /// `cxx/QuartzTextLayout.h` was derived from, at submodule pin
-/// rel-5-5-2.
+/// rel-5-7-0.
 ///
 /// Checked on every build so a Scintilla bump that touches the file
 /// fails loudly. A silent revert is the failure mode worth guarding: the
@@ -659,8 +768,8 @@ fn build_scintilla_cocoa(scintilla: &Path) {
     for flag in &VENDORED_WARNING_OPTOUTS {
         core.flag_if_supported(flag);
     }
-    let editor = stage_patched_editor(scintilla);
-    for f in core_source_files(scintilla, &editor) {
+    let staged = stage_patched_editor(scintilla);
+    for f in core_source_files(scintilla, &staged) {
         core.file(f);
     }
     core.compile("scintilla");
@@ -741,14 +850,21 @@ fn build_scintilla_win32(scintilla: &Path) {
         .include(scintilla.join("src"))
         .include(scintilla.join("win32"));
 
-    let editor = stage_patched_editor(scintilla);
-    for f in core_source_files(scintilla, &editor) {
+    let staged = stage_patched_editor(scintilla);
+    for f in core_source_files(scintilla, &staged) {
         build.file(f);
     }
 
     // Win32 backend. ScintillaDLL.cxx is the DLL entry point and is
     // deliberately omitted (we link statically).
-    for f in &["HanjaDic", "PlatWin", "ScintillaWin"] {
+    for f in &[
+        "HanjaDic",
+        "ListBox",
+        "PlatWin",
+        "ScintillaWin",
+        "SurfaceD2D",
+        "SurfaceGDI",
+    ] {
         build.file(scintilla.join("win32").join(format!("{f}.cxx")));
     }
 
@@ -898,7 +1014,7 @@ fn build_lexilla(scintilla: &Path, lexilla: &Path) {
     let lexers = lexilla.join("lexers");
     let staged = stage_patched_lexers(lexilla);
     for f in LEXERS {
-        let folder = if LEXER_PATCHES.iter().any(|patch| patch.lexer == f) {
+        let folder = if LEXER_PATCHES.iter().any(|patch| patch.file == f) {
             &staged
         } else {
             &lexers

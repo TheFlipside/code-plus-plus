@@ -11,7 +11,7 @@
  * Provenance
  * ----------
  * Upstream's function from `src/Editor.cxx` at the pinned submodule
- * (rel-5-5-2), with the change below. Scintilla is under the HPND
+ * (rel-5-7-0), with the change below. Scintilla is under the HPND
  * licence, which permits modification provided the notice is retained;
  * the notice above is upstream's. It is staged by `build.rs`
  * (`stage_patched_editor`), never applied to the submodule, and

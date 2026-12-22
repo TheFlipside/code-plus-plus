@@ -4216,7 +4216,7 @@ impl UiPlatform for Win32Ui {
             return <Self as UiPlatform>::get_buffer_text(self);
         }
         // Snapshot the prior doc's view state BEFORE the swap.
-        // Scintilla's `Editor::SetDocPointer` (Editor.cxx:5464)
+        // Scintilla's `Editor::SetDocPointer` (Editor.cxx:5571)
         // calls `sel.Clear()` on every doc swap — including the
         // swap-back to the prior doc — so without this snapshot
         // the active tab's caret and scroll get reset to (0, 0)
@@ -4597,7 +4597,7 @@ impl Win32Ui {
 /// column 4 sits before the first guide column at width=8, so
 /// no guide appears at level 1. **Per-document Scintilla state**
 /// (mutates `pdoc->tabInChars` per `vendor/scintilla/src/
-/// Editor.cxx:7011-7015`), so [`apply_tab_width`] must fire at
+/// Editor.cxx:7134-7138`), so [`apply_tab_width`] must fire at
 /// every `SCI_CREATEDOCUMENT` site — same discipline as
 /// `EditorHandle::enable_change_history`. Per-language overrides (e.g.
 /// Makefile → 8) are future work; when they land, the override
@@ -4781,7 +4781,7 @@ fn convert_eols(editor: &EditorHandle, eol: Eol) {
 ///
 /// **Per-document Scintilla state.** `SCI_SETTABWIDTH` mutates
 /// `pdoc->tabInChars` on the currently-bound document
-/// (`vendor/scintilla/src/Editor.cxx:7011-7015`) and does NOT
+/// (`vendor/scintilla/src/Editor.cxx:7134-7138`) and does NOT
 /// survive `SCI_SETDOCPOINTER` onto a different document.
 /// Every fresh document minted via `SCI_CREATEDOCUMENT` starts
 /// with Scintilla's built-in `tabInChars = 8`, so this must be
@@ -4907,11 +4907,11 @@ fn update_brace_highlight(editor: &EditorHandle) {
     };
 
     // SCI_BRACEHIGHLIGHT and SCI_BRACEBADLIGHT both write into Scintilla's
-    // single shared `braces[2]` + `bracesMatchStyle` slot (Editor.cxx:8237,
-    // 8248 → SetBraceHighlight at :5407-5423). If we call the "bad" clear
+    // single shared `braces[2]` + `bracesMatchStyle` slot (Editor.cxx:8350,
+    // 8361 → SetBraceHighlight at :5513-5530). If we call the "bad" clear
     // AFTER the "good" set, we wipe the state we just wrote and PaintText
     // never overwrites the brace's style byte to STYLE_BRACELIGHT
-    // (PositionCache.cxx:219 gate `rangeLine.ContainsCharacter(braces[i])`
+    // (PositionCache.cxx:246 gate `rangeLine.ContainsCharacter(braces[i])`
     // is false because braces[] is now [-1, -1]). Order: clear the opposite
     // state FIRST, then set the desired one.
     if brace_pos >= 0 {
@@ -6151,7 +6151,7 @@ unsafe fn handle_close_active_tab_inner(hwnd: HWND) -> CloseOutcome {
 /// dropped BEFORE any `editor.send(...)` call. Every
 /// `SCI_SETSTYLING` in the paint loop synchronously fires
 /// `SCN_MODIFIED(ChangeStyle)` via `Document::SetStyleFor`
-/// (`vendor/scintilla/src/Document.cxx:2418-2432` — no
+/// (`vendor/scintilla/src/Document.cxx:2620-2634` — no
 /// `modEventMask` override to suppress it), which re-enters
 /// `main_wnd_proc`'s `WM_NOTIFY` dispatcher synchronously. If
 /// we still held `&WindowState` at that point, the reentrant
@@ -7524,14 +7524,14 @@ unsafe fn handle_begin_end_select(hwnd: HWND, column: bool) {
                     SC_SEL_STREAM
                 };
                 // Order matters: Scintilla's `SCI_SETSEL` handler
-                // (`Editor.cxx:6324-6337`) unconditionally forces
+                // (`Editor.cxx:6432-6445`) unconditionally forces
                 // `sel.selType = stream` before applying the new
                 // range, so a preceding `SCI_SETSELECTIONMODE` is
                 // silently clobbered. Set the anchor/caret first,
                 // then flip the selection mode — `SCI_SETSELECTIONMODE`
                 // converts the *current* selection into the requested
                 // shape (`Editor::SetSelectionMode` at
-                // `Editor.cxx:6124`), which is what actually produces
+                // `Editor.cxx:6232`), which is what actually produces
                 // a rectangular selection for column mode.
                 //
                 // `anchor` was gated `>= 0` by `resolve_begin_end_step`.
@@ -38469,6 +38469,154 @@ mod caret_blink_tests {
             return;
         }
         panic!("no text wrapped to three rows");
+    }
+}
+
+#[cfg(test)]
+mod code_page_search_tests {
+    //! A search that ignores case in documents of different double-byte
+    //! code pages, against real Scintilla controls. In Scintilla 5.7.0 the
+    //! second code page frees the case folding the first document goes on
+    //! using; `scintilla-sys`' `build.rs` corrects it (`CORE_PATCHES`).
+
+    use codepp_editor::EditorHandle;
+
+    use super::change_history_tests::sci;
+    use super::view_position_tests::scintilla;
+
+    #[test]
+    fn each_code_page_keeps_its_case_folding() {
+        // A full-width capital A, and the small one to look for.
+        let pages: [(usize, [u8; 2], [u8; 2]); 3] = [
+            (932, [0x82, 0x60], [0x82, 0x81]),
+            (936, [0xA3, 0xC1], [0xA3, 0xE1]),
+            (949, [0xA3, 0xC1], [0xA3, 0xE1]),
+        ];
+        let find = |editor: &EditorHandle, small: &[u8; 2]| {
+            editor.send(sci("SCI_TARGETWHOLEDOCUMENT"), 0, 0);
+            editor.send(sci("SCI_SETSEARCHFLAGS"), 0, 0);
+            let at = editor.send(sci("SCI_SEARCHINTARGET"), 2, small.as_ptr() as isize);
+            (at, editor.send(sci("SCI_GETSTATUS"), 0, 0))
+        };
+        let controls = pages.map(|(page, capital, small)| {
+            let control = scintilla(100, 100, b"");
+            let editor = control.editor;
+            editor.send(sci("SCI_SETCODEPAGE"), page, 0);
+            let text = [b"--", capital.as_slice()].concat();
+            editor.send(sci("SCI_ADDTEXT"), text.len(), text.as_ptr() as isize);
+            assert_eq!(find(&editor, &small), (2, 0), "code page {page}");
+            (control, page, small)
+        });
+        for (control, page, small) in &controls {
+            assert_eq!(
+                find(&control.editor, small),
+                (2, 0),
+                "code page {page}, again"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod undo_view_tests {
+    //! An undo in one view of a document another view shows too, against
+    //! real Scintilla controls. Scintilla 5.7.0 moves the caret and the
+    //! scroll of every view to the change; `scintilla-sys`' `build.rs`
+    //! keeps it to the view that was asked (`CORE_PATCHES`), since a tab
+    //! shown in both of Code++'s views has a place of its own in each.
+
+    use codepp_scintilla_sys::{SCI_GETDOCPOINTER, SCI_GETFIRSTVISIBLELINE, SCI_SETDOCPOINTER};
+
+    use super::change_history_tests::sci;
+    use super::view_position_tests::scintilla;
+
+    #[test]
+    fn an_undo_moves_the_view_it_was_asked_of_and_no_other() {
+        let text = "a line of text\n".repeat(400);
+        let one = scintilla(400, 300, text.as_bytes());
+        let two = scintilla(400, 300, b"");
+        let doc = one.editor.send(SCI_GETDOCPOINTER, 0, 0);
+        two.editor.send(SCI_SETDOCPOINTER, 0, doc);
+
+        let place = |view: &codepp_editor::EditorHandle| {
+            [
+                view.send(sci("SCI_GETANCHOR"), 0, 0),
+                view.send(sci("SCI_GETCURRENTPOS"), 0, 0),
+                view.send(SCI_GETFIRSTVISIBLELINE, 0, 0),
+            ]
+        };
+        let edit = "new ";
+        one.editor
+            .send(sci("SCI_INSERTTEXT"), 0, c"new ".as_ptr() as isize);
+        for message in ["SCI_UNDO", "SCI_REDO"] {
+            // Away from the change in both, with some text selected.
+            for view in [&one.editor, &two.editor] {
+                view.send(sci("SCI_SETSEL"), 4500, 4510);
+            }
+            let before = place(&two.editor);
+            assert!(before[2] > 100, "scrolled well down: {before:?}");
+            one.editor.send(sci(message), 0, 0);
+            let moved = if message == "SCI_UNDO" {
+                -(edit.len() as isize)
+            } else {
+                edit.len() as isize
+            };
+            assert_eq!(
+                place(&two.editor),
+                [before[0] + moved, before[1] + moved, before[2]],
+                "{message} moved the other view"
+            );
+            let [anchor, caret, top] = place(&one.editor);
+            assert_eq!(anchor, caret, "{message}");
+            assert!(caret <= edit.len() as isize && top == 0, "{message}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod representation_tests {
+    //! A long line laid out after a plugin has cleared or emptied how a
+    //! control character is shown, against a real Scintilla control.
+    //! Scintilla 5.7.0 reads the cleared one through a null pointer, for
+    //! any line over 2000 bytes; `scintilla-sys`' `build.rs` corrects it
+    //! (`CORE_PATCHES`).
+
+    use super::change_history_tests::sci;
+    use super::view_position_tests::{scintilla, Control};
+
+    /// The x of the end of a line of 3000 `x`, laid out afresh once
+    /// `change` has been made to the control.
+    fn end_of_long_line(change: impl Fn(&Control)) -> isize {
+        let control = scintilla(400, 300, b"");
+        change(&control);
+        let text = "x".repeat(3000);
+        control
+            .editor
+            .send(sci("SCI_ADDTEXT"), text.len(), text.as_ptr() as isize);
+        assert_eq!(control.editor.send(sci("SCI_GETSTATUS"), 0, 0), 0);
+        let x = control.editor.send(sci("SCI_POINTXFROMPOSITION"), 0, 3000);
+        assert_eq!(control.editor.send(sci("SCI_GETSTATUS"), 0, 0), 0);
+        x
+    }
+
+    #[test]
+    fn a_long_line_is_laid_out_with_a_representation_cleared_or_empty() {
+        let plain = end_of_long_line(|_| {});
+        assert!(plain > 3000);
+        let cleared = end_of_long_line(|control| {
+            let key = c"\r".as_ptr();
+            control
+                .editor
+                .send(sci("SCI_CLEARREPRESENTATION"), key as usize, 0);
+        });
+        assert_eq!(cleared, plain);
+        let empty = end_of_long_line(|control| {
+            let (key, shown) = (c"\x01".as_ptr(), c"".as_ptr());
+            control
+                .editor
+                .send(sci("SCI_SETREPRESENTATION"), key as usize, shown as isize);
+        });
+        assert_eq!(empty, plain);
     }
 }
 

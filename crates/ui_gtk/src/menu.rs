@@ -1581,14 +1581,14 @@ pub(crate) fn on_begin_end_select(column: bool) {
                     codepp_scintilla_sys::SC_SEL_STREAM
                 };
                 // Order matters: Scintilla's `SCI_SETSEL` handler
-                // (`Editor.cxx:6324-6337`) unconditionally forces
+                // (`Editor.cxx:6432-6445`) unconditionally forces
                 // `sel.selType = stream` before applying the new
                 // range, so a preceding `SCI_SETSELECTIONMODE` is
                 // silently clobbered. Set the anchor/caret first,
                 // then flip the selection mode — `SCI_SETSELECTIONMODE`
                 // converts the *current* selection into the requested
                 // shape (`Editor::SetSelectionMode` at
-                // `Editor.cxx:6124`), which is what actually produces
+                // `Editor.cxx:6232`), which is what actually produces
                 // a rectangular selection for column mode.
                 //
                 // `anchor` was gated `>= 0` by `resolve_begin_end_step`.

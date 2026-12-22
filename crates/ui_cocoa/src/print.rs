@@ -15,14 +15,14 @@
 //! next page. The `hdc` / `hdc_target` fields are not Win32 `HDC`s: they
 //! are whatever the platform layer treats as a `SurfaceID`, and on Cocoa
 //! `SurfaceImpl::Init(SurfaceID sid, …)` casts that straight to a
-//! **`CGContextRef`** (`cocoa/PlatCocoa.mm:464`). So this passes the
+//! **`CGContextRef`** (`cocoa/PlatCocoa.mm:467`). So this passes the
 //! print operation's own `CGContext`.
 //!
 //! **The print view is flipped**, and that is required rather than
 //! stylistic. `Sci_Rectangle` has `top < bottom` with y increasing
 //! downward, and Scintilla's Cocoa surface is written against
 //! `SCIContentView`, which answers `isFlipped` YES
-//! (`cocoa/ScintillaView.mm:395`) and hands its context straight to
+//! (`cocoa/ScintillaView.mm:391`) and hands its context straight to
 //! `ScintillaCocoa::Draw`. An unflipped print view would render the page
 //! upside down.
 //!

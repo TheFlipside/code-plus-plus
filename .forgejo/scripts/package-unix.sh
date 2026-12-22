@@ -291,6 +291,15 @@ EOF
     built=$(lipo -archs "$bin_dir/codepp")
     [ "$built" = "$arch" ] || fail "$bin_dir/codepp is '$built', expected '$arch'"
 
+    # The oldest macOS the bundle says it runs on, and the updater offers
+    # it to. The build has its own (`.cargo/config.toml`), and the two
+    # must be one: a bundle that promises less than its binary needs is
+    # installed where it cannot start.
+    minimum_macos="12.0"
+    built_for=$(otool -l "$bin_dir/codepp" | awk '$1 == "minos" { print $2 }')
+    [ "$built_for" = "$minimum_macos" ] \
+        || fail "$bin_dir/codepp is built for macOS '$built_for', expected '$minimum_macos'"
+
     icon="assets/code++.icns"
     [ -f "$icon" ] || fail "no application icon at $icon (tools/codepp-app-icon/generate.py writes it)"
 
@@ -415,7 +424,7 @@ EOF
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>LSMinimumSystemVersion</key>
-    <string>11.0</string>
+    <string>$minimum_macos</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
@@ -466,7 +475,7 @@ EOF
     ln -s /Applications "$image_root/Applications"
     package="$out_dir/$name.dmg"
     rm -f "$package"
-    # HFS+, which every macOS this build runs on (11 and later) mounts.
+    # HFS+, which every macOS this build runs on (12 and later) mounts.
     # Tried up to three times: hdiutil is reported to fail now and then
     # with "Resource busy" on build machines, while something else is
     # still looking at the folder. Not seen here: when this was written

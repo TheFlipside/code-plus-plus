@@ -11,7 +11,7 @@
  * Provenance
  * ----------
  * This replaces `Editor::CopySelectionRange` in Scintilla's
- * `src/Editor.cxx`, at the pinned submodule (rel-5-5-2). Scintilla is
+ * `src/Editor.cxx`, at the pinned submodule (rel-5-7-0). Scintilla is
  * under the HPND licence, which permits modification provided the
  * notice is retained; the notice above is upstream's. The modification
  * is Code++'s own, written from Notepad++'s measured behaviour, not
@@ -43,7 +43,7 @@
  *     ranges, so a multiple selection pastes as a column and a one-line
  *     rectangle as ordinary text.
  *
- * Upstream Scintilla, 5.5.2 and 5.6.6 alike, puts nothing between a
+ * Upstream Scintilla, from 5.5.2 to 5.7.0, puts nothing between a
  * multiple selection's ranges (`SCI_SETCOPYSEPARATOR`'s string, empty
  * by default), ends a rectangle's every line with a line end, a one-line
  * rectangle included, and marks only a rectangle rectangular. As in
@@ -61,7 +61,7 @@ void Editor::CopySelectionRange(SelectionText *ss, bool allowLineCopy) {
 	}
 	std::vector<SelectionRange> ranges = sel.RangesCopy();
 	if (sel.selType == Selection::SelTypes::rectangle) {
-		std::sort(ranges.begin(), ranges.end());
+		std::ranges::sort(ranges);
 	}
 	const bool several = ranges.size() > 1;
 	std::string text;

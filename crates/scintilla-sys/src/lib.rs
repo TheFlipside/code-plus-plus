@@ -1171,8 +1171,8 @@ pub const SCI_LINELENGTH: u32 = 2350;
 ///
 /// **Order matters.** Scintilla's `SCI_SETSEL` handler unconditionally
 /// forces `sel.selType = stream` before applying the new range
-/// (`Editor.cxx:6324-6337`), which clobbers any preceding
-/// `SCI_SETSELECTIONMODE`. `Editor::SetSelectionMode` (`Editor.cxx:6124`)
+/// (`Editor.cxx:6432-6445`), which clobbers any preceding
+/// `SCI_SETSELECTIONMODE`. `Editor::SetSelectionMode` (`Editor.cxx:6232`)
 /// converts the *current* selection into the requested shape, so it
 /// must run *after* `SCI_SETSEL` for a rectangular selection to survive
 /// — an empirical trap the code-review pass on the Begin/End Select

@@ -147,6 +147,8 @@ PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
 SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 
 VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+# A macOS version, as LSMinimumSystemVersion names one.
+SYSTEM_PATTERN = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){1,2}")
 
 # A file on a branch: its blob id and its content.
 Blob = Tuple[str, bytes]
@@ -335,13 +337,18 @@ def _release_url(name: str) -> str:
     return download_url(base_url, repo, tag, name)
 
 
-def feed_text(
-    feed: Feed,
-    version: str,
-    url: str,
-    signature: str,
-    length: int,
-) -> str:
+class Offer(NamedTuple):
+    """What a feed says of the file it offers."""
+
+    url: str
+    signature: str
+    length: int
+    # The oldest macOS the file runs on. Sparkle offers it to no copy
+    # on an older one, which would install an app that cannot start.
+    minimum: Optional[str] = None
+
+
+def feed_text(feed: Feed, version: str, offer: Offer) -> str:
     """Return the feed that offers one file.
 
     The same inputs give the same bytes: the feed states no date, so
@@ -350,14 +357,16 @@ def feed_text(
     view (docs/DESIGN.md, section 11.7).
     """
     attributes = [
-        f"url={quoteattr(url)}",
-        f"sparkle:edSignature={quoteattr(signature)}",
-        f'length="{length}"',
+        f"url={quoteattr(offer.url)}",
+        f"sparkle:edSignature={quoteattr(offer.signature)}",
+        f'length="{offer.length}"',
         'type="application/octet-stream"',
     ]
     if not feed.sparkle:
         attributes.append('sparkle:os="windows"')
     enclosure = " ".join(attributes)
+    tag = "sparkle:minimumSystemVersion"
+    needs = [f"      <{tag}>{offer.minimum}</{tag}>"] if offer.minimum else []
     return "\n".join(
         (
             '<?xml version="1.0" encoding="utf-8"?>',
@@ -367,6 +376,7 @@ def feed_text(
             "    <item>",
             f"      <title>Code++ {version}</title>",
             f"      <sparkle:version>{version}</sparkle:version>",
+            *needs,
             f"      <enclosure {enclosure}/>",
             "    </item>",
             "  </channel>",
@@ -424,8 +434,10 @@ def _require_bundle(
     feed: Feed,
     version: str,
     public_key: str,
-) -> None:
+) -> str:
     """Stop unless the bundle in a macOS zip is this feed's.
+
+    Return the oldest macOS it says it runs on.
 
     The app must ask for the feed where it is published, carry the key
     the builds carry, and be the release's version: a build that asks
@@ -446,6 +458,13 @@ def _require_bundle(
                 f"the bundle in {feed.offers(version)} has {key} "
                 f"{shown!r}, and this release needs {value!r}"
             )
+    minimum = settings.get("LSMinimumSystemVersion")
+    if not isinstance(minimum, str) or not SYSTEM_PATTERN.fullmatch(minimum):
+        raise PublishError(
+            f"the bundle in {feed.offers(version)} names no macOS version "
+            "as its LSMinimumSystemVersion"
+        )
+    return minimum
 
 
 def _key(name: str, text: str) -> bytes:
@@ -570,17 +589,19 @@ def sign(installer: Path, feed_file: Path) -> str:
     """Sign the installer and write its feed; return the signature."""
     version = _version()
     feed, content = _installer(installer, version)
-    url = _release_url(installer.name)
     public = _key(PUBLIC_KEY, shared.env(PUBLIC_KEY))
+    minimum = None
     if feed.sparkle:
-        _require_bundle(content, feed, version, shared.env(PUBLIC_KEY))
+        key = shared.env(PUBLIC_KEY)
+        minimum = _require_bundle(content, feed, version, key)
     seed = _key("UPDATE_SIGNING_KEY", shared.env("UPDATE_SIGNING_KEY"))
     # Out of this process's environment from here on, so that nothing it
     # starts inherits the key by oversight.
     os.environ.pop("UPDATE_SIGNING_KEY", None)
     signature = signature_of(content, seed, public)
     text = base64.b64encode(signature).decode("ascii")
-    written = feed_text(feed, version, url, text, len(content)).encode("utf-8")
+    offer = Offer(_release_url(installer.name), text, len(content), minimum)
+    written = feed_text(feed, version, offer).encode("utf-8")
     if feed.sparkle:
         of_feed = signature_of(written, seed, public, "the feed")
         written = signed_feed(written, of_feed)
