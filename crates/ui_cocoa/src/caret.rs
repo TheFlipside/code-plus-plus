@@ -707,6 +707,8 @@ mod tests {
     /// view's notifications: a caret move or scroll (`SCN_UPDATEUI`), a
     /// paint (a resize, a zoom, a margin change), and focus in and out.
     /// A missing call leaves the layer where it was, which no test sees.
+    /// Only the main view's count: the second view keeps Scintilla's own
+    /// caret.
     #[test]
     fn the_caret_hears_the_main_views_notifications() {
         let lib = code(include_str!("lib.rs"));
@@ -732,18 +734,25 @@ mod tests {
                 })
                 .map(|(i, _)| at + i)
                 .expect("the arm closes");
-            body[at..end].contains("caret::sync();")
+            &body[at..end]
         };
-        assert!(body.contains("codepp_scintilla_sys::SCN_FOCUSIN=>caret::focus_in(),"));
-        assert!(body.contains("codepp_scintilla_sys::SCN_FOCUSOUT=>caret::sync(),"));
-        assert!(body.contains("ifcode==codepp_scintilla_sys::SCN_UPDATEUI{caret::sync();}"));
         assert!(
-            arm("SCN_PAINTED"),
-            "the SCN_PAINTED arm does not sync the caret"
+            arm("SCN_FOCUSIN").contains("ifpane==Pane::Main{caret::focus_in();}"),
+            "the SCN_FOCUSIN arm does not tell the caret of the main view's focus"
+        );
+        assert!(
+            body.contains("codepp_scintilla_sys::SCN_FOCUSOUTifpane==Pane::Main=>caret::sync(),")
+        );
+        assert!(body.contains(
+            "ifcode==codepp_scintilla_sys::SCN_UPDATEUI&&pane==Pane::Main{caret::sync();}"
+        ));
+        assert!(
+            arm("SCN_PAINTED").contains("ifpane==Pane::Main{caret::sync();}"),
+            "the SCN_PAINTED arm does not sync the caret for the main view"
         );
         let callback = lib
-            .find("scintilla_cocoa_set_notify_callback(sci_ptr,on_sci_notify,0);")
-            .expect("callback");
+            .find("connect_view(sci_ptr,Pane::Main)")
+            .expect("connect_view in run");
         let install = lib
             .find("caret::install(editor,&sci_view);")
             .expect("caret::install in run");
