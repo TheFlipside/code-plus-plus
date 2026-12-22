@@ -48,7 +48,7 @@ Upstream: <https://www.scintilla.org/>
 
 ### 1.2 Lexilla
 
-Lexilla is vendored under `crates/scintilla-sys/vendor/lexilla/` and statically linked into the Code++ binary. It is distributed by the same upstream under the same terms as Scintilla:
+Lexilla is vendored under `crates/scintilla-sys/vendor/lexilla/` and statically linked into the Code++ binary. Code++ ships a **modification of Lexilla**: `crates/scintilla-sys/build.rs` adds a bound to one function each in copies of the vendored `lexers/LexHTML.cxx` and `lexers/LexLaTeX.cxx`, and says why at `LEXER_PATCHES`. Lexilla is distributed by the same upstream under the same terms as Scintilla:
 
 > Copyright 1998-2021 by Neil Hodgson <neilh@scintilla.org>
 >

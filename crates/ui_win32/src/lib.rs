@@ -38473,6 +38473,51 @@ mod caret_blink_tests {
 }
 
 #[cfg(test)]
+mod lexer_patch_tests {
+    //! The two lexer loops `scintilla-sys`' `build.rs` bounds
+    //! (`LEXER_PATCHES`), against a real Scintilla control. Unbounded, a
+    //! crafted file hangs the editor as it opens. What a bound changes in
+    //! the styling just past it is what shows it is there.
+
+    use codepp_scintilla_sys::{SCE_HJ_TEMPLATELITERAL, SCE_L_CMDOPT, SCI_COLOURISE};
+
+    use super::change_history_tests::sci;
+    use super::view_position_tests::scintilla;
+
+    /// The style `lexer` gives the only `needle` in `text`.
+    fn style_of(lexer: &str, text: &str, needle: char) -> usize {
+        assert_eq!(text.matches(needle).count(), 1);
+        let control = scintilla(400, 300, text.as_bytes());
+        assert!(control.editor.set_lexer_by_name(lexer), "no lexer {lexer}");
+        control.editor.send(SCI_COLOURISE, 0, -1);
+        let at = text.find(needle).expect("counted above");
+        usize::try_from(control.editor.send(sci("SCI_GETSTYLEAT"), at, 0)).expect("a style")
+    }
+
+    /// `depth` template strings opened inside one another, then the
+    /// innermost `${` closed and an `@`, which is back in its string.
+    fn nested_templates(depth: usize) -> String {
+        format!("<script>\n{}}}@", "`${".repeat(depth))
+    }
+
+    #[test]
+    fn nested_template_strings_are_followed_to_a_bounded_depth() {
+        let at = |depth| style_of("hypertext", &nested_templates(depth), '@');
+        assert_eq!(at(1), SCE_HJ_TEMPLATELITERAL);
+        assert_eq!(at(8), SCE_HJ_TEMPLATELITERAL);
+        assert_ne!(at(9), SCE_HJ_TEMPLATELITERAL, "the depth is unbounded");
+    }
+
+    #[test]
+    fn a_latex_option_is_looked_for_a_bounded_way_ahead() {
+        let at = |len| style_of("latex", &format!("\\a[@{}]", "x".repeat(len)), '@');
+        assert_eq!(at(10), SCE_L_CMDOPT);
+        assert_eq!(at(900), SCE_L_CMDOPT);
+        assert_ne!(at(1100), SCE_L_CMDOPT, "the search is unbounded");
+    }
+}
+
+#[cfg(test)]
 mod line_number_margin_tests {
     //! The line-number strip's width, against a real Scintilla control: it
     //! has room for the largest line number on screen, whatever the

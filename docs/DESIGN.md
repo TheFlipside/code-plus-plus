@@ -2169,7 +2169,7 @@ These are not blockers for the phase that surfaced them, but get addressed in Ph
     * Plugin code still runs while the menu is open: from the idle, under the menu's grab. So a plugin's own window cannot be closed through the window manager until the menu is dismissed. Only loading before the menu pops up would avoid that, and the first open is what triggers the load (§6.4).
     * Win32 loads inside `WM_INITMENUPOPUP` and Cocoa inside `menuNeedsUpdate:`, the same synchronous shape. Whether a plugin's own loop misbehaves there was not examined. *(Examined on Win32 since: dismissing the menu under a plugin's loop is harmless there, because a Win32 menu does not route a foreign loop's input as GTK's grab does; closing the main window inside the loop was not, and is fixed — see the entry "A close made inside a plugin's own code waits for it, on Win32" below.)*
     * A plugin chord's lazy load still runs inside the accelerator's closure. That is a key press, not a popup, and a nested main loop in an accelerator handler is ordinary GTK.
-  * **Found while doing this, not changed here.** GCC 15 (Ubuntu 26.04) fails to compile the vendored Scintilla 5.5.2. Its `ScintillaTypes.h` uses `intptr_t` without including `<cstdint>`, which GCC 15 no longer pulls in transitively. These builds ran with `CXXFLAGS="-include cstdint"`. A Linux runner on GCC 15 needs that flag, a Scintilla bump that includes the header, or a fix in `scintilla-sys`' `build.rs`.
+  * **Found while doing this, not changed here.** GCC 15 (Ubuntu 26.04) fails to compile the vendored Scintilla 5.5.2. Its `ScintillaTypes.h` uses `intptr_t` without including `<cstdint>`, which GCC 15 no longer pulls in transitively. These builds ran with `CXXFLAGS="-include cstdint"`. A Linux runner on GCC 15 needs that flag, a Scintilla bump that includes the header, or a fix in `scintilla-sys`' `build.rs`. *(Since: compiled as C++20, it builds with GCC 15 as it is; see the entry "Lexilla 5.6.0, and C++20 for everything vendored" below.)*
 
 - **~~A close during the startup panel restore saves caret position 0 for tabs whose loads were not applied yet.~~ Landed (Phase 5): the shell keeps a position for every tab, so every tab is saved, and shown again, at its own caret.** The security audit of the quit-path change above found this, and it predates that change.
   * **The case as recorded was already closed, by `43612e0`.** That change saves a tab still on its first load as its landing would leave it, the session's caret included, so a quit straight after the restore pass saved those tabs correctly before this change. The Win32 note this entry carried (that its quit, waiting for the restore since the Win32 quit change, then saved those carets as 0) was written after `43612e0` and not measured, and was not re-run here: it needs a plugin running a loop of its own during the restore. Any tab whose load had landed before such a quit was saved at 0, for the wider reason below.
@@ -5264,6 +5264,22 @@ These are not blockers for the phase that surfaced them, but get addressed in Ph
     * A file dropped on a tab is refused, in either strip. `GtkNotebook` switches to a tab a drag is held over, and the file can then be dropped on the editor. The empty part of a strip takes it.
     * A file dropped on the view that is not in front opens in the one that is, and a floating panel refuses one, as on macOS.
     * Wayland, a file manager as the source and input methods were not tried.
+
+- **Lexilla 5.6.0, and C++20 for everything vendored (landed, Phase 5).** Lexilla was pinned at 5.4.9. The pin is the release's tag, whose files are those of the official `lexilla560.zip`, one Xcode settings file aside.
+  * **What it took.** Lexilla 5.6 needs C++20, so `build.rs` compiles Scintilla, Lexilla and `cxx/` with it; and `lexlib` has one more file, `OptionSet.cxx`. No style number Code++ uses changed. With C++20, GCC 15 also compiles Scintilla 5.5.2, which it refused before (the entry on the Plugins menu's crash above).
+  * **Two lexers are bounded** (`LEXER_PATCHES` in `build.rs`). The security audit found, by reading, two loops new since 5.4.9 that a crafted file turns into a hang, and Code++ styles a whole file as it opens it. Both were then measured, with the lexers alone in a small program under WSL:
+
+    | File | Upstream 5.6.0 | Bounded |
+    | --- | --- | --- |
+    | HTML, 32 KB: 8000 `${` nested in template strings in a script, then 8000 line ends | 2.1 s, 493 MB | 4 ms, 5 MB |
+    | The same shape, 1.3 MB | not run; four times as much for each doubling | 0.2 s, 62 MB |
+    | HTML, 1 MB: 64 nested, then a million line ends | not run | 0.7 s, 174 MB |
+    | LaTeX, 60 KB: `\a[` 20 000 times | 1.4 s | 47 ms |
+    | The same, 1 MB | not run; four times as long for each doubling | 0.9 s |
+
+    The HTML lexer now follows nested template strings 8 deep (64 was tried first, and the audit pointed out that each later line still saved them all), and the LaTeX lexer looks 1000 bytes ahead for the `]` that ends a command's option. Past either, the text is coloured as if the construct were not there. Two tests in `ui_win32` against a real Scintilla control pin both bounds.
+  * **What a user sees.** In HTML, `CDATA` is a bold keyword and only its contents are coloured as a string; a `${…}` inside a script's template string is coloured as script, nested ones too. In R, a keyword after a name in backticks is a keyword again.
+  * **What stays.** Neither loop has been reported upstream. The comments that cite lexers by line number are of 5.4.9 and earlier (DEVELOPMENT.md §5). Not every compiled lexer's changes were read in the audit: it read the larger ones and sampled the rest.
 
 ### 7.5 Phase 5 cross-platform parity checklist
 

@@ -12,7 +12,7 @@ Independent of OS, every contributor needs:
 
 - **Rust toolchain** managed by `rustup`, on the channel pinned in `rust-toolchain.toml` at the repo root. Never install Rust through the system package manager — distro-shipped Rust drifts and breaks `cc`-driven builds.
 - **Git** with submodule support. Code++ vendors Scintilla and Lexilla as submodules, so `git clone` alone is not enough.
-- **A C/C++ toolchain** capable of compiling Scintilla 5.x. The exact toolchain differs per platform (see below) but the requirement does not — `crates/scintilla-sys/build.rs` invokes the `cc` crate, which expects a working host compiler.
+- **A C/C++ toolchain** that supports C++20, which Lexilla requires since 5.6. Upstream supports GCC 14 and MSVC 2022; an older GCC may or may not do. The exact toolchain differs per platform (see below) but the requirement does not — `crates/scintilla-sys/build.rs` invokes the `cc` crate, which expects a working host compiler.
 - **`pkg-config`** on Linux and macOS (Windows uses MSVC's own resolution). Required to find GTK and other system libraries from `build.rs`.
 
 Once those are present, the cross-platform bring-up is identical:
@@ -822,12 +822,20 @@ as above), and reject the bump if they differ in anything but leftovers and
 repository housekeeping files.
 
 The build stops if upstream changed something Code++ replaces: a function of
-`Editor.cxx`, a line `stage_include` rewrites or, in the macOS build only,
+`Editor.cxx`, a line `stage_include` or `LEXER_PATCHES` rewrites or, in the
+macOS build only,
 `QuartzTextLayout.h`. Port the change, then update the fingerprint in
 `build.rs` if it has one. A bump is therefore not checked until it has built on
 macOS too, there or in CI.
 
 Commit the submodule pointer bumps in the same commit that adapts any code to API changes.
+
+Comments in `crates/editor/src/theme.rs`, `crates/scintilla-sys/src/lib.rs` and
+`crates/core/src/lang.rs`, and `docs/lexers-coverage.md`, cite lexers by line
+number and sometimes by function. Those are of the Lexilla release the comment
+was written against, up to 5.4.9, and are not updated at a bump: go by the
+names of the lexer's word lists and styles. R, YAML, diff and props were
+restructured in 5.5 and 5.6.
 
 The Scintilla submodule's address changed in December 2026. In a clone made
 before that, run `git submodule sync` once after pulling.

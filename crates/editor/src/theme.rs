@@ -4783,8 +4783,8 @@ const PROPS_ITALIC: &[usize] = &[SCE_PROPS_COMMENT];
 const PROPS_BOLD: &[usize] = &[SCE_PROPS_SECTION];
 
 const PROPS_THEME: LangTheme = LangTheme {
-    // Zero-wordlist lexer — `LexProps::ColourisePropsDoc` ignores
-    // the `WordList *[]` parameter entirely; classification is
+    // Zero-wordlist lexer — `LexProps` takes no keywords at all;
+    // classification is
     // line-prefix-based. Installing keywords would have no visible
     // effect but is harmless; we install none to keep the wiring
     // honest.
@@ -8592,11 +8592,9 @@ const R_ITALIC: &[usize] = &[SCE_R_COMMENT];
 // OTHERKWORD) use Keyword2 weight, not bold.
 const R_BOLD: &[usize] = &[SCE_R_KWORD];
 
-// Three-class install matches `RWordLists[]` at
-// `LexR.cxx:339-346` — only classes 0/1/2 are probed by the
-// identifier classification cascade at `:146-158`; classes
-// 3/4 in the descriptor are labelled "Unused" and never
-// consulted, so we skip them entirely. Order is
+// Three-class install matches `LexR.cxx`'s `RWordLists[]`,
+// which holds these three classes. (Before Lexilla 5.6 it
+// listed two more, labelled "Unused".) Order is
 // load-bearing — `SCI_SETKEYWORDS` respects
 // wordlist-descriptor order.
 const R_THEME: LangTheme = LangTheme {

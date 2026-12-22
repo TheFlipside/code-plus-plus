@@ -11,7 +11,7 @@
 //                                      marshaller). See `build_scintilla_gtk`
 //                                      for why GTK 3 rather than GTK 4.
 //   vendor/lexilla/src/Lexilla.cxx   — lexer registry entry point
-//   vendor/lexilla/lexlib/*.cxx      — lexer base classes (12 files)
+//   vendor/lexilla/lexlib/*.cxx      — lexer base classes (13 files)
 //   vendor/lexilla/lexers/Lex*.cxx   — concrete lexers (Phase 4 m1 starter
 //                                      set: LexCPP for C/C++, LexRust for
 //                                      Rust, LexNull as the no-op fallback.
@@ -395,6 +395,72 @@ fn core_source_files(scintilla: &Path, editor: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A line of a vendored lexer that Code++ changes.
+struct LexerPatch {
+    /// The lexer, without its `.cxx`.
+    lexer: &'static str,
+    /// Upstream's text, which must occur exactly once.
+    upstream: &'static str,
+    /// What takes its place.
+    ours: &'static str,
+}
+
+/// What [`stage_patched_lexers`] changes: two things Lexilla 5.5 and
+/// 5.6 added with no bound, which a crafted file turns into a hang. Code++
+/// styles a file as it opens it, so opening one is enough.
+///
+/// * `LexHTML` keeps a stack of open `${` in a script's template strings
+///   and copies it whole at every line end, so memory and time grow with
+///   the square of the file: 32 KB took 2 s and 490 MB. Past 8 levels a
+///   level is no longer kept, and what follows it is coloured as script.
+/// * `LexLaTeX` looks for the `]` of a command's optional argument from
+///   each command to the end of the document: 60 KB of `\a[` took 1.4 s,
+///   16 times as long for 4 times as much. It looks 1000 bytes ahead now.
+const LEXER_PATCHES: [LexerPatch; 2] = [
+    LexerPatch {
+        lexer: "LexHTML",
+        upstream: "\t\t\t\tinterpolatingStack.push_back({type, 0}); // braceCount will be increased later\n",
+        ours: "\t\t\t\tif (interpolatingStack.size() < 8) // Code++: bounded, see build.rs\n\
+               \t\t\t\t\tinterpolatingStack.push_back({type, 0}); // braceCount will be increased later\n",
+    },
+    LexerPatch {
+        lexer: "LexLaTeX",
+        upstream: "\tbool beforeOptional = true;\n\tfor (; i < styler.Length(); i++) {\n",
+        ours: "\tbool beforeOptional = true;\n\
+               \tconst Sci_Position end = i + 1000; // Code++: bounded, see build.rs\n\
+               \tfor (; i < end && i < styler.Length(); i++) {\n",
+    },
+];
+
+/// Copy each lexer of [`LEXER_PATCHES`] into `OUT_DIR` with its change,
+/// and return the folder. Staged rather than patched into the submodule
+/// for the reasons [`stage_cocoa_sources`] gives.
+fn stage_patched_lexers(lexilla: &Path) -> PathBuf {
+    let staged = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR set by cargo"))
+        .join("lexilla-lexers-staged");
+    std::fs::create_dir_all(&staged).expect("create the staging directory");
+    for LexerPatch {
+        lexer,
+        upstream,
+        ours,
+    } in LEXER_PATCHES
+    {
+        let name = format!("{lexer}.cxx");
+        let text = std::fs::read_to_string(lexilla.join("lexers").join(&name))
+            .unwrap_or_else(|e| panic!("read the vendored {name}: {e}"))
+            .replace("\r\n", "\n");
+        assert!(
+            text.matches(upstream).count() == 1,
+            "vendored lexers/{name} no longer holds this text:\n{upstream}\
+             Code++ adds a bound there; see LEXER_PATCHES in this file. Drop the\n\
+             change if upstream bounds it now, and port it otherwise."
+        );
+        std::fs::write(staged.join(&name), text.replace(upstream, ours))
+            .expect("stage a patched lexer");
+    }
+    staged
+}
+
 /// Compile Scintilla's GTK 3 backend.
 ///
 /// **Why GTK 3 and not GTK 4:** Scintilla has no GTK 4 backend. Upstream
@@ -427,7 +493,7 @@ fn build_scintilla_gtk(scintilla: &Path) {
     let mut build = vendored_build();
     build
         .cpp(true)
-        .std("c++17")
+        .std("c++20")
         .define("GTK", None)
         // GLib raises its macro-deprecation notices through
         // `#pragma GCC warning`, which no `-Wno-*` flag can suppress —
@@ -587,7 +653,7 @@ fn build_scintilla_cocoa(scintilla: &Path) {
     // 1. The cross-platform core, shared verbatim with Win32 and GTK.
     let mut core = vendored_build();
     core.cpp(true)
-        .std("c++17")
+        .std("c++20")
         .include(stage_include(scintilla))
         .include(scintilla.join("src"));
     for flag in &VENDORED_WARNING_OPTOUTS {
@@ -606,7 +672,7 @@ fn build_scintilla_cocoa(scintilla: &Path) {
     let mut backend = vendored_build();
     backend
         .cpp(true)
-        .std("c++17")
+        .std("c++20")
         // Required by the vendored tree, not a preference — see the
         // function doc comment above and `cxx/ScintillaCocoaShim.mm`'s
         // ARC section for what it means for the shim's return value.
@@ -666,7 +732,7 @@ fn build_scintilla_win32(scintilla: &Path) {
     let mut build = vendored_build();
     build
         .cpp(true)
-        .std("c++17")
+        .std("c++20")
         .define("STATIC_BUILD", None)
         .define("UNICODE", None)
         .define("_UNICODE", None)
@@ -689,11 +755,113 @@ fn build_scintilla_win32(scintilla: &Path) {
     build.compile("scintilla");
 }
 
+/// Concrete lexers — Phase 4 m6 expanded set. Each `Lex*.cxx` file
+/// contains a global `LexerModule` instance whose constructor
+/// registers it with Lexilla's catalogue; static-linking the file
+/// is therefore sufficient to make `CreateLexer("cpp")` etc.
+/// resolve. To add a language, drop its filename in here AND add
+/// a row to `crates/core/src/lang.rs::LANG_TABLE`. The two lists
+/// must stay in sync — any `LangType` row whose `lexer` is `Some(_)`
+/// refers to a name registered by one of these files.
+///
+/// Cross-reference (one `Lex*.cxx` may register multiple names):
+///
+/// ```text
+///   LexBasic    → vb / freebasic / purebasic / blitzbasic / powerbasic
+///   LexHTML     → hypertext / xml / asp / php
+///   LexHex      → hex / srec / tehex
+///   LexProps    → props (also covers ".ini")
+///   LexLisp     → lisp (also used for Scheme via the same lexer)
+///   LexFortran  → fortran (free form) and f77 (fixed form)
+///   LexCPP      → cpp (also covers C, C#, Java, JS, TS, Obj-C, Go, Swift, RC)
+/// ```
+///
+/// The list grows when a new `LangType` is added; performance impact
+/// is marginal (each lexer adds ~50–150 KB to the static binary
+/// and a single `LexerModule` global construction at startup).
+const LEXERS: [&str; 69] = [
+    "LexAda",
+    "LexAsm",
+    "LexAsn1",
+    "LexAU3",
+    "LexAVS",
+    "LexBaan",
+    "LexBash",
+    "LexBasic",
+    "LexBatch",
+    "LexCOBOL",
+    "LexCPP",
+    "LexCSS",
+    "LexCaml",
+    "LexCmake",
+    "LexCoffeeScript",
+    "LexCrontab",
+    "LexCsound",
+    "LexD",
+    "LexDiff",
+    "LexErlang",
+    "LexErrorList",
+    "LexEScript",
+    "LexForth",
+    "LexFortran",
+    "LexGDScript",
+    "LexGui4Cli",
+    "LexHTML",
+    "LexHaskell",
+    "LexHex",
+    "LexHollywood",
+    "LexInno",
+    "LexJSON",
+    "LexKix",
+    "LexLaTeX",
+    "LexLisp",
+    "LexLua",
+    "LexMMIXAL",
+    // Linked but currently unreferenced from `LANG_TABLE` —
+    // kept on hand for a future Microsoft Transact-SQL menu
+    // entry distinct from the generic SQL one (LexSQL is what
+    // the table uses today). Drop this line if the
+    // specialisation never lands; the flag-the-deletion comment
+    // here makes the intent visible to a cleanup pass.
+    "LexMSSQL",
+    "LexMake",
+    "LexMatlab",
+    "LexNim",
+    "LexNsis",
+    "LexNull",
+    "LexOScript",
+    "LexPS",
+    "LexPascal",
+    "LexPerl",
+    "LexPowerShell",
+    "LexProps",
+    "LexPython",
+    "LexR",
+    "LexRaku",
+    "LexRebol",
+    "LexRegistry",
+    "LexRuby",
+    "LexRust",
+    "LexSAS",
+    "LexSQL",
+    "LexSmalltalk",
+    "LexSpice",
+    "LexTCL",
+    "LexTOML",
+    "LexTeX",
+    "LexTxt2tags",
+    "LexVB",
+    "LexVHDL",
+    "LexVerilog",
+    "LexVisualProlog",
+    "LexYAML",
+];
+
 fn build_lexilla(scintilla: &Path, lexilla: &Path) {
     let mut build = vendored_build();
     build
         .cpp(true)
-        .std("c++17")
+        .std("c++20")
         .define("STATIC_BUILD", None)
         // Lexilla needs Scintilla headers (ILexer.h etc.).
         .include(stage_include(scintilla))
@@ -719,6 +887,7 @@ fn build_lexilla(scintilla: &Path, lexilla: &Path) {
         "LexerBase",
         "LexerModule",
         "LexerSimple",
+        "OptionSet",
         "PropSetSimple",
         "StyleContext",
         "WordList",
@@ -726,105 +895,15 @@ fn build_lexilla(scintilla: &Path, lexilla: &Path) {
         build.file(lexilla.join("lexlib").join(format!("{f}.cxx")));
     }
 
-    // Concrete lexers — Phase 4 m6 expanded set. Each Lex*.cxx file
-    // contains a global `LexerModule` instance whose constructor
-    // registers it with Lexilla's catalogue; static-linking the file
-    // is therefore sufficient to make `CreateLexer("cpp")` etc.
-    // resolve. To add a language, drop its filename in here AND add
-    // a row to `crates/core/src/lang.rs::LANG_TABLE`. The two lists
-    // must stay in sync — any LangType row whose `lexer` is `Some(_)`
-    // refers to a name registered by one of these files.
-    //
-    // Cross-reference (one Lex*.cxx may register multiple names):
-    //   LexBasic    → vb / freebasic / purebasic / blitzbasic / powerbasic
-    //   LexHTML     → hypertext / xml / asp / php
-    //   LexHex      → hex / srec / tehex
-    //   LexProps    → props (also covers ".ini")
-    //   LexLisp     → lisp (also used for Scheme via the same lexer)
-    //   LexFortran  → fortran (free form) and f77 (fixed form)
-    //   LexCPP      → cpp (also covers C, C#, Java, JS, TS, Obj-C, Go, Swift, RC)
-    //
-    // The list grows when a new LangType is added; performance impact
-    // is marginal (each lexer adds ~50–150 KB to the static binary
-    // and a single `LexerModule` global construction at startup).
-    for f in &[
-        "LexAda",
-        "LexAsm",
-        "LexAsn1",
-        "LexAU3",
-        "LexAVS",
-        "LexBaan",
-        "LexBash",
-        "LexBasic",
-        "LexBatch",
-        "LexCOBOL",
-        "LexCPP",
-        "LexCSS",
-        "LexCaml",
-        "LexCmake",
-        "LexCoffeeScript",
-        "LexCrontab",
-        "LexCsound",
-        "LexD",
-        "LexDiff",
-        "LexErlang",
-        "LexErrorList",
-        "LexEScript",
-        "LexForth",
-        "LexFortran",
-        "LexGDScript",
-        "LexGui4Cli",
-        "LexHTML",
-        "LexHaskell",
-        "LexHex",
-        "LexHollywood",
-        "LexInno",
-        "LexJSON",
-        "LexKix",
-        "LexLaTeX",
-        "LexLisp",
-        "LexLua",
-        "LexMMIXAL",
-        // Linked but currently unreferenced from `LANG_TABLE` —
-        // kept on hand for a future Microsoft Transact-SQL menu
-        // entry distinct from the generic SQL one (LexSQL is what
-        // the table uses today). Drop this line if the
-        // specialisation never lands; the flag-the-deletion comment
-        // here makes the intent visible to a cleanup pass.
-        "LexMSSQL",
-        "LexMake",
-        "LexMatlab",
-        "LexNim",
-        "LexNsis",
-        "LexNull",
-        "LexOScript",
-        "LexPS",
-        "LexPascal",
-        "LexPerl",
-        "LexPowerShell",
-        "LexProps",
-        "LexPython",
-        "LexR",
-        "LexRaku",
-        "LexRebol",
-        "LexRegistry",
-        "LexRuby",
-        "LexRust",
-        "LexSAS",
-        "LexSQL",
-        "LexSmalltalk",
-        "LexSpice",
-        "LexTCL",
-        "LexTOML",
-        "LexTeX",
-        "LexTxt2tags",
-        "LexVB",
-        "LexVHDL",
-        "LexVerilog",
-        "LexVisualProlog",
-        "LexYAML",
-    ] {
-        build.file(lexilla.join("lexers").join(format!("{f}.cxx")));
+    let lexers = lexilla.join("lexers");
+    let staged = stage_patched_lexers(lexilla);
+    for f in LEXERS {
+        let folder = if LEXER_PATCHES.iter().any(|patch| patch.lexer == f) {
+            &staged
+        } else {
+            &lexers
+        };
+        build.file(folder.join(format!("{f}.cxx")));
     }
 
     build.compile("lexilla");

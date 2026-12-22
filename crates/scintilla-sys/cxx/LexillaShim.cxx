@@ -11,7 +11,7 @@
 //
 // Maintenance contract.
 //   The forward-declaration block and the AddEachLexer initializer
-//   list MUST stay in sync with the `&[Lex*]` array in
+//   list MUST stay in sync with the `LEXERS` array in
 //   `crates/scintilla-sys/build.rs`. Adding a lexer is a two-step
 //   change: append the file in build.rs AND append `extern const
 //   LexerModule lmXxx;` plus `&lmXxx,` here. Removing a lexer is the
