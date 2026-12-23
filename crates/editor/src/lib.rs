@@ -1611,6 +1611,46 @@ impl EditorHandle {
         );
     }
 
+    /// Have an undo select again what was selected before the edit, and a
+    /// redo put the caret where the edit left it, each at the scroll of
+    /// then, as in Notepad++. The view keeps them for each undo step of
+    /// each document it shows, so they outlast a tab switch, and only the
+    /// view an undo is asked of puts them back (`CORE_PATCHES` in
+    /// `scintilla-sys`' `build.rs`).
+    pub fn keep_selections_with_undo(&self) {
+        use codepp_scintilla_sys as sys;
+        self.send(
+            sys::SCI_SETUNDOSELECTIONHISTORY,
+            sys::SC_UNDO_SELECTION_HISTORY_ENABLED | sys::SC_UNDO_SELECTION_HISTORY_SCROLL,
+            0,
+        );
+    }
+
+    /// Drop what [`Self::keep_selections_with_undo`] kept of the document
+    /// the view shows, so that an undo there puts the caret at the change.
+    /// For the host's own edit of a document it shows only to edit it: the
+    /// view has no selection of the user's in it then, and would keep the
+    /// start of the text for one.
+    pub fn forget_kept_selections(&self) {
+        use codepp_scintilla_sys as sys;
+        let kept = self.send(sys::SCI_GETUNDOSELECTIONHISTORY, 0, 0);
+        // Switching it off is what drops them, for this document alone.
+        self.send(sys::SCI_SETUNDOSELECTIONHISTORY, 0, 0);
+        self.send(sys::SCI_SETUNDOSELECTIONHISTORY, kept.cast_unsigned(), 0);
+    }
+
+    /// Run `edit` on a document the host shows only for that, and
+    /// [`Self::forget_kept_selections`] if it changed the text.
+    pub fn edit_unseen<R>(&self, edit: impl FnOnce() -> R) -> R {
+        let step = || self.send(codepp_scintilla_sys::SCI_GETUNDOCURRENT, 0, 0);
+        let before = step();
+        let out = edit();
+        if step() != before {
+            self.forget_kept_selections();
+        }
+        out
+    }
+
     /// Configure the change-history margin — the thin coloured strip that
     /// shows each line's state against the file on disk, as Notepad++'s
     /// does: changed and not saved, changed and saved, and the two states

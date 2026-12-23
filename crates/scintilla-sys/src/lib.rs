@@ -892,6 +892,20 @@ pub const SC_MULTIPASTE_EACH: usize = 1;
 pub const SCI_AUTOCSETMULTI: u32 = 2636;
 /// Complete at every selection. See [`SCI_AUTOCSETMULTI`].
 pub const SC_MULTIAUTOC_EACH: usize = 1;
+/// `SCI_SETUNDOSELECTIONHISTORY(int options)`: whether this view keeps its
+/// selection, and its top line, with each undo step, for an undo and a
+/// redo to put back: [`SC_UNDO_SELECTION_HISTORY_ENABLED`] and
+/// [`SC_UNDO_SELECTION_HISTORY_SCROLL`], or 0, the default.
+pub const SCI_SETUNDOSELECTIONHISTORY: u32 = 2782;
+/// What [`SCI_SETUNDOSELECTIONHISTORY`] set.
+pub const SCI_GETUNDOSELECTIONHISTORY: u32 = 2783;
+/// The number of undo steps' actions in effect: up with an edit and a
+/// redo, down with an undo.
+pub const SCI_GETUNDOCURRENT: u32 = 2798;
+/// Put the selection back. See [`SCI_SETUNDOSELECTIONHISTORY`].
+pub const SC_UNDO_SELECTION_HISTORY_ENABLED: usize = 1;
+/// Put the scroll back too. See [`SCI_SETUNDOSELECTIONHISTORY`].
+pub const SC_UNDO_SELECTION_HISTORY_SCROLL: usize = 2;
 pub const SCI_GETSCROLLWIDTHTRACKING: u32 = 2517;
 /// Width in pixels of margin `n` (`wparam`), summed across all left
 /// margins to derive the text-area width for the `xOffset` clamp above.

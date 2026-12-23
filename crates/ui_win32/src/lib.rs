@@ -1070,6 +1070,7 @@ fn configure_editor_view(editor: &EditorHandle) {
     // treatment at their respective creation sites.
     editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
     editor.enable_multiple_carets();
+    editor.keep_selections_with_undo();
     editor.enable_change_history();
 
     // Brace-match visual: initialise STYLE_BRACELIGHT (34) and
@@ -4275,7 +4276,8 @@ impl UiPlatform for Win32Ui {
         // `SCI_SETTEXT` only. See the trait docs for why the
         // `SCI_EMPTYUNDOBUFFER` / `SCI_SETSAVEPOINT` pair that
         // `set_buffer_text` adds would be wrong here.
-        self.editor.send(SCI_SETTEXT, 0, bytes.as_ptr() as isize);
+        self.editor
+            .edit_unseen(|| self.editor.send(SCI_SETTEXT, 0, bytes.as_ptr() as isize));
         if prior_doc != 0 {
             self.editor.send(SCI_SETDOCPOINTER, 0, prior_doc);
             self.editor
@@ -4370,7 +4372,7 @@ impl UiPlatform for Win32Ui {
                 .send(codepp_scintilla_sys::SCI_ADDREFDOCUMENT, 0, prior_doc);
         }
         self.editor.send(SCI_SETDOCPOINTER, 0, doc);
-        convert_eols(&self.editor, eol);
+        self.editor.edit_unseen(|| convert_eols(&self.editor, eol));
         if prior_doc != 0 {
             self.editor.send(SCI_SETDOCPOINTER, 0, prior_doc);
             self.editor
@@ -16764,6 +16766,8 @@ unsafe fn apply_fif_in_buffer_replace(
             new_text.as_ptr() as isize,
         );
         state.editor().send(SCI_ENDUNDOACTION, 0, 0);
+        // The swap above cleared the selection, in the tab in front too.
+        state.editor().forget_kept_selections();
 
         files_modified += 1;
         total_replacements += n_replaced;
@@ -38519,57 +38523,356 @@ mod code_page_search_tests {
 
 #[cfg(test)]
 mod undo_view_tests {
-    //! An undo in one view of a document another view shows too, against
-    //! real Scintilla controls. Scintilla 5.7.0 moves the caret and the
-    //! scroll of every view to the change; `scintilla-sys`' `build.rs`
-    //! keeps it to the view that was asked (`CORE_PATCHES`), since a tab
-    //! shown in both of Code++'s views has a place of its own in each.
+    //! What an undo and a redo do to the selection and the scroll, against
+    //! real Scintilla controls: they put back what was selected
+    //! (`EditorHandle::keep_selections_with_undo`), in the view that was
+    //! asked and in no other, since a tab shown in both of Code++'s views
+    //! has a place of its own in each. `scintilla-sys`' `build.rs` corrects
+    //! Scintilla 5.7.0 for the second and for kept selections that outlive
+    //! their undo steps (`CORE_PATCHES`).
 
+    use codepp_editor::EditorHandle;
     use codepp_scintilla_sys::{SCI_GETDOCPOINTER, SCI_GETFIRSTVISIBLELINE, SCI_SETDOCPOINTER};
 
     use super::change_history_tests::sci;
-    use super::view_position_tests::scintilla;
+    use super::view_position_tests::{scintilla, Control};
+
+    fn view(text: &[u8]) -> Control {
+        let control = scintilla(400, 300, text);
+        control.editor.send(sci("SCI_EMPTYUNDOBUFFER"), 0, 0);
+        control.editor.enable_multiple_carets();
+        control.editor.keep_selections_with_undo();
+        control
+    }
+
+    fn doc(view: &EditorHandle) -> isize {
+        view.send(SCI_GETDOCPOINTER, 0, 0)
+    }
+
+    fn show(view: &EditorHandle, doc: isize) {
+        view.send(SCI_SETDOCPOINTER, 0, doc);
+    }
+
+    fn select(view: &EditorHandle, anchor: usize, caret: isize) {
+        view.send(sci("SCI_SETSEL"), anchor, caret);
+    }
+
+    /// Replace the selection: two actions to Scintilla, undone as one.
+    fn replace(view: &EditorHandle, with: &std::ffi::CStr) {
+        view.send(sci("SCI_REPLACESEL"), 0, with.as_ptr() as isize);
+    }
+
+    /// Delete the selection: one action, so that the next one's number is
+    /// the next.
+    fn delete(view: &EditorHandle, anchor: usize, caret: isize) {
+        select(view, anchor, caret);
+        view.send(sci("SCI_CLEAR"), 0, 0);
+    }
+
+    fn undo(view: &EditorHandle) {
+        view.send(sci("SCI_UNDO"), 0, 0);
+    }
+
+    fn redo(view: &EditorHandle) {
+        view.send(sci("SCI_REDO"), 0, 0);
+    }
+
+    fn length(view: &EditorHandle) -> isize {
+        view.send(sci("SCI_GETLENGTH"), 0, 0)
+    }
+
+    /// Anchor and caret of each selection.
+    fn selections(view: &EditorHandle) -> Vec<(isize, isize)> {
+        let count = usize::try_from(view.send(sci("SCI_GETSELECTIONS"), 0, 0)).unwrap();
+        (0..count)
+            .map(|n| {
+                (
+                    view.send(sci("SCI_GETSELECTIONNANCHOR"), n, 0),
+                    view.send(sci("SCI_GETSELECTIONNCARET"), n, 0),
+                )
+            })
+            .collect()
+    }
+
+    fn top(view: &EditorHandle) -> isize {
+        view.send(SCI_GETFIRSTVISIBLELINE, 0, 0)
+    }
+
+    #[test]
+    fn an_undo_selects_again_what_was_selected_and_a_redo_puts_the_caret_back() {
+        let one = view("a line of text\n".repeat(400).as_bytes());
+        let one = &one.editor;
+        select(one, 4500, 4510);
+        let before = top(one);
+        assert!(before > 100);
+        replace(one, c"X");
+        select(one, 0, 0);
+        assert_eq!(top(one), 0);
+
+        undo(one);
+        assert_eq!((selections(one), top(one)), (vec![(4500, 4510)], before));
+        select(one, 0, 0);
+        redo(one);
+        assert_eq!((selections(one), top(one)), (vec![(4501, 4501)], before));
+    }
+
+    #[test]
+    fn an_undo_brings_every_caret_and_a_rectangle_back() {
+        let one = view(b"abcdef\nabcdef\nabcdef\n");
+        let one = &one.editor;
+        one.send(sci("SCI_SETSELECTION"), 2, 1);
+        one.send(sci("SCI_ADDSELECTION"), 9, 8);
+        let carets = selections(one);
+        assert_eq!(carets.len(), 2);
+        one.send(sci("SCI_CLEAR"), 0, 0);
+        assert_eq!(length(one), 19);
+        select(one, 0, 0);
+        undo(one);
+        assert_eq!((selections(one), length(one)), (carets, 21));
+
+        one.send(sci("SCI_SETRECTANGULARSELECTIONANCHOR"), 1, 0);
+        one.send(sci("SCI_SETRECTANGULARSELECTIONCARET"), 17, 0);
+        let rectangle = selections(one);
+        assert_eq!(rectangle.len(), 3);
+        one.send(sci("SCI_CLEAR"), 0, 0);
+        select(one, 0, 0);
+        undo(one);
+        assert_eq!((selections(one), length(one)), (rectangle, 21));
+        assert_eq!(one.send(sci("SCI_SELECTIONISRECTANGLE"), 0, 0), 1);
+    }
 
     #[test]
     fn an_undo_moves_the_view_it_was_asked_of_and_no_other() {
         let text = "a line of text\n".repeat(400);
-        let one = scintilla(400, 300, text.as_bytes());
-        let two = scintilla(400, 300, b"");
-        let doc = one.editor.send(SCI_GETDOCPOINTER, 0, 0);
-        two.editor.send(SCI_SETDOCPOINTER, 0, doc);
-
-        let place = |view: &codepp_editor::EditorHandle| {
-            [
-                view.send(sci("SCI_GETANCHOR"), 0, 0),
-                view.send(sci("SCI_GETCURRENTPOS"), 0, 0),
-                view.send(SCI_GETFIRSTVISIBLELINE, 0, 0),
-            ]
-        };
-        let edit = "new ";
-        one.editor
-            .send(sci("SCI_INSERTTEXT"), 0, c"new ".as_ptr() as isize);
-        for message in ["SCI_UNDO", "SCI_REDO"] {
-            // Away from the change in both, with some text selected.
-            for view in [&one.editor, &two.editor] {
-                view.send(sci("SCI_SETSEL"), 4500, 4510);
+        // A plugin can switch the kept selections off.
+        for kept in [true, false] {
+            let (one, two) = (view(text.as_bytes()), view(b""));
+            if !kept {
+                for view in [&one.editor, &two.editor] {
+                    view.send(sci("SCI_SETUNDOSELECTIONHISTORY"), 0, 0);
+                }
             }
-            let before = place(&two.editor);
-            assert!(before[2] > 100, "scrolled well down: {before:?}");
-            one.editor.send(sci(message), 0, 0);
-            let moved = if message == "SCI_UNDO" {
-                -(edit.len() as isize)
-            } else {
-                edit.len() as isize
-            };
-            assert_eq!(
-                place(&two.editor),
-                [before[0] + moved, before[1] + moved, before[2]],
-                "{message} moved the other view"
-            );
-            let [anchor, caret, top] = place(&one.editor);
-            assert_eq!(anchor, caret, "{message}");
-            assert!(caret <= edit.len() as isize && top == 0, "{message}");
+            let (one, two) = (&one.editor, &two.editor);
+            show(two, doc(one));
+            select(two, 0, 6);
+            one.send(sci("SCI_INSERTTEXT"), 0, c"new ".as_ptr() as isize);
+            for (step, moved) in [(undo as fn(&EditorHandle), -4), (redo, 4)] {
+                // Away from the change in both, with some text selected.
+                for view in [one, two] {
+                    select(view, 4500, 4510);
+                }
+                let before = top(two);
+                assert!(before > 100, "scrolled well down");
+                step(one);
+                assert_eq!(
+                    (selections(two), top(two)),
+                    (vec![(4500 + moved, 4510 + moved)], before),
+                    "moved the other view, kept: {kept}, {moved}"
+                );
+                let caret = selections(one)[0];
+                assert!(caret.0 == caret.1 && caret.1 <= 4, "{caret:?}, {kept}");
+                assert_eq!(top(one), 0);
+            }
         }
+    }
+
+    #[test]
+    fn a_redo_of_typing_goes_to_it_wherever_the_caret_was_since() {
+        use windows::Win32::Foundation::WPARAM;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CHAR};
+
+        let control = view("a line of text\n".repeat(400).as_bytes());
+        let one = &control.editor;
+        select(one, 3, 3);
+        // SAFETY: the control, on this thread.
+        unsafe {
+            SendMessageW(
+                control.hwnd(),
+                WM_CHAR,
+                Some(WPARAM(usize::from(b'x'))),
+                None,
+            )
+        };
+        select(one, 4500, 4510);
+        undo(one);
+        assert_eq!((selections(one), top(one)), (vec![(3, 3)], 0));
+        select(one, 4500, 4510);
+        redo(one);
+        assert_eq!((selections(one), top(one)), (vec![(4, 4)], 0));
+    }
+
+    #[test]
+    fn a_selection_outlasts_a_tab_switch() {
+        let one = view(b"one two three");
+        let one = &one.editor;
+        select(one, 4, 7);
+        replace(one, c"2");
+        let shown = doc(one);
+        one.send(sci("SCI_ADDREFDOCUMENT"), 0, shown);
+        show(one, 0);
+        show(one, shown);
+        one.send(sci("SCI_RELEASEDOCUMENT"), 0, shown);
+        undo(one);
+        assert_eq!(selections(one), [(4, 7)]);
+    }
+
+    #[test]
+    fn a_new_edit_after_an_undo_leaves_the_steps_before_it_their_selections() {
+        let one = view(b"one two three four");
+        let one = &one.editor;
+        delete(one, 0, 3);
+        delete(one, 5, 10);
+        undo(one);
+        delete(one, 11, 15);
+        undo(one);
+        assert_eq!(selections(one), [(11, 15)]);
+        undo(one);
+        assert_eq!(selections(one), [(0, 3)]);
+    }
+
+    /// Two views of one text, the second having come to it after the first
+    /// two of three edits, so that it has a selection for the last alone.
+    fn second_view_with_the_last_edit_only() -> (Control, Control) {
+        let (one, two) = (view(b"0123456789abcdefghij"), view(b""));
+        let shown = doc(&one.editor);
+        for at in [0, 5, 10] {
+            if at == 10 {
+                show(&two.editor, shown);
+                select(&two.editor, 12, 18);
+            }
+            delete(&one.editor, at, at.cast_signed() + 1);
+        }
+        show(&two.editor, 0);
+        (one, two)
+    }
+
+    #[test]
+    fn a_step_given_up_by_an_edit_the_view_did_not_see_takes_its_selection_along() {
+        let (one, two) = second_view_with_the_last_edit_only();
+        let (one, two) = (&one.editor, &two.editor);
+        for _ in 0..3 {
+            undo(one);
+        }
+        // Three other edits in place of those.
+        for _ in 0..3 {
+            delete(one, 0, 6);
+        }
+        assert_eq!(length(one), 2);
+        show(two, doc(one));
+        undo(two);
+        assert_eq!((length(two), selections(two)), (8, vec![(6, 6)]));
+    }
+
+    #[test]
+    fn a_reload_takes_the_kept_selections_along() {
+        let (one, two) = second_view_with_the_last_edit_only();
+        let (one, two) = (&one.editor, &two.editor);
+        one.set_loaded_text("abcd");
+        for _ in 0..3 {
+            one.send(sci("SCI_INSERTTEXT"), 0, c"x".as_ptr() as isize);
+        }
+        show(two, doc(one));
+        undo(two);
+        assert_eq!((length(two), selections(two)), (6, vec![(0, 0)]));
+    }
+
+    #[test]
+    fn what_is_put_back_lies_inside_the_text_and_not_inside_a_character() {
+        // The text changes with no undo step to show for it, as a plugin
+        // can have it, so the kept selection is of another text.
+        for (selected, then, put_back) in [((8, 10), "012", (3, 3)), ((3, 4), "a€€", (1, 4))] {
+            let one = view(b"0123456789");
+            let one = &one.editor;
+            select(one, selected.0, selected.1);
+            one.send(sci("SCI_INSERTTEXT"), 0, c"x".as_ptr() as isize);
+            one.send(sci("SCI_SETUNDOCOLLECTION"), 0, 0);
+            one.send(sci("SCI_DELETERANGE"), 1, 10);
+            one.send(sci("SCI_APPENDTEXT"), then.len(), then.as_ptr() as isize);
+            one.send(sci("SCI_SETUNDOCOLLECTION"), 1, 0);
+            undo(one);
+            assert_eq!(length(one), then.len().cast_signed());
+            assert_eq!(selections(one), [put_back], "in {then}");
+        }
+    }
+
+    #[test]
+    fn a_refused_undo_or_redo_leaves_the_selection() {
+        let one = view(b"one two three");
+        let one = &one.editor;
+        delete(one, 0, 3);
+        delete(one, 5, 9);
+        undo(one);
+        select(one, 2, 4);
+        one.send(sci("SCI_SETREADONLY"), 1, 0);
+        for step in [undo as fn(&EditorHandle), redo] {
+            step(one);
+            assert_eq!((selections(one), length(one)), (vec![(2, 4)], 10));
+        }
+        one.send(sci("SCI_SETREADONLY"), 0, 0);
+        undo(one);
+        assert_eq!(selections(one), [(0, 3)]);
+    }
+
+    /// The host shows another tab's document only to edit it, and has no
+    /// selection there: an undo of that goes to the change, and the tab in
+    /// front keeps what it has.
+    #[test]
+    fn an_undo_of_an_edit_the_host_made_behind_the_front_goes_to_the_change() {
+        use super::UiPlatform as _;
+
+        let one = view(b"front text");
+        let one = &one.editor;
+        delete(one, 2, 5);
+        let front = doc(one);
+        let behind = view(b"first\nsecond\n");
+        let edited = doc(&behind.editor);
+        let mut ui = super::plugin_scintilla_tests::ui_over(*one, None);
+
+        // A conversion that changes nothing forgets nothing.
+        one.send(sci("SCI_ADDREFDOCUMENT"), 0, front);
+        show(one, edited);
+        delete(one, 1, 3);
+        show(one, front);
+        assert!(ui.convert_doc_eols(edited, codepp_core::eol::Eol::Lf));
+        show(one, edited);
+        undo(one);
+        assert_eq!(selections(one), [(1, 3)]);
+        show(one, front);
+        one.send(sci("SCI_RELEASEDOCUMENT"), 0, front);
+
+        for convert in [true, false] {
+            if convert {
+                assert!(ui.convert_doc_eols(edited, codepp_core::eol::Eol::CrLf));
+            } else {
+                assert!(ui.replace_doc_text(edited, "other"));
+            }
+            one.send(sci("SCI_ADDREFDOCUMENT"), 0, front);
+            show(one, edited);
+            undo(one);
+            assert_eq!(length(one), 13, "undone");
+            let [(anchor, caret)] = selections(one)[..] else {
+                panic!("one selection")
+            };
+            assert!(anchor == caret && caret > 0, "at the start: {caret}");
+            show(one, front);
+            one.send(sci("SCI_RELEASEDOCUMENT"), 0, front);
+        }
+        undo(one);
+        assert_eq!(selections(one), [(2, 5)]);
+    }
+
+    #[test]
+    fn a_replace_in_files_forgets_the_selections_it_cleared() {
+        use super::plugin_reentry_guards::{code_without_strings, production_src};
+
+        let src = code_without_strings(production_src());
+        let replaced = src
+            .find("            SCI_REPLACETARGET,\n")
+            .expect("the loop over open buffers no longer replaces");
+        let next = &src[replaced..];
+        let forgets = next.find("state.editor().forget_kept_selections();");
+        let counted = next.find("files_modified += 1;");
+        assert!(forgets.is_some() && forgets < counted);
     }
 }
 
@@ -39346,7 +39649,7 @@ mod plugin_scintilla_tests {
 
     /// The UI over `editor` and `second_view`, with none of the window's
     /// chrome: for the methods that act on the editor alone.
-    fn ui_over(editor: EditorHandle, second_view: Option<EditorHandle>) -> Win32Ui {
+    pub(super) fn ui_over(editor: EditorHandle, second_view: Option<EditorHandle>) -> Win32Ui {
         Win32Ui {
             status_hwnd: HWND::default(),
             strips: [HWND::default(); 2],

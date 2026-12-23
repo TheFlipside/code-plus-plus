@@ -397,7 +397,7 @@ fn stage_patched_editor(scintilla: &Path) -> PathBuf {
 }
 
 /// The core sources [`stage_patched_editor`] stages, without `.cxx`.
-const STAGED_CORE_SOURCES: [&str; 3] = ["Editor", "EditView", "DBCS"];
+const STAGED_CORE_SOURCES: [&str; 4] = ["Editor", "EditModel", "EditView", "DBCS"];
 
 /// A vendored source file's text, with LF line ends.
 fn read_source(path: &Path) -> String {
@@ -454,15 +454,32 @@ impl SourcePatch {
 }
 
 /// What [`stage_patched_editor`] changes beside the functions it
-/// replaces: three things Scintilla came to do between 5.5.2 and 5.7.0.
+/// replaces. The first, third and fourth are things Scintilla came to do
+/// between 5.5.2 and 5.7.0.
 ///
 /// * An undo or a redo put the caret at the change, and scrolled to it,
 ///   in the view that was asked for it. It came to do so in every view of
 ///   the document, so that an undo in one view of a tab shown in two took
-///   the other's selection and place. The first three put that back, but
-///   for a view that keeps its selections with the undo history
-///   (`SCI_SETUNDOSELECTIONHISTORY`), which Code++ does not ask for: there
-///   it is as upstream has it.
+///   the other's selection and place. The first three keep it to the view
+///   that was asked, whether or not it keeps its selections with the undo
+///   history, and leave it alone where nothing was undone, as in a
+///   read-only document.
+/// * Code++ has a view keep them (`SCI_SETUNDOSELECTIONHISTORY`), so that
+///   an undo selects again what was selected. What was kept was not
+///   dropped with the undo steps it belonged to: not when the history was
+///   emptied, as a reload does, and not always when an edit abandoned the
+///   steps that could be redone, while the selection of the last step
+///   still there was dropped. An undo could so put back a selection of
+///   another text, past the end of this one too, which nothing checked.
+///   And what a redo puts back was taken after the edit only for some: a
+///   character typed, or `SCI_INSERTTEXT`, had it taken at some later
+///   message, with the caret wherever the user had moved it by then.
+///   The next five drop what goes and no more, keep what is put back
+///   inside the text and out of characters, and take what a redo puts back
+///   in the message that made the edit or not at all; the caret then goes
+///   to the end of the change. They also have the host told that the
+///   selection changed, and GTK given it as the primary one, as for any
+///   other change of it.
 /// * A line of more than 2000 bytes is measured with the widths of the
 ///   control characters' representations, read without a look whether each
 ///   has one. A plugin may have cleared or emptied one
@@ -474,28 +491,84 @@ impl SourcePatch {
 ///   search in a second code page left the first document's pointer at
 ///   freed memory. A `std::deque` moves nothing. Code++ keeps its documents
 ///   in UTF-8; a plugin can set another code page.
-const CORE_PATCHES: [SourcePatch; 6] = [
+const CORE_PATCHES: [SourcePatch; 11] = [
     SourcePatch {
         file: "Editor",
         upstream: "\t\tpdoc->Undo();\n",
-        ours: "\t\tconst Sci::Position newPos = pdoc->Undo();\n\
-               \t\tif (!FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled))\n\
+        ours: "\t\tconst int stepBefore = pdoc->UndoCurrent();\n\
+               \t\tconst Sci::Position newPos = pdoc->Undo();\n\
+               \t\tif (pdoc->UndoCurrent() != stepBefore)\n\
                \t\t\tRestoreSelection(newPos, UndoRedo::undo); // Code++: this view only, see build.rs\n",
     },
     SourcePatch {
         file: "Editor",
         upstream: "\t\tpdoc->Redo();\n",
-        ours: "\t\tconst Sci::Position newPos = pdoc->Redo();\n\
-               \t\tif (!FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled))\n\
+        ours: "\t\tconst int stepBefore = pdoc->UndoCurrent();\n\
+               \t\tconst Sci::Position newPos = pdoc->Redo();\n\
+               \t\tif (pdoc->UndoCurrent() != stepBefore)\n\
                \t\t\tRestoreSelection(newPos, UndoRedo::redo); // Code++: this view only, see build.rs\n",
     },
     SourcePatch {
         file: "Editor",
         upstream: "\tif (FlagSet(mh.modificationType, ModificationFlags::Undo | ModificationFlags::Redo)\n\
-                   \t\t&& FlagSet(mh.modificationType, ModificationFlags::LastStepInUndoRedo)\n",
-        ours: "\tif (FlagSet(mh.modificationType, ModificationFlags::Undo | ModificationFlags::Redo)\n\
-               \t\t&& FlagSet(undoSelectionHistoryOption, UndoSelectionHistoryOption::Enabled) // Code++\n\
-               \t\t&& FlagSet(mh.modificationType, ModificationFlags::LastStepInUndoRedo)\n",
+                   \t\t&& FlagSet(mh.modificationType, ModificationFlags::LastStepInUndoRedo)\n\
+                   \t\t&& !pdoc->TentativeActive()) {\n\
+                   \t\t// Update selection and scroll\n\
+                   \t\tRestoreSelection(mh.newPos,\n\
+                   \t\t\tFlagSet(mh.modificationType, ModificationFlags::Undo) ? UndoRedo::undo : UndoRedo::redo);\n\
+                   \t}\n",
+        ours: "\t// Code++: Undo and Redo restore the selection, see build.rs\n",
+    },
+    SourcePatch {
+        file: "Editor",
+        upstream: "\t\t\tsel = Selection(selAndLine.selection);\n",
+        ours: "\t\t\tsel = Selection(selAndLine.selection);\n\
+               \t\t\t// Code++: inside the text and out of characters, see build.rs\n\
+               \t\t\tconst auto inText = [this](SelectionPosition sp) {\n\
+               \t\t\t\tsp = ClampPositionIntoDocument(sp);\n\
+               \t\t\t\tconst Sci::Position pos = pdoc->MovePositionOutsideChar(sp.Position(), -1, true);\n\
+               \t\t\t\tif (pos != sp.Position())\n\
+               \t\t\t\t\tsp.SetPosition(pos);\n\
+               \t\t\t\treturn sp;\n\
+               \t\t\t};\n\
+               \t\t\tfor (size_t r = 0; r < sel.Count(); r++) {\n\
+               \t\t\t\tSelectionRange &range = sel.Range(r);\n\
+               \t\t\t\trange = SelectionRange(inText(range.caret), inText(range.anchor));\n\
+               \t\t\t}\n\
+               \t\t\tif (sel.IsRectangular()) {\n\
+               \t\t\t\tSelectionRange &range = sel.Rectangular();\n\
+               \t\t\t\trange = SelectionRange(inText(range.caret), inText(range.anchor));\n\
+               \t\t\t}\n",
+    },
+    SourcePatch {
+        file: "Editor",
+        upstream: "\t\t\tnewPos = -1; // Used selection from stack so don't use position returned from undo/redo.\n",
+        ours: "\t\t\tnewPos = -1; // Used selection from stack so don't use position returned from undo/redo.\n\
+               \t\t\tClaimSelection(); // Code++: see build.rs\n\
+               \t\t\tContainerNeedsUpdate(Update::Selection);\n",
+    },
+    SourcePatch {
+        file: "Editor",
+        upstream: "\t\tpdoc->DeleteUndoHistory();\n",
+        ours: "\t\tpdoc->DeleteUndoHistory();\n\
+               \t\tpdoc->TruncateUndoComments(-1); // Code++: see build.rs\n",
+    },
+    SourcePatch {
+        file: "Editor",
+        upstream: "sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {\n",
+        ours: "sptr_t Editor::WndProc(Message iMessage, uptr_t wParam, sptr_t lParam) {\n\
+               \tif (pdoc->UndoSequenceDepth() == 0)\n\
+               \t\tneedRedoRemembered = false; // Code++: too late for it, see build.rs\n",
+    },
+    SourcePatch {
+        file: "EditModel",
+        upstream: "\tconst SelectionStack::const_iterator itUndo = historyForUndo.stack.find(index);\n\
+                   \thistoryForUndo.stack.erase(itUndo, historyForUndo.stack.end());\n\
+                   \tconst SelectionStack::const_iterator itRedo = historyForRedo.stack.find(index);\n\
+                   \thistoryForRedo.stack.erase(itRedo, historyForRedo.stack.end());\n",
+        ours: "\t// Code++: the steps after index go and index itself stays, see build.rs\n\
+               \thistoryForUndo.stack.erase(historyForUndo.stack.upper_bound(index), historyForUndo.stack.end());\n\
+               \thistoryForRedo.stack.erase(historyForRedo.stack.upper_bound(index), historyForRedo.stack.end());\n",
     },
     SourcePatch {
         file: "EditView",

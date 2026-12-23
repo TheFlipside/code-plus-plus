@@ -79,7 +79,8 @@ impl GtkUi {
                 .send(codepp_scintilla_sys::SCI_ADDREFDOCUMENT, 0, prior);
         }
         self.editor.send(SCI_SETDOCPOINTER, 0, doc);
-        let out = f(self);
+        let editor = self.editor;
+        let out = editor.edit_unseen(|| f(self));
         if prior != 0 {
             self.editor.send(SCI_SETDOCPOINTER, 0, prior);
             self.editor
@@ -146,6 +147,7 @@ fn apply_predefined_styles(editor: &EditorHandle, palette: &codepp_editor::theme
     // per-document enablement happens in `activate_tab`.
     editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
     editor.enable_multiple_carets();
+    editor.keep_selections_with_undo();
     codepp_editor::theme::apply_brace_styles(editor, palette);
     codepp_editor::theme::apply_indent_guide_style(editor, palette);
     // The caret and the selection: the dark palette's own, or Scintilla's
@@ -1519,6 +1521,11 @@ mod swap_guard {
         assert!(
             held < away && away < back && back < let_go,
             "hold the document before swapping away, let go after swapping back"
+        );
+        let edited = at("editor.edit_unseen(|| f(self))");
+        assert!(
+            away < edited && edited < back,
+            "an edit made behind the front keeps the start of the text as its selection"
         );
     }
 }

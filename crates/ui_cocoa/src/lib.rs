@@ -5794,6 +5794,11 @@ mod source_invariants {
             held < away && away < back && back < let_go,
             "hold the document before swapping away, let go after swapping back"
         );
+        let edited = at("editor.edit_unseen(|| f(self))");
+        assert!(
+            away < edited && edited < back,
+            "an edit made behind the front keeps the start of the text as its selection"
+        );
     }
 
     /// File → Reload reads the tab before its question, asks under a

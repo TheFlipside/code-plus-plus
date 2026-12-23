@@ -218,7 +218,8 @@ impl CocoaUi {
                 .send(codepp_scintilla_sys::SCI_ADDREFDOCUMENT, 0, prior);
         }
         self.editor.send(SCI_SETDOCPOINTER, 0, doc);
-        let out = f(self);
+        let editor = self.editor;
+        let out = editor.edit_unseen(|| f(self));
         if prior != 0 {
             self.editor.send(SCI_SETDOCPOINTER, 0, prior);
             self.editor
@@ -286,6 +287,7 @@ pub(crate) fn apply_predefined_styles(
     // being missing: same feature, different appearance, on macOS only.
     editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
     editor.enable_multiple_carets();
+    editor.keep_selections_with_undo();
     // Both were likewise missing here while present on the other two
     // backends, so brace matching and indent guides rendered with
     // Scintilla's defaults instead of Code++'s palette.
