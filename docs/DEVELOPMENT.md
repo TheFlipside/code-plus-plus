@@ -836,8 +836,21 @@ was written against, up to 5.4.9, and are not updated at a bump: go by the
 names of the lexer's word lists and styles. R, YAML, diff and props were
 restructured in 5.5 and 5.6.
 
-The Scintilla submodule's address changed in December 2026. In a clone made
-before that, run `git submodule sync` once after pulling.
+**After pulling a bump**, update the submodules too: `git pull` leaves them
+where they were, and the build then stops at one of the checks above, though
+upstream changed nothing.
+
+```sh
+git submodule sync
+git submodule update --init --recursive
+```
+
+The first line is needed once only, in a clone made before the Scintilla
+submodule's address changed in December 2026. `git config submodule.recurse true`
+makes `git pull` do the second by itself from then on. It covers other commands
+too, `checkout` and `reset` among them: leave it off in a clone where you bump a
+submodule, or a branch switch or `git reset --hard` can move the submodule off
+the release you are trying.
 
 ### Check the documentation
 

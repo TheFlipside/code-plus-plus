@@ -271,7 +271,7 @@ fn stage_include(scintilla: &Path) -> PathBuf {
             assert!(
                 header.matches(upstream).count() == 1,
                 "vendored include/{} no longer holds `{upstream}`.\n\
-                 Code++ widens the type as Notepad++ does; see stage_include in this file.",
+                 Code++ widens the type as Notepad++ does; see stage_include in this file.\n{AFTER_A_PULL}",
                 name.display()
             );
             std::fs::write(to, header.replace(upstream, ours)).expect("stage a header");
@@ -286,6 +286,13 @@ fn stage_include(scintilla: &Path) -> PathBuf {
     );
     staged
 }
+
+/// Ends the message of each check on the vendored source. `git pull` leaves
+/// a submodule where it was, so the likeliest reason for one to fail is a
+/// checkout older than the pin, and not a change upstream.
+const AFTER_A_PULL: &str = "\n\
+    If you have just pulled and not moved the submodules yourself, they are out of date:\n\
+    run `git submodule sync` and `git submodule update --init --recursive`, then build again.";
 
 /// A function of the vendored `src/Editor.cxx` that Code++ replaces.
 struct EditorReplacement {
@@ -350,7 +357,7 @@ fn stage_patched_editor(scintilla: &Path) -> PathBuf {
         assert!(
             text.matches(head).count() == 1,
             "vendored src/Editor.cxx no longer defines this function as expected:\n{head}\
-             Code++ replaces it with {file}; see stage_patched_editor in this file."
+             Code++ replaces it with {file}; see stage_patched_editor in this file.\n{AFTER_A_PULL}"
         );
         let start = text.find(head).expect("counted above");
         let end = start
@@ -363,7 +370,7 @@ fn stage_patched_editor(scintilla: &Path) -> PathBuf {
             actual == expected,
             "a vendored Editor.cxx function has changed (fingerprint {actual:#x}, expected {expected:#x}):\n{head}\
              Code++ replaces it with {file}, whose header says why. Diff upstream's new\n\
-             function against the old, port any change, then update its fingerprint here."
+             function against the old, port any change, then update its fingerprint here.\n{AFTER_A_PULL}"
         );
         let replacement = std::fs::read_to_string(file)
             .unwrap_or_else(|e| panic!("read {file}: {e}"))
@@ -440,7 +447,7 @@ impl SourcePatch {
             text.matches(upstream).count() == 1,
             "vendored {file}.cxx no longer holds this text exactly once:\n{upstream}\
              Code++ changes it; see the SourcePatch for {file} in this file. Drop the\n\
-             change if upstream makes it needless now, and port it otherwise."
+             change if upstream makes it needless now, and port it otherwise.\n{AFTER_A_PULL}"
         );
         text.replace(upstream, ours)
     }
@@ -733,7 +740,7 @@ fn stage_cocoa_sources(scintilla: &Path) -> PathBuf {
         "vendored cocoa/{replaced} has changed (fingerprint {actual:#x}, expected {expected:#x}).\n\
          Code++ replaces this file with cxx/{replaced} to cache CTLine objects — see\n\
          DESIGN.md §8. Diff upstream's new version against ours, port any change, then\n\
-         update VENDORED_QUARTZ_TEXT_LAYOUT_FINGERPRINT in this file."
+         update VENDORED_QUARTZ_TEXT_LAYOUT_FINGERPRINT in this file.\n{AFTER_A_PULL}"
     );
 
     for entry in std::fs::read_dir(&cocoa).expect("read the vendored cocoa directory") {
