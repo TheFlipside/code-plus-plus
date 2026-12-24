@@ -386,6 +386,24 @@ EOF
       [ -f "$lib" ] || fail "no plugin library at $lib"
       install -m 644 "$lib" "$app/Contents/MacOS/lib$plugin.dylib"
     done
+
+    # Stripped here, by Apple's tool, and not by rustc: before Rust 1.98
+    # its stripper can leave the string table off an 8-byte boundary, and
+    # macOS 27 does not load such a file (rust-lang/rust#157750). A
+    # plugin keeps its exported symbols (`-x`) and loses its debugging ones
+    # (`-S`). Before signing, since it
+    # changes the files. The check holds for a build that rustc stripped
+    # after all, which stripping again need not repair.
+    /usr/bin/strip "$app/Contents/MacOS/codepp"
+    /usr/bin/strip -S -x "$app"/Contents/MacOS/*.dylib
+    for file in "$app/Contents/MacOS/codepp" "$app"/Contents/MacOS/*.dylib; do
+      offset=$(otool -l "$file" | awk '$1 == "stroff" { print $2 }')
+      case "$offset" in
+        "" | *[!0-9]*) fail "cannot read where the string table of $file starts (got '$offset')" ;;
+      esac
+      [ $((offset % 8)) -eq 0 ] ||
+        fail "the string table of $file starts at $offset, which is no multiple of 8: macOS 27 would not load it"
+    done
     install -m 644 "$icon" "$app/Contents/Resources/codepp.icns"
     copy_licences "$app/Contents/Resources"
     if [ -n "$sparkle" ]; then

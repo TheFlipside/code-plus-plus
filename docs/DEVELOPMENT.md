@@ -317,6 +317,10 @@ backend (`vendor/scintilla/cocoa/*.mm`) as Objective-C++, so the first
 build takes 1–3 minutes longer than it used to — it previously skipped
 the native build entirely and produced an empty rlib.
 
+On macOS 27, set `CARGO_PROFILE_RELEASE_STRIP=none` for any release
+build you run yourself: before Rust 1.98, what rustc strips may not load
+there (DESIGN.md §9.1). Debug builds are not stripped.
+
 ### 4.5 Verify
 
 ```sh
@@ -590,6 +594,7 @@ the key, and builds a bundle without an updater otherwise:
 
 ```sh
 export CODEPP_RELEASE_VERSION=0.1.0
+export CARGO_PROFILE_RELEASE_STRIP=none   # the packaging strips (DESIGN.md §9.1)
 cargo build --release --locked --target aarch64-apple-darwin -p codepp-app -p codepp-cppmimetools -p codepp-cppconverter -p codepp-cppexport
 echo stand-in > notices.md
 CODEPP_UPDATE_FEED_URL=http://127.0.0.1:8765/tux/code-plus-plus/raw/branch/appcast/macos-arm64.xml \
@@ -1120,7 +1125,7 @@ bash .forgejo/scripts/package-unix.sh x86_64-unknown-linux-gnu linux-amd64 notic
 apt-get -s install ./dist-local/codepp-linux-amd64-0.1.0-dev.local.deb   # what installing it would do, without root
 ```
 
-macOS is the same script with `aarch64-apple-darwin macos-arm64` (or `x86_64-apple-darwin macos-x64`), and writes the zip and the `.dmg`.
+macOS is the same script with `aarch64-apple-darwin macos-arm64` (or `x86_64-apple-darwin macos-x64`), and writes the zip and the `.dmg`. Build with `CARGO_PROFILE_RELEASE_STRIP=none` there: the script strips the files itself (DESIGN.md §9.1).
 
 ### Run a single phase's demo
 

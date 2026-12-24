@@ -145,6 +145,15 @@ strip = "symbols"
 # plugin dispatcher's handle-identity trust anchor) under
 # `cfg(debug_assertions)`, so enabling them here would ship it.
 
+# Procedural macros and build scripts, which run in the build and are not
+# shipped, are not stripped. Rust before 1.98 can leave a stripped macOS
+# library's string table off an 8-byte boundary (rust-lang/rust#157750),
+# and macOS 27 then refuses to load one built for macOS 12 or later: the
+# macro's crate "can't be found". What is shipped for macOS is stripped by
+# the packaging for the same reason (`.forgejo/scripts/package-unix.sh`).
+[profile.release.build-override]
+strip = false
+
 [profile.dev]
 # Faster incremental builds during development; release profile carries the perf budget.
 opt-level = 0

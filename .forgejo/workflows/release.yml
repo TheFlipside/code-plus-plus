@@ -293,6 +293,9 @@ jobs:
       - name: cargo build
         env:
           CODEPP_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          # Not stripped by rustc, whose stripper can write a file that
+          # macOS 27 does not load (Cargo.toml). The packaging strips.
+          CARGO_PROFILE_RELEASE_STRIP: none
         run: cargo build --release --locked --target ${{ matrix.target }} -p codepp-app -p codepp-cppmimetools -p codepp-cppconverter -p codepp-cppexport
 
       # The zip and the .dmg. With a feed in its environment the script
