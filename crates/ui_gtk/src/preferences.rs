@@ -1,12 +1,14 @@
 //! Settings → Preferences… dialog for the GTK backend.
 //!
 //! Mirrors the Win32 `preferences` module, layout included: a category
-//! list on the left and the selected category's page on the right. Four
+//! list on the left and the selected category's page on the right. Five
 //! categories today, in the Win32 list's order and with its names —
 //! **Margins/Border/Edge** ([`codepp_core::preferences::EdgeConfig`]), the
 //! "Vertical Edge Settings": the columns the editor marks, and
 //! "Background mode"; **Recent Files History**
 //! ([`codepp_core::preferences::RecentFilesHistoryConfig`]),
+//! **Highlighting** ([`codepp_core::preferences::HighlightingConfig`]), laid
+//! out as Notepad++'s page is,
 //! **Security** ([`codepp_core::preferences::SecurityConfig`]), the guard
 //! on plugin panels' startup commands, and **MISC.**
 //! ([`codepp_core::preferences::MiscConfig`]), the "Auto-updater"
@@ -31,10 +33,12 @@
 //! including the negative-sense "Don't check at launch time" checkbox.
 
 use codepp_core::preferences::{
-    edge_background_mode_applies, filter_edge_text, EdgeConfig, Preferences, RecentFileDisplayMode,
-    RecentFilesHistoryConfig, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE,
-    CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB,
-    EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, HighlightingConfig,
+    HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
+    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
+    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
+    EDGE_FRAME_TITLE, EDGE_HELP, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
+    HIGHLIGHTING_CHECK_COUNT, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
 };
 use gtk::prelude::*;
 
@@ -94,6 +98,9 @@ struct EdgeControls {
     background: gtk::CheckButton,
 }
 
+/// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
+type HighlightingChecks = [gtk::CheckButton; HIGHLIGHTING_CHECK_COUNT];
+
 /// Every control [`read_back`] reads, from every page. Held so
 /// [`build_content`] can build the pages while [`read_back`] later reads
 /// them, keeping [`show`] short.
@@ -101,6 +108,7 @@ struct Controls {
     /// The Margins/Border/Edge page's controls.
     edge: EdgeControls,
     history: HistoryControls,
+    highlighting: HighlightingChecks,
     /// The Security page's checkbox.
     verify: gtk::CheckButton,
     /// The MISC. page's "Auto-updater" drop-down, one row for each of
@@ -152,6 +160,7 @@ pub(crate) fn show(window: &gtk::Window) {
         // one back, whatever was stored.
         shell.apply_vertical_edge(&mut ui);
     });
+    crate::menu::refresh_highlights();
     // Unfrozen now: apply anything a worker completed while the modal
     // held the main loop.
     crate::drain_shell();
@@ -210,6 +219,7 @@ fn run_frozen(dialog: &gtk::Dialog) {
 fn build_content(current: &Preferences, can_self_update: bool) -> Body {
     let (edge_page, edge) = edge_page(&current.edge);
     let (recent_files, history) = recent_files_page(&current.recent_files_history);
+    let (highlighting_page, highlighting) = highlighting_page(current.highlighting);
     let (security, verify) = security_page(current.security.verify_panel_commands);
     let (misc, auto_updater) = misc_page(current.misc.auto_updater_row(), can_self_update);
 
@@ -221,6 +231,7 @@ fn build_content(current: &Preferences, can_self_update: bool) -> Body {
     for (page, title) in [
         (&edge_page, EDGE_CATEGORY),
         (&recent_files, "Recent Files History"),
+        (&highlighting_page, HIGHLIGHTING_CATEGORY),
         (&security, "Security"),
         (&misc, "MISC."),
     ] {
@@ -238,6 +249,7 @@ fn build_content(current: &Preferences, can_self_update: bool) -> Body {
         controls: Controls {
             edge,
             history,
+            highlighting,
             verify,
             auto_updater,
         },
@@ -549,6 +561,78 @@ fn recent_files_page(cfg: &RecentFilesHistoryConfig) -> (gtk::Box, HistoryContro
     (page, controls)
 }
 
+/// The Highlighting page: Notepad++'s frames, "Style All Occurrences of
+/// Token" above "Highlight Matching Tags" on the left, and "Smart
+/// Highlighting" with "Matching" in it on the right, each caption centred.
+/// Checkboxes that have no effect with the others as they are are greyed.
+/// Returns the page and its checkboxes.
+fn highlighting_page(config: HighlightingConfig) -> (gtk::Box, HighlightingChecks) {
+    let states = config.checks();
+    let checks: HighlightingChecks = std::array::from_fn(|i| {
+        let check = gtk::CheckButton::with_label(HIGHLIGHTING_CHECKS[i].label);
+        check.set_active(states[i]);
+        check
+    });
+    grey_highlighting(&checks);
+    let weak = checks.each_ref().map(gtk::CheckButton::downgrade);
+    for check in &checks {
+        let weak = weak.clone();
+        check.connect_toggled(move |_| {
+            crate::at_callback_boundary("preferences:highlighting:toggled", (), || {
+                let checks: Vec<_> = weak.iter().filter_map(|c| c.upgrade()).collect();
+                if let Ok(checks) = HighlightingChecks::try_from(checks) {
+                    grey_highlighting(&checks);
+                }
+            });
+        });
+    }
+
+    let section = |frame: HighlightingFrame| {
+        let section = section_box();
+        for (check, _) in checks
+            .iter()
+            .zip(&HIGHLIGHTING_CHECKS)
+            .filter(|(_, spec)| spec.frame == frame)
+        {
+            section.pack_start(check, false, false, 0);
+        }
+        section
+    };
+    let centred = |frame: HighlightingFrame, child: &gtk::Box| {
+        let framed = framed(frame.title(), child);
+        framed.set_label_align(0.5, 0.5);
+        framed
+    };
+    let left = gtk::Box::new(gtk::Orientation::Vertical, PAD);
+    for frame in [HighlightingFrame::StyleAll, HighlightingFrame::Tags] {
+        left.pack_start(&centred(frame, &section(frame)), false, false, 0);
+    }
+    let smart = section(HighlightingFrame::Smart);
+    let matching = HighlightingFrame::Matching;
+    smart.pack_start(&centred(matching, &section(matching)), false, false, 0);
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, PAD);
+    columns.set_homogeneous(true);
+    columns.pack_start(&left, true, true, 0);
+    columns.pack_start(&centred(HighlightingFrame::Smart, &smart), true, true, 0);
+
+    let page = page_box();
+    page.pack_start(&columns, false, false, 0);
+    (page, checks)
+}
+
+/// The settings `checks` stand for.
+fn highlighting_of(checks: &HighlightingChecks) -> HighlightingConfig {
+    HighlightingConfig::from_checks(checks.each_ref().map(|check| check.is_active()))
+}
+
+/// Grey the checkboxes that have no effect with the others as they are.
+fn grey_highlighting(checks: &HighlightingChecks) {
+    let enabled = highlighting_of(checks).checks_enabled();
+    for (check, on) in checks.iter().zip(enabled) {
+        check.set_sensitive(on);
+    }
+}
+
 /// The Security page: the startup-command guard's checkbox, seeded with
 /// `verify`, and what it means below it, in a frame captioned as the Win32
 /// page's is. Returns the page and the checkbox.
@@ -631,6 +715,7 @@ fn read_back(c: &Controls, prior: &Preferences) -> Preferences {
     } else {
         RecentFileDisplayMode::FullPath
     };
+    updated.highlighting = highlighting_of(&c.highlighting);
     updated.security.verify_panel_commands = c.verify.is_active();
     // The checkbox keeps its state while it is greyed, so the choice comes
     // back with a single column; `EdgeConfig::mode` decides whether it
@@ -696,6 +781,7 @@ pub(crate) mod dialog_tests {
             [
                 "Margins/Border/Edge",
                 "Recent Files History",
+                "Highlighting",
                 "Security",
                 "MISC."
             ]
@@ -710,8 +796,14 @@ pub(crate) mod dialog_tests {
         select(list, 1);
         assert!(showing(&stack, history), "the second row shows the history");
         select(list, 2);
-        assert!(showing(&stack, guard), "the Security row shows the guard");
+        let marks = body.controls.highlighting[0].upcast_ref::<gtk::Widget>();
+        assert!(
+            showing(&stack, marks),
+            "the Highlighting row shows its page"
+        );
         select(list, 3);
+        assert!(showing(&stack, guard), "the Security row shows the guard");
+        select(list, 4);
         assert!(showing(&stack, updater), "the MISC. row shows the updater");
         // Back to the first row as well, so its page is shown by the row and
         // not only by being where the dialog opens.
@@ -764,10 +856,20 @@ pub(crate) mod dialog_tests {
         let stack = stack_of(&body);
         let (c, list) = (&body.controls, &body.list);
         // Changed on the Security page, which is then left.
-        select(list, 2);
-        c.verify.set_active(!prior.security.verify_panel_commands);
-        // And on the MISC. page: the other row of the drop-down.
         select(list, 3);
+        c.verify.set_active(!prior.security.verify_panel_commands);
+        // And on the Highlighting page, where switching a frame off greys
+        // the rest of it.
+        let marks = &c.highlighting;
+        assert!(marks.iter().all(gtk::CheckButton::is_sensitive));
+        marks[0].set_active(true);
+        marks[5].set_active(false);
+        let greyed: Vec<usize> = (0..marks.len())
+            .filter(|i| !marks[*i].is_sensitive())
+            .collect();
+        assert_eq!(greyed, [6, 7, 8, 9]);
+        // And on the MISC. page: the other row of the drop-down.
+        select(list, 4);
         let other_row = (prior.misc.auto_updater_row() + 1) % AUTO_UPDATER_CHOICES.len();
         c.auto_updater.set_active(u32::try_from(other_row).ok());
         // And on the Margins/Border/Edge page.
@@ -808,6 +910,7 @@ pub(crate) mod dialog_tests {
             !prior.security.verify_panel_commands
         );
         assert_eq!(got.misc.auto_updater, !prior.misc.auto_updater);
+        assert!(got.highlighting.style_all.match_case && !got.highlighting.smart.enabled);
         assert_eq!(got.edge.columns, [80]);
         assert!(got.edge.background_mode);
 

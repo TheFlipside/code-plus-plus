@@ -222,6 +222,8 @@ fn carry_out(command: &HostCommand) {
         H::Replace => search::show_replace(),
         H::FindInFiles => search::show_find_in_files(),
         H::GoToLine => search::show_goto(),
+        H::StyleToken(style) => crate::style_token(*style),
+        H::ClearTokenStyle(style) => crate::clear_token_styles(*style),
         H::ToggleView(toggle) => toggle_view(*toggle),
         H::ZoomIn => crate::editor_cmd(sci::SCI_ZOOMIN),
         H::ZoomOut => crate::editor_cmd(sci::SCI_ZOOMOUT),

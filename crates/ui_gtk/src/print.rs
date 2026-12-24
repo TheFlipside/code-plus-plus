@@ -334,11 +334,13 @@ fn format_range(
         rc_page: page_rc,
         chrg: Sci_CharacterRangeFull { cp_min, cp_max },
     };
-    editor.send(
-        SCI_FORMATRANGEFULL,
-        usize::from(draw),
-        &raw mut fr as sptr_t,
-    )
+    editor.without_highlights(|| {
+        editor.send(
+            SCI_FORMATRANGEFULL,
+            usize::from(draw),
+            &raw mut fr as sptr_t,
+        )
+    })
 }
 
 /// Paint the page header: filename (left), date (centre), "Page N of M"

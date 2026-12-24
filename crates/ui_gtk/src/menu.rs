@@ -1970,7 +1970,34 @@ fn build_search_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
         return;
     };
     populate(&menu, accel, &entries);
+    menu.append(&gtk::SeparatorMenuItem::new());
+    let styles = |(title, rows): (&str, [&str; 5]), run: fn(usize)| {
+        let sub = gtk::Menu::new();
+        for (style, label) in rows.into_iter().enumerate() {
+            append_plain(&sub, label, move || run(style));
+        }
+        let parent = gtk::MenuItem::with_label(title);
+        parent.set_submenu(Some(&sub));
+        menu.append(&parent);
+        sub
+    };
+    styles(codepp_shell::STYLE_TOKEN_MENU, style_token);
+    let clear = styles(codepp_shell::CLEAR_STYLE_MENU, |style| {
+        clear_token_styles(Some(style));
+    });
+    append_plain(&clear, codepp_shell::CLEAR_STYLES_ROW, || {
+        clear_token_styles(None);
+    });
     menu.show_all();
+}
+
+/// Append an item labelled `label`, taken literally, that runs `run`.
+fn append_plain(menu: &gtk::Menu, label: &str, run: impl Fn() + 'static) {
+    let item = gtk::MenuItem::with_label(label);
+    item.connect_activate(move |_| {
+        crate::at_callback_boundary("menu:plain:activate", (), &run);
+    });
+    menu.append(&item);
 }
 
 /// View → Focus on Another View, to the other view and back. The key goes to
@@ -3422,6 +3449,29 @@ pub(crate) fn on_close_all() {
         if with_state(|st| st.shell.places()).unwrap_or(0) >= before {
             break;
         }
+    }
+}
+
+/// Mark both views anew after a change of the preferences. With no borrow of
+/// the state held: marks notify the other view of the same document.
+pub(crate) fn refresh_highlights() {
+    let views = with_state(|st| (st.editor(), st.shown_beside(st.shell.front_pane())));
+    if let Some((front, other)) = views {
+        front.refresh_highlights(other.as_ref());
+    }
+}
+
+/// Search → Style All Occurrences of Token. As above, with no borrow held.
+pub(crate) fn style_token(style: usize) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.style_token(style);
+    }
+}
+
+/// Search → Clear Style, of one style or of every one. As above.
+pub(crate) fn clear_token_styles(style: Option<usize>) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.clear_token_styles(style);
     }
 }
 

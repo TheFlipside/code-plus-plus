@@ -179,8 +179,8 @@ use codepp_scintilla_sys::{
 use codepp_shell::{
     pick_next_close_target, sanitize_filename_for_display, sanitize_path_for_display,
     sanitize_str_for_display, tab_display_name, CloseMultiKind, HostHandles, NetworkPaths,
-    OpenFileOutcome, Pane, PendingDialog, SearchFlags, Shell, Tab, UiPlatform, EOL_CONVERSION_ROWS,
-    MAX_SESSION_TABS,
+    OpenFileOutcome, Pane, PendingDialog, SearchFlags, Shell, Tab, UiPlatform, CLEAR_STYLES_ROW,
+    CLEAR_STYLE_MENU, EOL_CONVERSION_ROWS, MAX_SESSION_TABS, STYLE_TOKEN_MENU,
 };
 use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -482,6 +482,14 @@ const ID_SEARCH_FINDPREV: u16 = 1202;
 const ID_SEARCH_REPLACE: u16 = 1203;
 const ID_SEARCH_FINDINFILES: u16 = 1204;
 const ID_SEARCH_GOTOLINE: u16 = 1205;
+/// Search → Style All Occurrences of Token, one id for each style.
+const ID_SEARCH_STYLE_BASE: u16 = 1206;
+const ID_SEARCH_STYLE_END: u16 = 1210;
+/// Search → Clear Style, one id for each style.
+const ID_SEARCH_UNSTYLE_BASE: u16 = 1211;
+const ID_SEARCH_UNSTYLE_END: u16 = 1215;
+/// Search → Clear Style → every style.
+const ID_SEARCH_UNSTYLE_ALL: u16 = 1216;
 
 // View (1300-1399).
 const ID_VIEW_WORDWRAP: u16 = 1300;
@@ -2981,6 +2989,7 @@ impl UiPlatform for Win32Ui {
             // view state, which `SCI_STYLECLEARALL` leaves, set here so the
             // startup styling and every change of scheme both reach them.
             codepp_editor::theme::apply_caret_and_selection(&view, palette);
+            view.style_highlights(&palette.highlights);
             apply_view_colours(&view, view_colours(scheme));
         }
 
@@ -2990,6 +2999,7 @@ impl UiPlatform for Win32Ui {
         self.docmap_editor.style_set_fore(STYLE_DEFAULT, fg_cref);
         self.docmap_editor.style_set_back(STYLE_DEFAULT, bg_cref);
         self.docmap_editor.style_clear_all();
+        self.docmap_editor.style_highlights(&palette.highlights);
 
         // Transparency. WS_EX_LAYERED is required for
         // `SetLayeredWindowAttributes` to take effect; when
@@ -7096,6 +7106,29 @@ fn build_main_menu() -> windows::core::Result<BuiltMenuBar> {
             ID_SEARCH_GOTOLINE as usize,
             w!("&Go to...\tCtrl+G"),
         )?;
+        AppendMenuW(search_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        for ((title, rows), base, last) in [
+            (STYLE_TOKEN_MENU, ID_SEARCH_STYLE_BASE, None),
+            (
+                CLEAR_STYLE_MENU,
+                ID_SEARCH_UNSTYLE_BASE,
+                Some((ID_SEARCH_UNSTYLE_ALL, CLEAR_STYLES_ROW)),
+            ),
+        ] {
+            let menu = CreatePopupMenu()?;
+            for (id, label) in (base..).zip(rows).chain(last) {
+                // `AppendMenuW` copies the label before it returns.
+                let label = wide_terminated(label);
+                AppendMenuW(menu, MF_STRING, usize::from(id), PCWSTR(label.as_ptr()))?;
+            }
+            let title = wide_terminated(title);
+            AppendMenuW(
+                search_menu,
+                MF_POPUP,
+                menu.0 as usize,
+                PCWSTR(title.as_ptr()),
+            )?;
+        }
         AppendMenuW(bar, MF_POPUP, search_menu.0 as usize, w!("&Search"))?;
 
         // ----- View ----- (toggles refreshed in WM_INITMENUPOPUP.)
@@ -10023,6 +10056,19 @@ fn handle_open_recent_at(hwnd: HWND, index: usize) {
     open_recent_path_via_shell(hwnd, path);
 }
 
+/// Mark both views anew after a change of what is marked.
+///
+/// # Safety
+/// `hwnd` is the main window, on the UI thread, and no borrow of its state is
+/// live: marks notify the other view of the same document.
+unsafe fn refresh_highlights(hwnd: HWND) {
+    let views = unsafe { state_from_hwnd(hwnd) }
+        .map(|state| (state.editor(), state.shown_beside(state.shell.front_pane())));
+    if let Some((front, other)) = views {
+        front.refresh_highlights(other.as_ref());
+    }
+}
+
 /// Settings → Preferences. Snapshot the current Preferences
 /// under a brief borrow, drop the borrow (the modal dialog's
 /// pump re-enters this `wnd_proc`, same borrow discipline as
@@ -10067,6 +10113,8 @@ fn handle_preferences_menu(hwnd: HWND) {
             shell.apply_vertical_edge(&mut ui);
             changed
         };
+        // SAFETY: the main window, on the UI thread, with the borrow ended.
+        unsafe { refresh_highlights(hwnd) };
         if appearance_changed {
             // With the borrow ended: a change of scheme tells the plugins,
             // which may call back into the host.
@@ -15761,6 +15809,16 @@ extern "system" fn find_replace_dlg_proc(
                             state_from_hwnd(state.main_hwnd).map(|s| s.editor_hwnd())
                         {
                             let _ = SetFocus(Some(editor));
+                        }
+                        1
+                    }
+                    IDC_FR_WHOLE_WORD | IDC_FR_MATCH_CASE => {
+                        if notif == BN_CLICKED {
+                            codepp_editor::occurrences::set_find_options(
+                                button_checked(state.match_case_cb),
+                                button_checked(state.whole_word_cb),
+                            );
+                            refresh_highlights(state.main_hwnd);
                         }
                         1
                     }
@@ -28789,6 +28847,24 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             }
                         }
                     }
+                    // On a copy of the handle, with no borrow held: marks
+                    // notify the other view of the same document.
+                    ID_SEARCH_STYLE_BASE..=ID_SEARCH_STYLE_END => {
+                        if let Some(editor) = state_from_hwnd(hwnd).map(|s| s.editor()) {
+                            editor.style_token(usize::from(cmd_u16 - ID_SEARCH_STYLE_BASE));
+                        }
+                    }
+                    ID_SEARCH_UNSTYLE_BASE..=ID_SEARCH_UNSTYLE_END => {
+                        if let Some(editor) = state_from_hwnd(hwnd).map(|s| s.editor()) {
+                            let style = usize::from(cmd_u16 - ID_SEARCH_UNSTYLE_BASE);
+                            editor.clear_token_styles(Some(style));
+                        }
+                    }
+                    ID_SEARCH_UNSTYLE_ALL => {
+                        if let Some(editor) = state_from_hwnd(hwnd).map(|s| s.editor()) {
+                            editor.clear_token_styles(None);
+                        }
+                    }
                     // F3 / Shift+F3 — repeat the last search using
                     // the query/flags Shell::find_next stored on the
                     // most recent dialog interaction.
@@ -30191,9 +30267,13 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         // DESIGN.md §8.
                         let source = state_from_hwnd(hwnd).and_then(|state| {
                             let pane = state.pane_of_view(nmhdr.hwndFrom)?;
-                            Some((state.view(pane)?, pane == state.shell.front_pane()))
+                            Some((
+                                state.view(pane)?,
+                                state.shown_beside(pane),
+                                pane == state.shell.front_pane(),
+                            ))
                         });
-                        if let Some((view, in_front)) = source {
+                        if let Some((view, other, in_front)) = source {
                             // Read the `updated` flags out of the
                             // notification before any
                             // `state_from_hwnd` re-borrow — same
@@ -30210,6 +30290,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             if (updated & (SC_UPDATE_SELECTION | SC_UPDATE_CONTENT)) != 0 {
                                 update_brace_highlight(&view);
                             }
+                            view.highlight(updated, other.as_ref());
                             if let Some(state) = state_from_hwnd(hwnd).filter(|_| in_front) {
                                 refresh_status_dynamic_parts(state.status_hwnd, &state.editor());
                                 // Sync the toolbar's dynamic state
@@ -36900,6 +36981,7 @@ mod view_position_tests {
 
     impl Drop for Control {
         fn drop(&mut self) {
+            self.editor.forget_highlights();
             // SAFETY: the control `scintilla` created on this thread; the
             // handle into it is not used after this.
             unsafe {
@@ -36913,6 +36995,7 @@ mod view_position_tests {
     /// than a string, so a test can hold a sequence that is not valid UTF-8.
     pub(super) fn scintilla(width: i32, height: i32, text: &[u8]) -> Control {
         static REGISTER: Once = Once::new();
+        static FOLDING: Once = Once::new();
         // SAFETY: plain Win32 calls on this thread. The direct-call pair is
         // the control's own, read back from it, and the control outlives
         // every use of the handle, since `Control` destroys it last.
@@ -36947,6 +37030,12 @@ mod view_position_tests {
             let direct_fn: ScintillaDirectFunction = std::mem::transmute(direct_fn);
             let editor = EditorHandle::new(hwnd.0, direct_fn, direct_ptr as *mut c_void);
             editor.send(SCI_SETCODEPAGE, SC_CP_UTF8 as usize, 0);
+            // The first search makes Scintilla's case tables, which every
+            // control shares, and takes no lock: the editor has one UI
+            // thread, and the tests have many.
+            FOLDING.call_once(|| {
+                let _ = editor.search_next("x", 0);
+            });
             let mut bytes = text.to_vec();
             bytes.push(0);
             editor.send(SCI_SETTEXT, 0, bytes.as_ptr() as isize);
@@ -38965,6 +39054,539 @@ mod lexer_patch_tests {
         assert_eq!(at(10), SCE_L_CMDOPT);
         assert_eq!(at(900), SCE_L_CMDOPT);
         assert_ne!(at(1100), SCE_L_CMDOPT, "the search is unbounded");
+    }
+}
+
+#[cfg(test)]
+mod occurrence_tests {
+    //! Marking the other occurrences of the selected word
+    //! (`EditorHandle::highlight`), against real Scintilla controls.
+
+    use codepp_core::preferences::HighlightingConfig;
+    use codepp_editor::occurrences::{
+        set_find_options, set_options, MAX_MARKS, MAX_STYLED_IN_LINE, OCCURRENCE_INDICATOR,
+        TAG_ATTRIBUTE_INDICATOR, TAG_INDICATOR, TOKEN_STYLE_INDICATORS, WHOLE_DOCUMENT_BYTES,
+    };
+    use codepp_editor::EditorHandle;
+    use codepp_scintilla_sys::{
+        SCI_GETDOCPOINTER, SCI_SETDOCPOINTER, SCI_SETFIRSTVISIBLELINE, SC_UPDATE_CONTENT,
+        SC_UPDATE_SELECTION, SC_UPDATE_TEXT, SC_UPDATE_V_SCROLL,
+    };
+
+    use super::change_history_tests::sci;
+    use super::view_position_tests::scintilla;
+
+    /// Where each mark of the other occurrences starts and ends.
+    fn marks(view: &EditorHandle) -> Vec<(usize, usize)> {
+        ranges(view, OCCURRENCE_INDICATOR)
+    }
+
+    /// Where `indicator` is, piece by piece.
+    fn ranges(view: &EditorHandle, indicator: usize) -> Vec<(usize, usize)> {
+        let length = usize::try_from(view.send(sci("SCI_GETLENGTH"), 0, 0)).unwrap();
+        // Looked up once: the lookup reads the whole header.
+        let (end_of, value_at) = (sci("SCI_INDICATOREND"), sci("SCI_INDICATORVALUEAT"));
+        let ask = |msg: u32, at: usize| view.send(msg, indicator, isize::try_from(at).unwrap());
+        let (mut found, mut at) = (Vec::new(), 0);
+        while at < length {
+            let end = usize::try_from(ask(end_of, at)).unwrap();
+            // An indicator the document has nowhere ends at 0.
+            if end <= at {
+                break;
+            }
+            if ask(value_at, at) != 0 {
+                found.push((at, end));
+            }
+            at = end;
+        }
+        found
+    }
+
+    fn select(view: &EditorHandle, start: usize, end: usize) {
+        view.send(sci("SCI_SETSEL"), start, isize::try_from(end).unwrap());
+        view.highlight(SC_UPDATE_SELECTION, None);
+    }
+
+    /// Select `text[from..]`'s first `word` and give the marks' texts with
+    /// a character of context either side.
+    fn marked(text: &str, word: &str, from: usize) -> Vec<String> {
+        let control = scintilla(400, 300, text.as_bytes());
+        let start = from + text[from..].find(word).unwrap();
+        select(&control.editor, start, start + word.len());
+        marks(&control.editor)
+            .into_iter()
+            .map(|(a, b)| {
+                let before = text[..a].chars().next_back();
+                let after = text[b..].chars().next();
+                before
+                    .into_iter()
+                    .chain(text[a..b].chars())
+                    .chain(after)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_selected_word_is_marked_everywhere_else_as_a_whole_word() {
+        let text = "that ends a command\nwrite(\"\\\\a[\" * n) A man\n";
+        assert_eq!(marked(text, "a ", 0), [""; 0], "not only a word");
+        assert_eq!(marked(text, "a", 10), ["\\a[", " A "]);
+        let text = "The other the, (the) them tHe.";
+        assert_eq!(marked(text, "the", 10), ["The ", "(the)", " tHe."]);
+        // `_` and digits are part of a word; other punctuation is not.
+        assert_eq!(marked("x x1 _x x.x", "x", 0), [" x.", ".x"]);
+        // Letters outside ASCII, in either case.
+        assert_eq!(
+            marked("\u{fc}ber \u{dc}ber \u{fc}bers", "\u{fc}ber", 0),
+            [" \u{dc}ber "]
+        );
+    }
+
+    #[test]
+    fn what_is_not_one_word_marks_nothing_and_unmarks() {
+        let control = scintilla(400, 300, b"one two one two\none two\n");
+        let view = &control.editor;
+        for (start, end) in [(0, 0), (0, 2), (1, 3), (0, 7), (0, 4), (3, 4), (12, 19)] {
+            select(view, 0, 3);
+            assert_eq!(marks(view), [(8, 11), (16, 19)]);
+            select(view, start, end);
+            assert_eq!(marks(view), [], "{start}..{end}");
+        }
+        select(view, 0, 3);
+        view.send(sci("SCI_ADDSELECTION"), 8, 11);
+        view.highlight(SC_UPDATE_SELECTION, None);
+        assert_eq!(marks(view), [], "two selections");
+    }
+
+    #[test]
+    fn the_marks_follow_an_edit_and_are_none_themselves() {
+        let control = scintilla(400, 300, b"one two one");
+        let view = &control.editor;
+        view.send(sci("SCI_EMPTYUNDOBUFFER"), 0, 0);
+        view.send(sci("SCI_SETSAVEPOINT"), 0, 0);
+        // What a plugin chose stays chosen.
+        view.send(sci("SCI_SETINDICATORCURRENT"), 12, 0);
+        view.send(sci("SCI_SETINDICATORVALUE"), 7, 0);
+        let mask = view.send(sci("SCI_GETMODEVENTMASK"), 0, 0);
+        select(view, 0, 3);
+        assert_eq!(marks(view), [(8, 11)]);
+        assert_eq!(view.send(sci("SCI_GETMODIFY"), 0, 0), 0);
+        assert_eq!(view.send(sci("SCI_CANUNDO"), 0, 0), 0);
+        assert_eq!(view.send(sci("SCI_GETINDICATORCURRENT"), 0, 0), 12);
+        assert_eq!(view.send(sci("SCI_GETINDICATORVALUE"), 0, 0), 7);
+        assert_eq!(view.send(sci("SCI_GETMODEVENTMASK"), 0, 0), mask);
+
+        view.send(sci("SCI_APPENDTEXT"), 4, c" one".as_ptr() as isize);
+        view.highlight(SC_UPDATE_CONTENT | SC_UPDATE_TEXT, None);
+        assert_eq!(marks(view), [(8, 11), (12, 15)]);
+    }
+
+    #[test]
+    fn a_large_document_is_marked_around_what_shows_and_as_it_scrolls() {
+        let line = "word and some more text\n";
+        let lines = usize::try_from(WHOLE_DOCUMENT_BYTES).unwrap() / line.len() + 1000;
+        let control = scintilla(400, 300, line.repeat(lines).as_bytes());
+        let view = &control.editor;
+        select(view, 0, 4);
+        let first = marks(view);
+        assert!((10..200).contains(&first.len()), "{}", first.len());
+        assert_eq!(first[0].0, line.len(), "the selected one is not marked");
+
+        view.send(SCI_SETFIRSTVISIBLELINE, 1, 0);
+        view.highlight(SC_UPDATE_V_SCROLL, None);
+        assert_eq!(marks(view), first, "a line is still in what was searched");
+        view.send(SCI_SETFIRSTVISIBLELINE, 20_000, 0);
+        view.highlight(SC_UPDATE_V_SCROLL, None);
+        let there = 20_000 * line.len();
+        assert!(marks(view).contains(&(there, there + 4)));
+        assert!(!marks(view).contains(&first[0]));
+    }
+
+    #[test]
+    fn long_lines_are_marked_where_the_view_is_in_them() {
+        // Two lines of a megabyte each, the view scrolled far into them.
+        let line = format!("{}\n", "word text ".repeat(110_000));
+        let control = scintilla(400, 300, line.repeat(2).as_bytes());
+        let view = &control.editor;
+        view.send(sci("SCI_SETSCROLLWIDTH"), 20_000_000, 0);
+        view.send(sci("SCI_SETSEL"), 500_000, 500_004);
+        view.highlight(SC_UPDATE_SELECTION, None);
+        let marks = marks(view);
+        assert!(
+            marks.contains(&(500_010, 500_014)),
+            "right of the selection"
+        );
+        assert!(marks[0].0 > 400_000, "not from the line's start");
+    }
+
+    #[test]
+    fn part_of_a_very_long_run_is_no_word_and_costs_nothing() {
+        let control = scintilla(400, 300, "a1".repeat(10_000_000).as_bytes());
+        select(&control.editor, 100, 104);
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            control.editor.highlight(SC_UPDATE_SELECTION, None);
+        }
+        // Walking the run takes tens of milliseconds each time.
+        assert!(
+            started.elapsed().as_millis() < 1000,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(control.editor.send(sci("SCI_GETSELECTIONEND"), 0, 0), 104);
+    }
+
+    #[test]
+    fn a_word_there_too_often_is_marked_around_what_shows() {
+        let control = scintilla(400, 300, "a\n".repeat(MAX_MARKS + 2).as_bytes());
+        let view = &control.editor;
+        select(view, 0, 1);
+        assert!((10..200).contains(&marks(view).len()));
+        // One long line, scrolled nowhere, is bounded as well.
+        let control = scintilla(400, 300, "a ".repeat(600_000).as_bytes());
+        select(&control.editor, 0, 1);
+        assert_eq!(marks(&control.editor).len(), MAX_MARKS - 1);
+    }
+
+    #[test]
+    fn a_document_in_two_views_is_marked_for_the_one_selected_in_last() {
+        let (a, b) = (
+            scintilla(400, 300, b"one two one two"),
+            scintilla(400, 300, b""),
+        );
+        let (a, b) = (&a.editor, &b.editor);
+        let doc = a.send(SCI_GETDOCPOINTER, 0, 0);
+        b.send(SCI_SETDOCPOINTER, 0, doc);
+        select(a, 0, 3);
+        b.highlight(SC_UPDATE_CONTENT, None);
+        select(b, 5, 5);
+        assert_eq!(marks(b), [(8, 11)], "a caret in b leaves a's marks");
+        select(b, 4, 7);
+        assert_eq!(marks(a), [(12, 15)]);
+        // a is notified of b's marks, and does not take them back.
+        a.highlight(SC_UPDATE_CONTENT, None);
+        assert_eq!(marks(a), [(12, 15)]);
+        // Once b shows something else, its marks are nobody's, though b, a
+        // hidden view say, has reported nothing.
+        let other = b.send(sci("SCI_CREATEDOCUMENT"), 0, 0);
+        b.send(SCI_SETDOCPOINTER, 0, other);
+        select(a, 0, 0);
+        assert_eq!(marks(a), []);
+    }
+
+    #[test]
+    fn marking_does_not_notify_the_host_of_every_mark() {
+        use std::cell::Cell;
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Controls::NMHDR;
+        use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SetWindowLongPtrW, GWLP_HWNDPARENT, WINDOW_EX_STYLE,
+            WM_NOTIFY, WS_POPUP,
+        };
+        thread_local!(static MODIFIED: Cell<usize> = const { Cell::new(0) });
+        unsafe extern "system" fn count(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            // SAFETY: a `WM_NOTIFY`'s `lparam` points at an `NMHDR`.
+            unsafe {
+                if msg == WM_NOTIFY
+                    && (*(lparam.0 as *const NMHDR)).code == codepp_scintilla_sys::SCN_MODIFIED
+                {
+                    MODIFIED.set(MODIFIED.get() + 1);
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+        }
+
+        let control = scintilla(400, 300, "one two\n".repeat(50).as_bytes());
+        let view = &control.editor;
+        // SAFETY: windows of this thread's own. Scintilla notifies a popup's
+        // owner.
+        let owner = unsafe {
+            let owner = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("Static"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(SetWindowSubclass(owner, Some(count), 1, 0).as_bool());
+            SetWindowLongPtrW(control.hwnd(), GWLP_HWNDPARENT, owner.0 as isize);
+            owner
+        };
+        // The count works: one mark made without the mask.
+        view.send(sci("SCI_INDICATORFILLRANGE"), 0, 1);
+        assert_eq!(MODIFIED.replace(0), 1);
+        select(view, 0, 3);
+        assert_eq!(marks(view).len(), 49);
+        assert_eq!(MODIFIED.get(), 0);
+        // SAFETY: as above.
+        unsafe {
+            SetWindowLongPtrW(control.hwnd(), GWLP_HWNDPARENT, 0);
+            let _ = DestroyWindow(owner);
+        }
+    }
+
+    /// Preferences → Highlighting on this test's thread until dropped.
+    struct Options;
+
+    impl Options {
+        fn set(change: impl FnOnce(&mut HighlightingConfig)) -> Self {
+            let mut config = HighlightingConfig::default();
+            change(&mut config);
+            set_options(config);
+            Self
+        }
+    }
+
+    impl Drop for Options {
+        fn drop(&mut self) {
+            set_options(HighlightingConfig::default());
+            set_find_options(false, false);
+        }
+    }
+
+    #[test]
+    fn smart_highlighting_follows_its_settings() {
+        let text = "The the other the";
+        let _options = Options::set(|c| c.smart.match_case = true);
+        assert_eq!(marked(text, "the", 0), [" the"]);
+        let _options = Options::set(|c| c.smart.whole_word = false);
+        assert_eq!(marked(text, "the", 0), ["The ", "other", " the"]);
+        assert_eq!(marked(text, "he o", 0), [""; 0]);
+        assert_eq!(marked("a b\na b", "b\na", 0), [""; 0], "two lines");
+        // The Find dialog's, instead of its own.
+        let _options = Options::set(|c| c.smart.find_settings = true);
+        assert_eq!(marked(text, "the", 0), ["The ", "other", " the"]);
+        set_find_options(true, true);
+        assert_eq!(marked(text, "the", 0), [" the"]);
+    }
+
+    #[test]
+    fn a_changed_setting_is_seen_at_once() {
+        let control = scintilla(400, 300, b"one One");
+        let view = &control.editor;
+        select(view, 0, 3);
+        assert_eq!(marks(view), [(4, 7)]);
+        for change in [
+            (|c| c.smart.enabled = false) as fn(&mut HighlightingConfig),
+            |c| c.smart.match_case = true,
+        ] {
+            let options = Options::set(change);
+            view.refresh_highlights(None);
+            assert_eq!(marks(view), []);
+            drop(options);
+            view.refresh_highlights(None);
+            assert_eq!(marks(view), [(4, 7)]);
+        }
+    }
+
+    #[test]
+    fn another_view_is_highlighted_when_asked_for() {
+        let (a, b) = (
+            scintilla(400, 300, b"one two"),
+            scintilla(400, 300, b"two one"),
+        );
+        let (a, b) = (&a.editor, &b.editor);
+        let choose = |view: &EditorHandle, other, start: usize, end: usize| {
+            view.send(sci("SCI_SETSEL"), start, isize::try_from(end).unwrap());
+            view.highlight(SC_UPDATE_SELECTION, Some(other));
+        };
+        choose(a, b, 0, 3);
+        assert_eq!(marks(b), [], "off by default");
+        let _options = Options::set(|c| c.smart.another_view = true);
+        a.refresh_highlights(Some(b));
+        assert_eq!(marks(b), [(4, 7)]);
+        // b is told of its marks, and of a caret, and keeps them.
+        b.highlight(SC_UPDATE_CONTENT, Some(a));
+        choose(b, a, 1, 1);
+        assert_eq!(marks(b), [(4, 7)]);
+        // An edit there is followed.
+        b.send(sci("SCI_APPENDTEXT"), 4, c" one".as_ptr() as isize);
+        b.highlight(SC_UPDATE_TEXT, Some(a));
+        assert_eq!(marks(b), [(4, 7), (8, 11)]);
+        // Something selected there counts from then on, in both.
+        choose(b, a, 0, 3);
+        assert_eq!((marks(b), marks(a)), (vec![], vec![(4, 7)]));
+        a.highlight(SC_UPDATE_CONTENT, Some(b));
+        assert_eq!(marks(a), [(4, 7)]);
+        // Nothing selected any more, and the other view closed.
+        choose(b, a, 0, 0);
+        assert_eq!(marks(a), []);
+        choose(a, b, 0, 3);
+        assert_eq!(marks(b), [(4, 7), (8, 11)]);
+        a.highlight(SC_UPDATE_CONTENT, None);
+        assert_eq!(marks(b), []);
+        // Another document given to b is marked as b is updated.
+        a.highlight(SC_UPDATE_CONTENT, Some(b));
+        let doc = b.send(sci("SCI_CREATEDOCUMENT"), 0, 0);
+        b.send(sci("SCI_SETDOCPOINTER"), 0, doc);
+        b.send(sci("SCI_APPENDTEXT"), 7, c"one one".as_ptr() as isize);
+        b.highlight(SC_UPDATE_CONTENT, Some(a));
+        assert_eq!(marks(b), [(0, 3), (4, 7)]);
+        b.send(sci("SCI_RELEASEDOCUMENT"), 0, doc);
+    }
+
+    /// The text `indicator` marks, piece by piece.
+    fn texts(view: &EditorHandle, indicator: usize) -> Vec<String> {
+        ranges(view, indicator)
+            .into_iter()
+            .map(|(a, b)| String::from_utf8(view.get_range_bytes(a, b - a).unwrap()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_tag_at_the_caret_is_marked_with_its_counterpart() {
+        let html = "<p id=\"x\">a<b>b</b></p>\n<!-- <p>c</p> -->\n<?php echo '<p>d</p>'; ?>\n";
+        let control = scintilla(400, 300, html.as_bytes());
+        let view = &control.editor;
+        let caret = |at: usize| {
+            view.send(sci("SCI_GOTOPOS"), at, 0);
+            view.highlight(SC_UPDATE_SELECTION, None);
+            (
+                texts(view, TAG_INDICATOR),
+                texts(view, TAG_ATTRIBUTE_INDICATOR),
+            )
+        };
+        let nothing = (vec![], vec![]);
+        assert_eq!(caret(1), nothing, "a plain text file");
+
+        codepp_editor::theme::apply_lang_theme(
+            view,
+            codepp_core::lang::L_HTML,
+            &codepp_editor::theme::LIGHT,
+        );
+        let pair = |open: &str, close: &str| vec![open.to_owned(), ">".into(), close.into()];
+        assert_eq!(caret(1), (pair("<p", "</p>"), vec!["id=\"x\"".into()]));
+        assert_eq!(caret(13), (vec!["<b>".into(), "</b>".into()], vec![]));
+        assert_eq!(caret(15), nothing, "between the tags");
+        let (comment, php) = (html.find("<p>c").unwrap(), html.find("<p>d").unwrap());
+        assert_eq!(caret(comment + 1), nothing);
+        assert_eq!(caret(php + 1), nothing);
+
+        let _options = Options::set(|c| {
+            c.tags.other_zones = true;
+            c.tags.attributes = false;
+        });
+        assert_eq!(caret(1), (pair("<p", "</p>"), vec![]));
+        let whole = (vec!["<p>".into(), "</p>".into()], vec![]);
+        assert_eq!(caret(comment + 1), whole);
+        assert_eq!(ranges(view, TAG_INDICATOR)[0].0, comment);
+        assert_eq!(caret(php + 1), whole);
+        let _options = Options::set(|c| c.tags.enabled = false);
+        assert_eq!(caret(1), nothing);
+    }
+
+    #[test]
+    fn a_tag_far_away_is_found_and_the_marks_follow_an_edit() {
+        let html = format!("<div>{}</div>", "<i>x</i>\n".repeat(20_000));
+        let control = scintilla(400, 300, html.as_bytes());
+        let view = &control.editor;
+        codepp_editor::theme::apply_lang_theme(
+            view,
+            codepp_core::lang::L_HTML,
+            &codepp_editor::theme::LIGHT,
+        );
+        view.send(sci("SCI_GOTOPOS"), 2, 0);
+        view.highlight(SC_UPDATE_SELECTION, None);
+        assert_eq!(texts(view, TAG_INDICATOR), ["<div>", "</div>"]);
+        view.refresh_highlights(None);
+        assert_eq!(texts(view, TAG_INDICATOR), ["<div>", "</div>"]);
+        // From its other end, where the text looked at does not start at 0.
+        view.send(sci("SCI_GOTOPOS"), html.len() - 2, 0);
+        view.highlight(SC_UPDATE_SELECTION, None);
+        assert_eq!(texts(view, TAG_INDICATOR), ["<div>", "</div>"]);
+        view.send(sci("SCI_GOTOPOS"), 2, 0);
+        view.send(sci("SCI_INSERTTEXT"), 4, c"s".as_ptr() as isize);
+        view.highlight(SC_UPDATE_TEXT, None);
+        assert_eq!(texts(view, TAG_INDICATOR), [""; 0], "<divs> has none");
+    }
+
+    #[test]
+    fn one_line_is_styled_so_often_at_most() {
+        let line = "a ".repeat(MAX_STYLED_IN_LINE + 10);
+        let control = scintilla(400, 300, format!("{line}\na\n{line}").as_bytes());
+        let view = &control.editor;
+        view.style_token(0);
+        let styled = ranges(view, TOKEN_STYLE_INDICATORS[0]);
+        assert_eq!(styled.len(), 2 * MAX_STYLED_IN_LINE + 1);
+    }
+
+    #[test]
+    fn a_far_tag_is_looked_for_anew_in_another_language() {
+        let html = format!("<div>{}</DIV>", "<i>x</i>\n".repeat(20_000));
+        let control = scintilla(400, 300, html.as_bytes());
+        let view = &control.editor;
+        for (lang, tags) in [
+            (codepp_core::lang::L_HTML, 2),
+            (codepp_core::lang::L_XML, 0),
+        ] {
+            codepp_editor::theme::apply_lang_theme(view, lang, &codepp_editor::theme::LIGHT);
+            view.send(sci("SCI_GOTOPOS"), 2, 0);
+            view.highlight(SC_UPDATE_SELECTION, None);
+            assert_eq!(ranges(view, TAG_INDICATOR).len(), tags);
+        }
+    }
+
+    #[test]
+    fn a_token_is_styled_until_its_style_is_cleared() {
+        let control = scintilla(400, 300, b"One one ones");
+        let view = &control.editor;
+        let styled = || TOKEN_STYLE_INDICATORS.map(|indicator| ranges(view, indicator));
+        view.send(sci("SCI_SETSAVEPOINT"), 0, 0);
+        // The word at the caret, itself included.
+        view.send(sci("SCI_GOTOPOS"), 5, 0);
+        view.style_token(0);
+        assert_eq!(styled()[0], [(0, 3), (4, 7)]);
+        // By the settings, and beside the other style.
+        let _options = Options::set(|c| {
+            c.style_all.match_case = true;
+            c.style_all.whole_word = false;
+        });
+        view.style_token(4);
+        assert_eq!(styled()[4], [(4, 7), (8, 11)]);
+        // What is selected, and what has the style already keeps it.
+        view.send(sci("SCI_SETSEL"), 0, 1);
+        view.style_token(4);
+        assert_eq!(styled()[4], [(0, 1), (4, 7), (8, 11)]);
+        // They do not go with the selection.
+        view.highlight(SC_UPDATE_SELECTION, None);
+        assert_eq!(styled()[0], [(0, 3), (4, 7)]);
+        assert_eq!(view.send(sci("SCI_GETMODIFY"), 0, 0), 0);
+        view.clear_token_styles(Some(0));
+        assert_eq!((styled()[0].len(), styled()[4].len()), (0, 3));
+        view.style_token(1);
+        view.clear_token_styles(None);
+        assert_eq!(styled().concat(), []);
+    }
+
+    #[test]
+    fn printing_draws_no_marks() {
+        let control = scintilla(400, 300, b"one two one");
+        let view = &control.editor;
+        view.style_highlights(&codepp_editor::theme::HIGHLIGHTS_LIGHT);
+        let style = || view.send(sci("SCI_INDICGETSTYLE"), OCCURRENCE_INDICATOR, 0);
+        let shown = style();
+        view.without_highlights(|| assert_eq!(style(), shown, "nothing to hide"));
+        select(view, 0, 3);
+        view.without_highlights(|| assert_ne!(style(), shown));
+        assert_eq!(style(), shown);
     }
 }
 

@@ -29,6 +29,9 @@
 //! already owns the buffer/session model that `NSDocument` would
 //! duplicate.
 
+// `menu::Actions` has a method for every menu command, and `define_class!`
+// recurses for each.
+#![recursion_limit = "256"]
 #![cfg(target_os = "macos")]
 // Same rationale as `editor`, `ui_win32` and `ui_gtk` carry: this
 // crate's job is translating between Rust types and Scintilla's
@@ -800,6 +803,19 @@ unsafe fn on_sci_notify_inner(pane: Pane, message: u32, lparam: usize) {
         );
     }
 
+    // SAFETY: as above, and a whole `SCNotification`.
+    let (updated, changed) = unsafe {
+        let scn = lparam as *const codepp_plugin_host::SCNotification;
+        ((*scn).updated, (*scn).modification_type)
+    };
+    // A mark set or cleared, one notification for each. Nothing below shows
+    // any.
+    if code == codepp_scintilla_sys::SCN_MODIFIED
+        && changed & codepp_scintilla_sys::SC_MOD_CHANGEINDICATOR != 0
+    {
+        return;
+    }
+
     match code {
         // Both, not just `SCN_UPDATEUI`. `SCN_MODIFIED` is emitted
         // synchronously from the edit itself, whereas `SCN_UPDATEUI`
@@ -827,6 +843,15 @@ unsafe fn on_sci_notify_inner(pane: Pane, message: u32, lparam: usize) {
             // syncs again.
             if code == codepp_scintilla_sys::SCN_UPDATEUI && pane == Pane::Main {
                 caret::sync();
+            }
+            // What the selection and the caret ask for. Outside the borrow:
+            // marking notifies the other view of the same document.
+            if code == codepp_scintilla_sys::SCN_UPDATEUI {
+                if let Some((editor, other)) =
+                    with_state(|st| Some((st.view(pane)?, st.shown_beside(pane)))).flatten()
+                {
+                    editor.highlight(updated, other.as_ref());
+                }
             }
             // The status bar and the Document Map follow the view in front
             // only.
@@ -2865,6 +2890,29 @@ pub(crate) fn apply_saved_view_settings() {
 /// Send one Scintilla command to the active view.
 fn editor_cmd(message: u32) {
     with_state(|st| st.editor().send(message, 0, 0));
+}
+
+/// Mark both views anew after a change of the preferences. With no borrow of
+/// the state held: marks notify the other view of the same document.
+pub(crate) fn refresh_highlights() {
+    let views = with_state(|st| (st.editor(), st.shown_beside(st.shell.front_pane())));
+    if let Some((front, other)) = views {
+        front.refresh_highlights(other.as_ref());
+    }
+}
+
+/// Search → Style All Occurrences of Token. As above, with no borrow held.
+pub(crate) fn style_token(style: usize) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.style_token(style);
+    }
+}
+
+/// Search → Clear Style, of one style or of every one. As above.
+pub(crate) fn clear_token_styles(style: Option<usize>) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.clear_token_styles(style);
+    }
 }
 
 /// Reset the zoom level to 100%.

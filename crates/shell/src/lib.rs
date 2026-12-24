@@ -323,6 +323,37 @@ pub const EOL_CONVERSION_ROWS: [(&str, codepp_core::Ending); 3] = [
     ("Macintosh (CR)", codepp_core::Ending::Cr),
 ];
 
+/// The title of Search → Style All Occurrences of Token, and its rows, the
+/// first style's first, in Notepad++'s words. Each runs
+/// `EditorHandle::style_token`.
+pub const STYLE_TOKEN_MENU: (&str, [&str; codepp_editor::occurrences::TOKEN_STYLES]) = (
+    codepp_core::preferences::HighlightingFrame::StyleAll.title(),
+    [
+        "Using 1st Style",
+        "Using 2nd Style",
+        "Using 3rd Style",
+        "Using 4th Style",
+        "Using 5th Style",
+    ],
+);
+
+/// The same for Search → Clear Style. The row for every style,
+/// [`CLEAR_STYLES_ROW`], follows these. Each runs
+/// `EditorHandle::clear_token_styles`.
+pub const CLEAR_STYLE_MENU: (&str, [&str; codepp_editor::occurrences::TOKEN_STYLES]) = (
+    "Clear Style",
+    [
+        "Clear 1st Style",
+        "Clear 2nd Style",
+        "Clear 3rd Style",
+        "Clear 4th Style",
+        "Clear 5th Style",
+    ],
+);
+
+/// See [`CLEAR_STYLE_MENU`].
+pub const CLEAR_STYLES_ROW: &str = "Clear all Styles";
+
 /// The new-document line ending on Windows (`windows`) or elsewhere;
 /// [`NEW_DOCUMENT_EOL`] is this platform's. A function so the rule is
 /// tested on every platform.
@@ -3549,6 +3580,7 @@ impl Shell {
         // wouldn't hold across the first startup after a
         // low-cap edit.
         let preferences = load_preferences();
+        codepp_editor::occurrences::set_options(preferences.highlighting);
         let mut recent_files = load_recent_files();
         let recent_cap = preferences.recent_files_history.max_entries as usize;
         if recent_files.truncate_to(recent_cap) {
@@ -3753,6 +3785,7 @@ impl Shell {
         let edge = std::mem::replace(&mut prefs.edge, self.preferences.edge.clone());
         self.preferences = prefs;
         self.set_vertical_edge(ui, edge);
+        codepp_editor::occurrences::set_options(self.preferences.highlighting);
         save_preferences(&self.preferences);
         #[cfg(target_os = "windows")]
         if let Some(updater) = &self.updater {

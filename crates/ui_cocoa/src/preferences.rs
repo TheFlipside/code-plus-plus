@@ -6,7 +6,9 @@
 //! Settings": the columns the editor marks, and "Background mode";
 //! **Recent Files History**
 //! ([`codepp_core::preferences::RecentFilesHistoryConfig`]), which shapes
-//! the File menu's recent-files region; **Security**
+//! the File menu's recent-files region; **Highlighting**
+//! ([`codepp_core::preferences::HighlightingConfig`]), laid out as
+//! Notepad++'s page is; **Security**
 //! ([`codepp_core::preferences::SecurityConfig`]), the guard on plugin
 //! panels' startup commands; and **MISC.**
 //! ([`codepp_core::preferences::MiscConfig`]), the "Auto-updater"
@@ -45,11 +47,12 @@ use objc2_foundation::{
 };
 
 use codepp_core::preferences::{
-    edge_background_mode_applies, filter_edge_text, EdgeConfig, Preferences, RecentFileDisplayMode,
-    RecentFilesHistoryConfig, APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES,
-    AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
-    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP,
-    MAX_ENTRIES_LIMIT,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, HighlightingConfig,
+    HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
+    APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
+    AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
+    EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
+    HIGHLIGHTING_CHECK_COUNT, MAX_ENTRIES_LIMIT,
 };
 
 use crate::menu::Actions;
@@ -60,7 +63,7 @@ use crate::state::with_state;
 /// collide — the same discipline m4a's Find panel had to be corrected to
 /// after its Replace field overlapped its buttons. `HISTORY_HEIGHT` is
 /// what those rows need; the pages are made at least that tall.
-const WIDTH: f64 = 400.0;
+const WIDTH: f64 = 580.0;
 const HISTORY_HEIGHT: f64 = 210.0;
 const ROW: f64 = 24.0;
 const GAP: f64 = 4.0;
@@ -109,6 +112,7 @@ pub(crate) struct Controls {
     /// The Margins/Border/Edge page's "Background mode" checkbox.
     edge_background: Retained<NSButton>,
     history: HistoryControls,
+    highlighting: HighlightingChecks,
     /// The Security page's one switch.
     verify_panel_commands: Retained<NSButton>,
     /// The MISC. page's "Auto-updater" pop-up, one item for each row of
@@ -118,6 +122,9 @@ pub(crate) struct Controls {
     /// [`APPEARANCE_CHOICES`].
     appearance: Retained<NSPopUpButton>,
 }
+
+/// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
+type HighlightingChecks = [Retained<NSButton>; HIGHLIGHTING_CHECK_COUNT];
 
 /// The Recent Files History page's controls.
 struct HistoryControls {
@@ -153,6 +160,7 @@ pub(crate) fn show() {
 
     let mut updated = current.clone();
     updated.recent_files_history = read_back(&controls.history, &current.recent_files_history);
+    updated.highlighting = highlighting_of(&controls.highlighting);
     updated.security.verify_panel_commands = controls.verify_panel_commands.state() != 0;
     // No item selected (-1) is no choice, and changes nothing.
     if let Ok(row) = usize::try_from(controls.auto_updater.indexOfSelectedItem()) {
@@ -179,6 +187,7 @@ pub(crate) fn show() {
         }
         shell.apply_vertical_edge(&mut ui);
     });
+    crate::refresh_highlights();
     if changed {
         // "Enable" takes effect now, not at the next hour.
         crate::updater::preferences_changed();
@@ -216,21 +225,10 @@ pub(crate) fn build_dialog(
     // they are measured before the tab view is sized: every page gets
     // the tallest of the three.
     let help = help_label(VERIFY_PANEL_COMMANDS_HELP, mtm);
-    let required_security_height =
-        security_page_height(fit_to_width(&help, WIDTH - HELP_WIDTH_ALLOWANCE));
-    let updater_help = help_label(
-        if can_self_update {
-            AUTO_UPDATER_HELP
-        } else {
-            AUTO_UPDATER_UNAVAILABLE
-        },
-        mtm,
-    );
-    let required_misc_height =
-        security_page_height(fit_to_width(&updater_help, WIDTH - HELP_WIDTH_ALLOWANCE));
+    let updater_help = help_label(updater_help_text(can_self_update), mtm);
     let appearance_help = help_label(APPEARANCE_HELP, mtm);
-    let required_dark_mode_height =
-        security_page_height(fit_to_width(&appearance_help, WIDTH - HELP_WIDTH_ALLOWANCE));
+    let required =
+        |help: &NSTextField| security_page_height(fit_to_width(help, WIDTH - HELP_WIDTH_ALLOWANCE));
     let tabs = NSTabView::initWithFrame(
         NSTabView::alloc(mtm),
         NSRect::new(
@@ -239,9 +237,10 @@ pub(crate) fn build_dialog(
                 WIDTH,
                 HISTORY_HEIGHT
                     .max(EDGE_PAGE_HEIGHT)
-                    .max(required_security_height)
-                    .max(required_misc_height)
-                    .max(required_dark_mode_height)
+                    .max(HIGHLIGHTING_PAGE_HEIGHT)
+                    .max(required(&help))
+                    .max(required(&updater_help))
+                    .max(required(&appearance_help))
                     + TAB_CHROME,
             ),
         ),
@@ -257,6 +256,15 @@ pub(crate) fn build_dialog(
         &history_page,
         history_height,
         &prefs.recent_files_history,
+        mtm,
+    );
+    let (highlighting_page, highlighting_height) =
+        crate::search::tab_page(HIGHLIGHTING_CATEGORY, &tabs, mtm);
+    let highlighting = build_highlighting_page(
+        &highlighting_page,
+        highlighting_height,
+        prefs.highlighting,
+        actions,
         mtm,
     );
     let (security_page, security_height) = crate::search::tab_page("Security", &tabs, mtm);
@@ -305,11 +313,173 @@ pub(crate) fn build_dialog(
             edge_columns,
             edge_background,
             history,
+            highlighting,
             verify_panel_commands,
             auto_updater,
             appearance,
         },
     )
+}
+
+/// What the MISC. page says beside its pop-up.
+fn updater_help_text(can_self_update: bool) -> &'static str {
+    if can_self_update {
+        AUTO_UPDATER_HELP
+    } else {
+        AUTO_UPDATER_UNAVAILABLE
+    }
+}
+
+/// The height of a box with `rows` checkboxes on the Highlighting page.
+const fn checks_box_height(rows: u8) -> f64 {
+    BOX_CHROME + GAP * 2.0 + ROW * rows as f64
+}
+
+/// The Highlighting page's height: its two boxes on the left, a gap
+/// between. "Smart Highlighting" on the right is as tall: two rows, and the
+/// box "Matching" with three.
+const HIGHLIGHTING_PAGE_HEIGHT: f64 = checks_box_height(2) + GAP * 2.0 + checks_box_height(3);
+
+/// The tag of the Highlighting page's first checkbox; the others follow.
+const HIGHLIGHTING_TAG: isize = 0x0E_D700;
+
+/// The Highlighting page: Notepad++'s frames, "Style All Occurrences of
+/// Token" above "Highlight Matching Tags" on the left, and "Smart
+/// Highlighting" with "Matching" in it on the right, each caption centred.
+/// Checkboxes that have no effect with the others as they are are greyed.
+fn build_highlighting_page(
+    page: &NSView,
+    height: f64,
+    config: HighlightingConfig,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> HighlightingChecks {
+    let column = (page.frame().size.width - GAP * 2.0) / 2.0;
+    let right = column + GAP * 2.0;
+    let below = height - checks_box_height(2) - GAP * 2.0 - checks_box_height(3);
+    let framed = |frame, parent: &NSView, x, y, width, height| {
+        titled_box(
+            HighlightingFrame::title(frame),
+            parent,
+            NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)),
+            mtm,
+        )
+    };
+    let style_all = framed(
+        HighlightingFrame::StyleAll,
+        page,
+        0.0,
+        height - checks_box_height(2),
+        column,
+        checks_box_height(2),
+    );
+    let tags = framed(
+        HighlightingFrame::Tags,
+        page,
+        0.0,
+        below,
+        column,
+        checks_box_height(3),
+    );
+    let smart = framed(
+        HighlightingFrame::Smart,
+        page,
+        right,
+        below,
+        column,
+        height - below,
+    );
+    let inside = smart.frame().size;
+    let matching = framed(
+        HighlightingFrame::Matching,
+        &smart,
+        GAP,
+        GAP,
+        inside.width - GAP * 2.0,
+        checks_box_height(3),
+    );
+
+    let states = config.checks();
+    let checks: HighlightingChecks = std::array::from_fn(|i| {
+        let spec = &HIGHLIGHTING_CHECKS[i];
+        let inside = match spec.frame {
+            HighlightingFrame::StyleAll => &style_all,
+            HighlightingFrame::Tags => &tags,
+            HighlightingFrame::Smart => &smart,
+            HighlightingFrame::Matching => &matching,
+        };
+        let row = HIGHLIGHTING_CHECKS[..i]
+            .iter()
+            .filter(|other| other.frame == spec.frame)
+            .count();
+        let size = inside.frame().size;
+        #[allow(clippy::cast_precision_loss)] // a row of three
+        let y = size.height - GAP - ROW * (row + 1) as f64;
+        let check = check_box(spec.label, GAP, y, size.width - GAP * 2.0, mtm);
+        check.setState(isize::from(states[i]));
+        check.setTag(HIGHLIGHTING_TAG + isize::try_from(i).unwrap_or(0));
+        // SAFETY: a compile-time `sel!` literal that `Actions` implements,
+        // on a target the state holds for the process's life.
+        unsafe {
+            check.setTarget(Some(actions));
+            check.setAction(Some(sel!(codeppPrefsHighlighting:)));
+        }
+        inside.addSubview(&check);
+        check
+    });
+    grey_highlighting(&checks);
+    checks
+}
+
+/// A box titled `title`, its title centred, at `frame` in `parent`. Returns
+/// its content view.
+fn titled_box(
+    title: &str,
+    parent: &NSView,
+    frame: NSRect,
+    mtm: MainThreadMarker,
+) -> Retained<NSView> {
+    let frame = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    frame.setTitle(&NSString::from_str(title));
+    let cell = frame.titleCell();
+    // SAFETY: as in `build_edge_page`.
+    unsafe {
+        let _: () = objc2::msg_send![&*cell, setAlignment: NSTextAlignment::Center];
+    }
+    parent.addSubview(&frame);
+    // As in `build_security_page`: the box is the fallback only so that
+    // there is no panic path in a dialog.
+    frame
+        .contentView()
+        .unwrap_or_else(|| Retained::into_super(frame.clone()))
+}
+
+/// The settings `checks` stand for.
+fn highlighting_of(checks: &HighlightingChecks) -> HighlightingConfig {
+    HighlightingConfig::from_checks(checks.each_ref().map(|check| check.state() != 0))
+}
+
+/// Grey the checkboxes that have no effect with the others as they are.
+fn grey_highlighting(checks: &HighlightingChecks) {
+    let enabled = highlighting_of(checks).checks_enabled();
+    for (check, on) in checks.iter().zip(enabled) {
+        check.setEnabled(on);
+    }
+}
+
+/// A checkbox of the Highlighting page was clicked. The others are found in
+/// the dialog by their tags.
+pub(crate) fn highlighting_clicked(checkbox: &NSButton) {
+    let Some(root) = checkbox.window().and_then(|window| window.contentView()) else {
+        return;
+    };
+    let checks: Vec<Retained<NSButton>> = (HIGHLIGHTING_TAG..)
+        .take(HIGHLIGHTING_CHECK_COUNT)
+        .filter_map(|tag| root.viewWithTag(tag)?.downcast::<NSButton>().ok())
+        .collect();
+    if let Ok(checks) = HighlightingChecks::try_from(checks) {
+        grey_highlighting(&checks);
+    }
 }
 
 /// The column field's height: [`EDGE_FIELD_LINES`] lines of the system

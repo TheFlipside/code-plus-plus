@@ -56,6 +56,10 @@ pub struct Preferences {
     /// Preferences → Recent Files History panel.
     #[serde(rename = "recent-files-history", default)]
     pub recent_files_history: RecentFilesHistoryConfig,
+    /// Preferences → Highlighting panel. A `config.xml` written before it
+    /// existed gets Notepad++'s defaults.
+    #[serde(default)]
+    pub highlighting: HighlightingConfig,
     /// Preferences → Security panel. A `config.xml` written before it
     /// existed has no `<security>` element and gets the defaults — the
     /// guard on, which is the point of defaulting it on.
@@ -73,6 +77,205 @@ pub struct Preferences {
     /// before it existed gets the default: no vertical edge.
     #[serde(default)]
     pub edge: EdgeConfig,
+}
+
+/// The Preferences → Highlighting panel, with Notepad++'s fields and
+/// defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightingConfig {
+    /// "Style All Occurrences of Token": how Search → Style All Occurrences
+    /// of Token looks for the token.
+    #[serde(rename = "style-all", default)]
+    pub style_all: StyleAllConfig,
+    /// "Highlight Matching Tags": the HTML or XML tag the caret is in, and
+    /// the one it goes with.
+    #[serde(rename = "matching-tags", default)]
+    pub tags: MatchingTagsConfig,
+    /// "Smart Highlighting": the other occurrences of what is selected.
+    #[serde(default)]
+    pub smart: SmartHighlightingConfig,
+}
+
+/// See [`HighlightingConfig::style_all`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StyleAllConfig {
+    /// Tell upper from lower case.
+    #[serde(rename = "match-case")]
+    pub match_case: bool,
+    /// Whole words only.
+    #[serde(rename = "whole-word")]
+    pub whole_word: bool,
+}
+
+impl Default for StyleAllConfig {
+    fn default() -> Self {
+        Self {
+            match_case: false,
+            whole_word: true,
+        }
+    }
+}
+
+/// See [`HighlightingConfig::tags`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MatchingTagsConfig {
+    /// Highlight matching tags at all.
+    pub enabled: bool,
+    /// The attributes of the tag as well.
+    pub attributes: bool,
+    /// Tags inside comments and PHP or ASP code as well.
+    #[serde(rename = "comment-php-asp")]
+    pub other_zones: bool,
+}
+
+impl Default for MatchingTagsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            attributes: true,
+            other_zones: false,
+        }
+    }
+}
+
+/// See [`HighlightingConfig::smart`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // one for each checkbox
+pub struct SmartHighlightingConfig {
+    /// Highlight what is selected at all.
+    pub enabled: bool,
+    /// In the document the other view shows as well.
+    #[serde(rename = "another-view")]
+    pub another_view: bool,
+    /// Tell upper from lower case.
+    #[serde(rename = "match-case")]
+    pub match_case: bool,
+    /// Whole words only.
+    #[serde(rename = "whole-word")]
+    pub whole_word: bool,
+    /// Take the two above from the Find dialog's checkboxes instead.
+    #[serde(rename = "find-settings")]
+    pub find_settings: bool,
+}
+
+impl Default for SmartHighlightingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            another_view: false,
+            match_case: false,
+            whole_word: true,
+            find_settings: false,
+        }
+    }
+}
+
+/// The category's row in the Preferences category list.
+pub const HIGHLIGHTING_CATEGORY: &str = "Highlighting";
+
+/// A frame of the Highlighting page. "Matching" sits inside "Smart
+/// Highlighting".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightingFrame {
+    StyleAll,
+    Tags,
+    Smart,
+    Matching,
+}
+
+impl HighlightingFrame {
+    /// The frame's caption.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::StyleAll => "Style All Occurrences of Token",
+            Self::Tags => "Highlight Matching Tags",
+            Self::Smart => "Smart Highlighting",
+            Self::Matching => "Matching",
+        }
+    }
+}
+
+/// A checkbox of the Highlighting page: its frame, its label and its
+/// setting.
+pub struct HighlightingCheck {
+    pub frame: HighlightingFrame,
+    pub label: &'static str,
+    /// The setting it shows and changes.
+    pub field: fn(&mut HighlightingConfig) -> &mut bool,
+}
+
+/// How many checkboxes the Highlighting page has.
+pub const HIGHLIGHTING_CHECK_COUNT: usize = 10;
+
+/// The Highlighting page's checkboxes, each frame's in order from its top.
+/// Every backend builds its page from these.
+pub const HIGHLIGHTING_CHECKS: [HighlightingCheck; HIGHLIGHTING_CHECK_COUNT] = {
+    use HighlightingFrame::{Matching, Smart, StyleAll, Tags};
+    const fn check(
+        frame: HighlightingFrame,
+        label: &'static str,
+        field: fn(&mut HighlightingConfig) -> &mut bool,
+    ) -> HighlightingCheck {
+        HighlightingCheck {
+            frame,
+            label,
+            field,
+        }
+    }
+    [
+        check(StyleAll, "Match case", |c| &mut c.style_all.match_case),
+        check(StyleAll, "Match whole word only", |c| {
+            &mut c.style_all.whole_word
+        }),
+        check(Tags, "Enable", |c| &mut c.tags.enabled),
+        check(Tags, "Highlight tag attributes", |c| &mut c.tags.attributes),
+        check(Tags, "Highlight comment/php/asp zone", |c| {
+            &mut c.tags.other_zones
+        }),
+        check(Smart, "Enable", |c| &mut c.smart.enabled),
+        check(Smart, "Highlight another view", |c| {
+            &mut c.smart.another_view
+        }),
+        check(Matching, "Match case", |c| &mut c.smart.match_case),
+        check(Matching, "Match whole word only", |c| {
+            &mut c.smart.whole_word
+        }),
+        check(Matching, "Use Find dialog settings", |c| {
+            &mut c.smart.find_settings
+        }),
+    ]
+};
+
+impl HighlightingConfig {
+    /// The checkboxes' states, in [`HIGHLIGHTING_CHECKS`]' order.
+    #[must_use]
+    pub fn checks(mut self) -> [bool; HIGHLIGHTING_CHECK_COUNT] {
+        std::array::from_fn(|i| *(HIGHLIGHTING_CHECKS[i].field)(&mut self))
+    }
+
+    /// The settings the checkboxes' states stand for.
+    #[must_use]
+    pub fn from_checks(checks: [bool; HIGHLIGHTING_CHECK_COUNT]) -> Self {
+        let mut config = Self::default();
+        for (check, on) in HIGHLIGHTING_CHECKS.iter().zip(checks) {
+            *(check.field)(&mut config) = on;
+        }
+        config
+    }
+
+    /// Which checkboxes take effect with these settings, and so are
+    /// enabled: a frame's "Enable" switches the others off with it, and
+    /// "Use Find dialog settings" the two it replaces.
+    #[must_use]
+    pub fn checks_enabled(self) -> [bool; HIGHLIGHTING_CHECK_COUNT] {
+        let (tags, smart) = (self.tags.enabled, self.smart.enabled);
+        let own = smart && !self.smart.find_settings;
+        [true, true, true, tags, tags, true, smart, own, own, smart]
+    }
 }
 
 /// The Preferences → Margins/Border/Edge panel's "Vertical Edge
@@ -690,6 +893,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_highlighting_page_has_notepad_plus_plus_defaults() {
+        let config = HighlightingConfig::default();
+        assert_eq!(
+            config.checks(),
+            [false, true, true, true, false, true, false, false, true, false]
+        );
+        // Every checkbox has a setting of its own, and is read back.
+        for i in 0..HIGHLIGHTING_CHECK_COUNT {
+            let mut checks = config.checks();
+            checks[i] = !checks[i];
+            let changed = HighlightingConfig::from_checks(checks);
+            assert_ne!(changed, config, "{i}");
+            assert_eq!(changed.checks(), checks, "{i}");
+        }
+    }
+
+    #[test]
+    fn highlighting_checkboxes_without_effect_are_greyed() {
+        let enabled = |i: usize| {
+            let mut checks = HighlightingConfig::default().checks();
+            checks[i] = !checks[i];
+            HighlightingConfig::from_checks(checks).checks_enabled()
+        };
+        assert_eq!(HighlightingConfig::default().checks_enabled(), [true; 10]);
+        let off = |greyed: &[usize]| std::array::from_fn::<bool, 10, _>(|i| !greyed.contains(&i));
+        assert_eq!(enabled(2), off(&[3, 4]));
+        assert_eq!(enabled(5), off(&[6, 7, 8, 9]));
+        assert_eq!(enabled(9), off(&[7, 8]));
+    }
+
+    #[test]
+    fn highlighting_is_kept_in_config_xml() {
+        let mut checks = HighlightingConfig::default().checks();
+        for on in &mut checks {
+            *on = !*on;
+        }
+        let prefs = Preferences {
+            highlighting: HighlightingConfig::from_checks(checks),
+            ..Preferences::default()
+        };
+        let xml = crate::xml::to_document(&prefs).unwrap();
+        assert_eq!(quick_xml::de::from_str::<Preferences>(&xml).unwrap(), prefs);
+        // An older file, and one with a field missing.
+        let old: Preferences = quick_xml::de::from_str("<preferences/>").unwrap();
+        assert_eq!(old.highlighting, HighlightingConfig::default());
+        let part: Preferences = quick_xml::de::from_str(
+            "<preferences><highlighting><smart><match-case>true</match-case></smart>\
+             </highlighting></preferences>",
+        )
+        .unwrap();
+        assert!(part.highlighting.smart.match_case && part.highlighting.smart.whole_word);
+    }
+
+    #[test]
     fn defaults_match_notepadpp_first_launch() {
         let p = Preferences::default();
         assert!(p.recent_files_history.enabled);
@@ -1001,6 +1258,7 @@ mod tests {
                 display_mode: RecentFileDisplayMode::CustomMaxLength,
                 custom_max_length: 120,
             },
+            highlighting: HighlightingConfig::from_checks([true; HIGHLIGHTING_CHECK_COUNT]),
             security: SecurityConfig {
                 verify_panel_commands: false,
             },

@@ -628,6 +628,28 @@ define_class!(
             });
         }
 
+        /// Search → Style All Occurrences of Token; the tag is the style.
+        #[unsafe(method(codeppStyleToken:))]
+        fn style_token(&self, sender: Option<&NSMenuItem>) {
+            crate::at_callback_boundary("menu:styleToken", (), || {
+                if let Some(style) = sender.and_then(|s| usize::try_from(s.tag()).ok()) {
+                    crate::style_token(style);
+                }
+            });
+        }
+
+        /// Search → Clear Style; the tag is the style, and the one after the
+        /// last stands for every style.
+        #[unsafe(method(codeppClearTokenStyle:))]
+        fn clear_token_style(&self, sender: Option<&NSMenuItem>) {
+            crate::at_callback_boundary("menu:clearTokenStyle", (), || {
+                if let Some(style) = sender.and_then(|s| usize::try_from(s.tag()).ok()) {
+                    let one = style < codepp_editor::occurrences::TOKEN_STYLES;
+                    crate::clear_token_styles(one.then_some(style));
+                }
+            });
+        }
+
         #[unsafe(method(codeppSetLanguage:))]
         fn set_language(&self, sender: Option<&NSMenuItem>) {
             crate::at_callback_boundary("menu:setLanguage", (), || {
@@ -660,6 +682,23 @@ define_class!(
         /// dialog closes.
         #[unsafe(method(codeppPrefsDisplayMode:))]
         fn prefs_display_mode(&self, _sender: Option<&NSObject>) {}
+
+        /// A checkbox of the Preferences dialog's Highlighting page: grey
+        /// those that have no effect now.
+        #[unsafe(method(codeppPrefsHighlighting:))]
+        fn prefs_highlighting(&self, sender: Option<&NSButton>) {
+            crate::at_callback_boundary("menu:prefsHighlighting", (), || {
+                if let Some(checkbox) = sender {
+                    crate::preferences::highlighting_clicked(checkbox);
+                }
+            });
+        }
+
+        /// The Find panel's "Match case" or "Whole word".
+        #[unsafe(method(codeppFindOption:))]
+        fn find_option(&self, _sender: Option<&NSObject>) {
+            crate::at_callback_boundary("search:option", (), crate::search::options_changed);
+        }
 
         /// The Preferences dialog's "Background mode" checkbox: show the
         /// edge at once (`preferences::edge_background_clicked`).
@@ -1549,6 +1588,28 @@ fn build_search_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMen
         "l",
         Some(actions),
     );
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let clear_all = [codepp_shell::CLEAR_STYLES_ROW];
+    for ((title, rows), action, last) in [
+        (
+            codepp_shell::STYLE_TOKEN_MENU,
+            sel!(codeppStyleToken:),
+            &[][..],
+        ),
+        (
+            codepp_shell::CLEAR_STYLE_MENU,
+            sel!(codeppClearTokenStyle:),
+            &clear_all[..],
+        ),
+    ] {
+        let (parent, styles) = submenu(title, mtm);
+        // A row's tag is its style; "Clear all Styles" follows the last.
+        for (tag, label) in rows.iter().chain(last).enumerate() {
+            let row = add(&styles, mtm, label, action, "", Some(actions));
+            row.setTag(isize::try_from(tag).unwrap_or(isize::MAX));
+        }
+        menu.addItem(&parent);
+    }
     item
 }
 

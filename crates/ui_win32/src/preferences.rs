@@ -5,11 +5,13 @@
 //! N++'s Preferences box: left-side category listbox + right-side
 //! per-category panel + bottom Close button.
 //!
-//! Five categories today: **Margins/Border/Edge**, which holds the
+//! Six categories today: **Margins/Border/Edge**, which holds the
 //! "Vertical Edge Settings" (`codepp_core::preferences::EdgeConfig`): the
 //! columns the editor marks with a line, and "Background mode", which
 //! colours the text past a single column instead; **Recent Files
-//! History**; **Security**,
+//! History**; **Highlighting**
+//! (`codepp_core::preferences::HighlightingConfig`), laid out as
+//! Notepad++'s page is; **Security**,
 //! which Notepad++ does not have — it holds the switch for the check
 //! on plugin panels' startup commands (`codepp_core::dock::CommandSeal`);
 //! **MISC.**, which holds the "Auto-updater" drop-down
@@ -18,7 +20,7 @@
 //! dark-mode entry). Every other N++ Preferences pane (General,
 //! Toolbar, Tab Bar, Editing 1/2, the rest of Margins/Border/Edge, New
 //! Document, Default Directory, File Association, Language,
-//! Indentation, Highlighting, Print, Searching, Backup,
+//! Indentation, Print, Searching, Backup,
 //! Auto-Completion, Multi-Instance & Date, Delimiter, Performance,
 //! Cloud & Link, Search Engine, and the rest of MISC.) is a future
 //! commit — each adds a listbox row, a page of controls, and an entry
@@ -64,11 +66,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use codepp_core::preferences::{
-    edge_background_mode_applies, filter_edge_text, EdgeConfig, Preferences, RecentFileDisplayMode,
-    APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
-    AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
-    EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, MAX_EDGE_TEXT_CHARS,
-    MAX_ENTRIES_LIMIT,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, HighlightingConfig,
+    HighlightingFrame, Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES, APPEARANCE_HELP,
+    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
+    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
+    EDGE_FRAME_TITLE, EDGE_HELP, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
+    HIGHLIGHTING_CHECK_COUNT, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
 };
 
 use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
@@ -98,13 +101,18 @@ const IDC_PREFS_EDGE_COLUMNS: u16 = 912;
 const IDC_PREFS_EDGE_BACKGROUND: u16 = 913;
 const IDC_PREFS_EDGE_HELP: u16 = 914;
 const IDC_PREFS_EDGE_UNDERLINE: u16 = 915;
+/// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
+const IDC_PREFS_HIGHLIGHTING_FIRST: u16 = 920;
+const IDC_PREFS_HIGHLIGHTING_LAST: u16 =
+    IDC_PREFS_HIGHLIGHTING_FIRST + HIGHLIGHTING_CHECK_COUNT as u16 - 1;
 
 /// The category list's rows, in order. A row's index is its page's
 /// index in [`PrefsState::pages`]. Margins/Border/Edge is first, so the
 /// dialog opens on it.
-const CATEGORIES: [&str; 5] = [
+const CATEGORIES: [&str; 6] = [
     EDGE_CATEGORY,
     "Recent Files History",
+    HIGHLIGHTING_CATEGORY,
     "Security",
     "MISC.",
     "Dark Mode",
@@ -175,7 +183,7 @@ struct PrefsState {
     /// [`CATEGORIES`]. Only the selected page's are shown; the dialog
     /// manager skips hidden controls when tabbing, so the others are
     /// out of the way entirely.
-    pages: [Vec<HWND>; 5],
+    pages: [Vec<HWND>; 6],
 }
 
 /// Show the Preferences dialog modally. On close returns the
@@ -463,6 +471,12 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
                 sync_state_from_controls(hwnd);
                 preview_edge(hwnd);
             }
+            IDC_PREFS_HIGHLIGHTING_FIRST..=IDC_PREFS_HIGHLIGHTING_LAST
+                if u32::from(notify) == BN_CLICKED =>
+            {
+                sync_state_from_controls(hwnd);
+                enable_highlighting_checks(hwnd);
+            }
             // `CBN_SELCHANGE` has `LBN_SELCHANGE`'s value, which is how
             // it gets past the dialog procedure's filter.
             IDC_PREFS_AUTO_UPDATER if notify == CBN_SELCHANGE => {
@@ -527,6 +541,11 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
 
         state.prefs.security.verify_panel_commands = is_checked(state.hwnd_verify_panel_commands);
 
+        if let Some(checks) = highlighting_checks(hwnd) {
+            state.prefs.highlighting =
+                HighlightingConfig::from_checks(checks.map(|c| is_checked(c)));
+        }
+
         // `CB_ERR` (-1), nothing selected, is no row, and changes
         // nothing. Nor does a drop-down that was never created: a
         // message to no window answers 0, which is the "Disable" row.
@@ -550,6 +569,34 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
             let text = read_edit_text(state.hwnd_edge_columns);
             state.prefs.edge.set_columns_text(&text);
             state.prefs.edge.background_mode = is_checked(state.hwnd_edge_background);
+        }
+    }
+}
+
+/// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order, or
+/// `None` if one is not there.
+unsafe fn highlighting_checks(hwnd: HWND) -> Option<[HWND; HIGHLIGHTING_CHECK_COUNT]> {
+    let checks = std::array::from_fn(|i| {
+        let id = i32::from(IDC_PREFS_HIGHLIGHTING_FIRST) + i as i32;
+        unsafe { GetDlgItem(Some(hwnd), id) }.unwrap_or_default()
+    });
+    checks
+        .iter()
+        .all(|check: &HWND| !check.is_invalid())
+        .then_some(checks)
+}
+
+/// Grey the Highlighting page's checkboxes that have no effect with the
+/// others as they are.
+unsafe fn enable_highlighting_checks(hwnd: HWND) {
+    unsafe {
+        let Some(checks) = highlighting_checks(hwnd) else {
+            return;
+        };
+        let states = checks.map(|check| is_checked(check));
+        let enabled = HighlightingConfig::from_checks(states).checks_enabled();
+        for (check, on) in checks.into_iter().zip(enabled) {
+            let _ = EnableWindow(check, on);
         }
     }
 }
@@ -1029,7 +1076,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(verify_help, font);
-        state.pages[2] = vec![group_security, group_security_title, verify, verify_help];
+        state.pages[3] = vec![group_security, group_security_title, verify, verify_help];
 
         // MISC. page, created hidden like the Security page.
         const MISC_H: i32 = GROUP_TOP_H + 36;
@@ -1110,7 +1157,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(updater_help, font);
-        state.pages[3] = vec![
+        state.pages[4] = vec![
             group_misc,
             group_misc_title,
             lbl_updater,
@@ -1189,7 +1236,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(appearance_help, font);
-        state.pages[4] = vec![
+        state.pages[5] = vec![
             group_dark,
             group_dark_title,
             lbl_appearance,
@@ -1208,6 +1255,9 @@ unsafe fn populate_controls(hwnd: HWND) {
             GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_BACKGROUND)).unwrap_or_default();
         state.hwnd_edge_underline =
             GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_UNDERLINE)).unwrap_or_default();
+
+        let highlighting = state.prefs.highlighting;
+        state.pages[2] = build_highlighting_page(hwnd, highlighting, font, PANEL_X, PANEL_Y);
 
         // 4. Bottom-centred Close button.
         const CLOSE_W: i32 = 96;
@@ -1228,6 +1278,95 @@ unsafe fn populate_controls(hwnd: HWND) {
 
         // Every page but the selected one hidden.
         show_selected_page(hwnd);
+    }
+}
+
+/// Where each frame of the Highlighting page sits in the panel, its width
+/// and its height: Notepad++'s page, pixel for pixel. "Matching" is in
+/// "Smart Highlighting".
+const HIGHLIGHTING_FRAMES: [(HighlightingFrame, i32, i32, i32, i32); 4] = [
+    (HighlightingFrame::StyleAll, 0, 0, 233, 66),
+    (HighlightingFrame::Tags, 0, 83, 233, 88),
+    (HighlightingFrame::Smart, 247, 0, 257, 171),
+    (HighlightingFrame::Matching, 258, 71, 236, 88),
+];
+
+/// The Highlighting page: its frames, each caption centred on the frame's
+/// top line, and in them the checkboxes of [`HIGHLIGHTING_CHECKS`]. Created
+/// hidden; returns its controls for [`PrefsState::pages`]. The checkboxes
+/// are found again by their ids.
+unsafe fn build_highlighting_page(
+    hwnd: HWND,
+    config: HighlightingConfig,
+    font: HFONT,
+    panel_x: i32,
+    panel_y: i32,
+) -> Vec<HWND> {
+    const CAPTION_H: i32 = 18;
+    const CHECK_X: i32 = 8;
+    const CHECK_Y: i32 = 12;
+    const CHECK_H: i32 = 22;
+    const ROW_H: i32 = 25;
+    unsafe {
+        let mut page = Vec::new();
+        let mut first = 0;
+        for (frame, x, y, w, h) in HIGHLIGHTING_FRAMES {
+            let (x, y) = (panel_x + x, panel_y + y);
+            page.push(create_child(
+                hwnd,
+                windows::core::w!("STATIC"),
+                None,
+                WS_CHILD | WINDOW_STYLE(SS_ETCHEDFRAME),
+                x,
+                y,
+                w,
+                h,
+                0,
+            ));
+            // As wide as its text, so the line shows on both sides of it.
+            let caption = format!(" {} ", frame.title());
+            let caption_w = text_metrics(hwnd, font, &caption).0 + 2;
+            page.push(create_child(
+                hwnd,
+                windows::core::w!("STATIC"),
+                Some(&caption),
+                WS_CHILD | WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE),
+                x + (w - caption_w) / 2,
+                y - CAPTION_H / 2,
+                caption_w,
+                CAPTION_H,
+                0,
+            ));
+            let rows = HIGHLIGHTING_CHECKS[first..]
+                .iter()
+                .take_while(|check| check.frame == frame);
+            let mut next = first;
+            for check in rows {
+                page.push(create_child(
+                    hwnd,
+                    windows::core::w!("BUTTON"),
+                    Some(check.label),
+                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                    x + CHECK_X,
+                    y + CHECK_Y + ROW_H * (next - first) as i32,
+                    w - 2 * CHECK_X,
+                    CHECK_H,
+                    IDC_PREFS_HIGHLIGHTING_FIRST + next as u16,
+                ));
+                next += 1;
+            }
+            first = next;
+        }
+        for &control in &page {
+            set_font(control, font);
+        }
+        if let Some(checks) = highlighting_checks(hwnd) {
+            for (check, on) in checks.into_iter().zip(config.checks()) {
+                set_checked(check, on);
+            }
+        }
+        enable_highlighting_checks(hwnd);
+        page
     }
 }
 

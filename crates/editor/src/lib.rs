@@ -70,7 +70,9 @@ pub mod theme;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod udl_paint;
 
+pub mod occurrences;
 pub mod plumbing;
+mod tags;
 pub use plumbing::{host_plumbing, HostPlumbing};
 
 pub mod external;

@@ -102,6 +102,14 @@ impl WindowState {
             .unwrap_or(self.main_editor)
     }
 
+    /// The other view than `pane`'s, if both are shown.
+    pub(crate) fn shown_beside(&self, pane: Pane) -> Option<EditorHandle> {
+        self.shell
+            .both_panes_shown()
+            .then(|| self.view(pane.other()))
+            .flatten()
+    }
+
     /// `pane`'s editor, or `None` for a second view not made yet.
     pub(crate) fn view(&self, pane: Pane) -> Option<EditorHandle> {
         match pane {

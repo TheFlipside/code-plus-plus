@@ -155,6 +155,7 @@ fn apply_predefined_styles(editor: &EditorHandle, palette: &codepp_editor::theme
     // them, but set here so the startup styling and every change of
     // scheme both reach them.
     codepp_editor::theme::apply_caret_and_selection(editor, palette);
+    editor.style_highlights(&palette.highlights);
 }
 
 /// What a fresh document bound to `editor` needs, being per-document state
@@ -341,6 +342,7 @@ impl UiPlatform for GtkUi {
         self.docmap_editor.style_set_fore(STYLE_DEFAULT, fg);
         self.docmap_editor.style_set_back(STYLE_DEFAULT, bg);
         self.docmap_editor.style_clear_all();
+        self.docmap_editor.style_highlights(&palette.highlights);
 
         // Win32 applies window transparency via WS_EX_LAYERED; the GTK
         // equivalent is the toplevel's opacity, which the compositor

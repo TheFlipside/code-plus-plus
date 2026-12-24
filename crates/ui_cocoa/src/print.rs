@@ -319,11 +319,13 @@ fn format_range(
             cp_max: to,
         },
     };
-    editor.send(
-        SCI_FORMATRANGEFULL,
-        draw,
-        std::ptr::from_mut(&mut range) as isize,
-    )
+    editor.without_highlights(|| {
+        editor.send(
+            SCI_FORMATRANGEFULL,
+            draw,
+            std::ptr::from_mut(&mut range) as isize,
+        )
+    })
 }
 
 /// Measure how far one page reaches from `cp`, against a scratch bitmap

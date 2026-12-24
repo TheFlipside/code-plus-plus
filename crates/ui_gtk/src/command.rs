@@ -181,6 +181,8 @@ fn carry_out(command: &HostCommand) {
         H::Replace => search::show_replace(),
         H::FindInFiles => search::show_find_in_files(),
         H::GoToLine => search::show_goto(),
+        H::StyleToken(style) => menu::style_token(*style),
+        H::ClearTokenStyle(style) => menu::clear_token_styles(*style),
         H::ToggleView(toggle) => {
             let toggle = *toggle;
             menu::toggle_view_setting(move |v| match toggle {

@@ -103,6 +103,19 @@ pub struct FindReplaceDialog {
     status: Retained<NSTextField>,
 }
 
+/// "Match case" or "Whole word" was clicked: smart highlighting can follow
+/// them (Preferences → Highlighting).
+pub(crate) fn options_changed() {
+    let flags = with_state(|st| st.find_replace.as_ref().map(FindReplaceDialog::flags)).flatten();
+    if let Some(flags) = flags {
+        codepp_editor::occurrences::set_find_options(
+            flags.contains(SearchFlags::MATCH_CASE),
+            flags.contains(SearchFlags::WHOLE_WORD),
+        );
+        crate::refresh_highlights();
+    }
+}
+
 impl FindReplaceDialog {
     /// The option checkboxes as a [`SearchFlags`].
     fn flags(&self) -> SearchFlags {
@@ -614,6 +627,14 @@ fn build_panel(mtm: MainThreadMarker) -> Option<FindReplaceDialog> {
     let column = (PANEL_WIDTH - MARGIN - options_x) / 3.0;
     let match_case = checkbox(&content, "Match case", options_x, y, column, mtm);
     let whole_word = checkbox(&content, "Whole word", options_x + column, y, column, mtm);
+    for option in [&match_case, &whole_word] {
+        // SAFETY: a compile-time `sel!` literal that `Actions` implements,
+        // on a target the state holds for the process's life.
+        unsafe {
+            option.setTarget(Some(&actions));
+            option.setAction(Some(sel!(codeppFindOption:)));
+        }
+    }
     let regex = checkbox(
         &content,
         "Regular expression",

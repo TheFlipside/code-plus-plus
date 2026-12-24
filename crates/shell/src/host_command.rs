@@ -91,6 +91,11 @@ pub enum HostCommand {
     FindInFiles,
     /// Search → Go To.
     GoToLine,
+    /// Search → Style All Occurrences of Token, in this style, counted from
+    /// 0.
+    StyleToken(usize),
+    /// Search → Clear Style, of this style or of every one.
+    ClearTokenStyle(Option<usize>),
     /// Flip one of the View menu's toggles.
     ToggleView(ViewToggle),
     /// View → Zoom In.
@@ -281,6 +286,17 @@ const LANGUAGE_COMMANDS: &[(i32, LangType)] = &[
     (IDM_LANG_STTXT, lang::L_STTXT),
 ];
 
+/// Search → Style All Occurrences of Token or Clear Style for one style. A
+/// style's two commands follow each other, the one that sets it first.
+fn token_style(id: i32) -> Option<HostCommand> {
+    let nth = usize::try_from(id - IDM_SEARCH_MARKALLEXT1).ok()?;
+    Some(if nth % 2 == 0 {
+        HostCommand::StyleToken(nth / 2)
+    } else {
+        HostCommand::ClearTokenStyle(Some(nth / 2))
+    })
+}
+
 /// The Code++ command Notepad++'s menu command `id` stands for, or `None`
 /// for an id Notepad++ gives a command Code++ does not have, or gives
 /// none.
@@ -342,6 +358,8 @@ pub fn host_command(id: i32) -> Option<HostCommand> {
         IDM_SEARCH_REPLACE => H::Replace,
         IDM_SEARCH_FINDINFILES => H::FindInFiles,
         IDM_SEARCH_GOTOLINE => H::GoToLine,
+        IDM_SEARCH_MARKALLEXT1..=IDM_SEARCH_UNMARKALLEXT5 => token_style(id)?,
+        IDM_SEARCH_CLEARALLMARKS => H::ClearTokenStyle(None),
 
         IDM_VIEW_WRAP => H::ToggleView(ViewToggle::WordWrap),
         IDM_VIEW_TAB_SPACE => H::ToggleView(ViewToggle::Whitespace),
@@ -653,6 +671,11 @@ mod tests {
             (43_004, H::GoToLine),
             (43_010, H::FindPrevious),
             (43_013, H::FindInFiles),
+            (43_022, H::StyleToken(0)),
+            (43_023, H::ClearTokenStyle(Some(0))),
+            (43_030, H::StyleToken(4)),
+            (43_031, H::ClearTokenStyle(Some(4))),
+            (43_032, H::ClearTokenStyle(None)),
             (44_019, H::ToggleView(ViewToggle::AllCharacters)),
             (44_020, H::ToggleView(ViewToggle::IndentGuides)),
             (44_022, H::ToggleView(ViewToggle::WordWrap)),

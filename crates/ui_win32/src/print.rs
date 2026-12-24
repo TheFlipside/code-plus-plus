@@ -790,11 +790,13 @@ pub(crate) fn render_one_page(
     // SAFETY: fr fully init'd; `SCI_FORMATRANGEFULL` doesn't retain
     // the pointer; `hdc` remains valid until the surrounding
     // `PrintJob` drops.
-    let _ = editor.send(
-        SCI_FORMATRANGEFULL,
-        1, /* wparam=1 => draw */
-        &raw mut fr as isize,
-    );
+    let _ = editor.without_highlights(|| {
+        editor.send(
+            SCI_FORMATRANGEFULL,
+            1, /* wparam=1 => draw */
+            &raw mut fr as isize,
+        )
+    });
 }
 
 /// Free Scintilla's per-print format cache. Called once at the end of

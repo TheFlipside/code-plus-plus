@@ -449,6 +449,21 @@ fn build_dialog() -> FindReplaceDialog {
     let match_case = gtk::CheckButton::with_label("Match case");
     let whole_word = gtk::CheckButton::with_label("Whole word");
     let regex = gtk::CheckButton::with_label("Regular expression");
+    // Smart highlighting can follow these two (Preferences → Highlighting).
+    for option in [&match_case, &whole_word] {
+        let (case, word) = (match_case.downgrade(), whole_word.downgrade());
+        option.connect_toggled(move |_| {
+            crate::at_callback_boundary("search:option:toggled", (), || {
+                if let (Some(case), Some(word)) = (case.upgrade(), word.upgrade()) {
+                    codepp_editor::occurrences::set_find_options(
+                        case.is_active(),
+                        word.is_active(),
+                    );
+                    crate::menu::refresh_highlights();
+                }
+            });
+        });
+    }
     let opts = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     opts.pack_start(&match_case, false, false, 0);
     opts.pack_start(&whole_word, false, false, 0);

@@ -462,6 +462,22 @@ pub struct Palette {
     /// background mode (Preferences → Margins/Border/Edge). Text in the
     /// default foreground reads on it.
     pub edge: u32,
+    /// Behind what [`crate::occurrences`] marks.
+    pub highlights: Highlights,
+}
+
+/// The backgrounds of what [`crate::occurrences`] marks. Text in the default
+/// foreground reads on each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Highlights {
+    /// The other occurrences of what is selected.
+    pub occurrence: u32,
+    /// The tag the caret is in and the one it goes with.
+    pub tag: u32,
+    /// Those tags' attributes.
+    pub tag_attribute: u32,
+    /// Style All Occurrences of Token, the first style's first.
+    pub tokens: [u32; crate::occurrences::TOKEN_STYLES],
 }
 
 /// The light scheme: the editor's colours as they have always been.
@@ -484,6 +500,7 @@ pub const LIGHT: Palette = Palette {
     caret: None,
     selection_back: None,
     edge: EDGE_LIGHT,
+    highlights: HIGHLIGHTS_LIGHT,
 };
 
 /// The dark scheme. Code++'s own choice, in the manner of VS Code's
@@ -514,6 +531,33 @@ pub const DARK: Palette = Palette {
     caret: Some(0x00_DC_DC_DC),
     selection_back: Some(0x00_78_4F_26), // #264F78
     edge: 0x00_60_5A_1F,                 // #1F5A60 dark cyan
+    highlights: Highlights {
+        occurrence: 0x00_3C_5C_2E,    // #2E5C3C dark green
+        tag: 0x00_78_3A_4B,           // #4B3A78 dark violet
+        tag_attribute: 0x00_1E_4A_50, // #504A1E dark yellow
+        tokens: [
+            0x00_66_5C_1F, // #1F5C66 dark cyan
+            0x00_1A_46_70, // #70461A dark orange
+            0x00_14_54_5A, // #5A5414 dark yellow
+            0x00_80_3A_5A, // #5A3A80 dark violet
+            0x00_24_5E_24, // #245E24 dark green
+        ],
+    },
+};
+
+/// The light scheme's highlights: light green for the other occurrences,
+/// and paler shades of the hues Notepad++'s default theme gives the rest.
+pub const HIGHLIGHTS_LIGHT: Highlights = Highlights {
+    occurrence: 0x00_B4_EE_B4,    // #B4EEB4
+    tag: 0x00_FF_C4_D8,           // #D8C4FF
+    tag_attribute: 0x00_A0_F2_FF, // #FFF2A0
+    tokens: [
+        0x00_FF_FF_80, // #80FFFF cyan
+        0x00_70_B8_FF, // #FFB870 orange
+        0x00_50_F0_FF, // #FFF050 yellow
+        0x00_FF_A8_CC, // #CCA8FF violet
+        0x00_80_D8_80, // #80D880 green
+    ],
 };
 
 /// The light scheme's vertical edge: light cyan, #80FFFF, the colour
@@ -31822,6 +31866,7 @@ mod palette_tests {
                 caret: None,
                 selection_back: None,
                 edge: super::EDGE_LIGHT,
+                highlights: super::HIGHLIGHTS_LIGHT,
             }
         );
         // The values themselves, so moving a constant fails here too.
@@ -31916,6 +31961,24 @@ mod palette_tests {
         let fg = to_colorref(codepp_core::styles::DARK_DEFAULT_FG);
         let ratio = contrast(fg, selection);
         assert!(ratio >= MIN_TEXT_CONTRAST, "selected text: {ratio:.2}");
+    }
+
+    /// Text in each scheme's default foreground reads on everything that is
+    /// highlighted.
+    #[test]
+    fn default_text_reads_on_every_highlight() {
+        for (fg, marks) in [
+            (codepp_core::styles::LIGHT_DEFAULT_FG, LIGHT.highlights),
+            (codepp_core::styles::DARK_DEFAULT_FG, DARK.highlights),
+        ] {
+            for back in [marks.occurrence, marks.tag, marks.tag_attribute]
+                .into_iter()
+                .chain(marks.tokens)
+            {
+                let ratio = contrast(to_colorref(fg), back);
+                assert!(ratio >= MIN_TEXT_CONTRAST, "{back:06x}: {ratio:.2}");
+            }
+        }
     }
 
     /// Text in each scheme's default foreground reads on its edge colour,

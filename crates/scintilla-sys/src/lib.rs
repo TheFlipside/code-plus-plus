@@ -384,6 +384,44 @@ pub struct Sci_CharacterRangeFull {
     pub cp_max: sptr_t,
 }
 
+/// `struct Sci_TextToFindFull` from `Scintilla.h` — the `lparam` payload
+/// for [`SCI_FINDTEXTFULL`]. Layout is ABI-critical.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Sci_TextToFindFull {
+    /// The range to search.
+    pub chrg: Sci_CharacterRangeFull,
+    /// The text to find, NUL-terminated.
+    pub text: *const core::ffi::c_char,
+    /// Written on a match: where it starts and ends.
+    pub chrg_text: Sci_CharacterRangeFull,
+}
+
+/// `struct Sci_TextRangeFull` from `Scintilla.h` — the `lparam` payload for
+/// [`SCI_GETSTYLEDTEXTFULL`]. Layout is ABI-critical.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Sci_TextRangeFull {
+    /// The range to read.
+    pub chrg: Sci_CharacterRangeFull,
+    /// Where it is written.
+    pub text: *mut core::ffi::c_char,
+}
+
+/// `SCI_GETSTYLEDTEXTFULL(<unused>, Sci_TextRangeFull *tr)` — each byte of
+/// the range followed by its style byte, and two NULs after the last.
+pub const SCI_GETSTYLEDTEXTFULL: u32 = 2778;
+
+/// The lexer number of Lexilla's `hypertext`, which HTML, PHP, ASP and JSP
+/// buffers use.
+pub const SCLEX_HTML: sptr_t = 4;
+/// The lexer number of Lexilla's `xml`.
+pub const SCLEX_XML: sptr_t = 5;
+
+/// `SCI_FINDTEXTFULL(searchFlags, Sci_TextToFindFull *ft)` — the first match
+/// in a range, or -1. Uses neither the search target nor its flags.
+pub const SCI_FINDTEXTFULL: u32 = 2196;
+
 /// `struct Sci_RangeToFormatFull` from `Scintilla.h` — the `lparam`
 /// payload for [`SCI_FORMATRANGEFULL`]. Layout is ABI-critical: the
 /// vendored `SCI_FORMATRANGEFULL` dispatch reads this struct pointer
@@ -709,6 +747,22 @@ pub const SCI_INDICATORFILLRANGE: u32 = 2504;
 /// currently-selected indicator over the range. Used to erase the
 /// previous viewport highlight before painting the new one.
 pub const SCI_INDICATORCLEARRANGE: u32 = 2505;
+/// `SCI_GETINDICATORCURRENT()` — the indicator last selected with
+/// [`SCI_SETINDICATORCURRENT`].
+pub const SCI_GETINDICATORCURRENT: u32 = 2501;
+/// `SCI_SETINDICATORVALUE(value)` — the value ranges are filled with, which
+/// [`SCI_SETINDICATORCURRENT`] resets to 1.
+pub const SCI_SETINDICATORVALUE: u32 = 2502;
+/// `SCI_GETINDICATORVALUE()` — see [`SCI_SETINDICATORVALUE`].
+pub const SCI_GETINDICATORVALUE: u32 = 2503;
+/// `SCI_SETMODEVENTMASK(eventMask)` — which `SC_MOD_*` changes this view
+/// sends `SCN_MODIFIED` for.
+pub const SCI_SETMODEVENTMASK: u32 = 2359;
+/// `SCI_GETMODEVENTMASK()` — see [`SCI_SETMODEVENTMASK`].
+pub const SCI_GETMODEVENTMASK: u32 = 2378;
+/// `SCI_POSITIONFROMPOINT(x, y)` — the position nearest to a point, which
+/// may lie outside the view.
+pub const SCI_POSITIONFROMPOINT: u32 = 2022;
 
 /// `INDIC_STRAIGHTBOX = 8` — filled rectangle with a solid
 /// outline. Verified against `vendor/scintilla/src/Indicator.cxx`
@@ -1061,6 +1115,8 @@ pub const SCN_SAVEPOINTLEFT: u32 = 2003;
 // change, etc.) don't affect line widths.
 pub const SC_MOD_INSERTTEXT: i32 = 0x1;
 pub const SC_MOD_DELETETEXT: i32 = 0x2;
+/// An indicator was set or cleared over a range; no text changed.
+pub const SC_MOD_CHANGEINDICATOR: i32 = 0x4000;
 
 // `SCNotification.updated` flags for SCN_UPDATEUI. Used to filter
 // the broad-spectrum UPDATEUI firehose down to the events the host
@@ -1074,6 +1130,9 @@ pub const SC_UPDATE_CONTENT: i32 = 0x1;
 pub const SC_UPDATE_SELECTION: i32 = 0x2;
 pub const SC_UPDATE_V_SCROLL: i32 = 0x4;
 pub const SC_UPDATE_H_SCROLL: i32 = 0x8;
+/// The text changed, where [`SC_UPDATE_CONTENT`] also stands for styling,
+/// markers and indicators.
+pub const SC_UPDATE_TEXT: i32 = 0x10;
 
 // History
 pub const SCI_UNDO: u32 = 2176;
@@ -1175,6 +1234,9 @@ pub const SCI_WORDSTARTPOSITION: u32 = 2266;
 /// Where the word around `wparam` ends; `lparam` as for
 /// [`SCI_WORDSTARTPOSITION`].
 pub const SCI_WORDENDPOSITION: u32 = 2267;
+/// `SCI_ISRANGEWORD(start, end)` — whether a word starts at `start` and one
+/// ends at `end`. Looks at the characters around the two only.
+pub const SCI_ISRANGEWORD: u32 = 2691;
 /// The length in bytes of line `wparam`, its line end included.
 pub const SCI_LINELENGTH: u32 = 2350;
 /// Set the selection mode: `wparam = SC_SEL_STREAM | SC_SEL_RECTANGLE
@@ -10481,6 +10543,21 @@ mod tests {
             ("SCI_GETSELECTIONNEND", i64::from(SCI_GETSELECTIONNEND)),
             ("SCI_GETEOLMODE", i64::from(SCI_GETEOLMODE)),
             ("SCI_GETCOLUMN", i64::from(SCI_GETCOLUMN)),
+            // Occurrence marking (`codepp_editor::occurrences`).
+            ("SCI_FINDTEXTFULL", i64::from(SCI_FINDTEXTFULL)),
+            ("SCI_ISRANGEWORD", i64::from(SCI_ISRANGEWORD)),
+            ("SCI_GETSTYLEDTEXTFULL", i64::from(SCI_GETSTYLEDTEXTFULL)),
+            (
+                "SCI_GETINDICATORCURRENT",
+                i64::from(SCI_GETINDICATORCURRENT),
+            ),
+            ("SCI_SETINDICATORVALUE", i64::from(SCI_SETINDICATORVALUE)),
+            ("SCI_GETINDICATORVALUE", i64::from(SCI_GETINDICATORVALUE)),
+            ("SCI_SETMODEVENTMASK", i64::from(SCI_SETMODEVENTMASK)),
+            ("SCI_GETMODEVENTMASK", i64::from(SCI_GETMODEVENTMASK)),
+            ("SCI_POSITIONFROMPOINT", i64::from(SCI_POSITIONFROMPOINT)),
+            ("SC_MOD_CHANGEINDICATOR", i64::from(SC_MOD_CHANGEINDICATOR)),
+            ("SC_UPDATE_TEXT", i64::from(SC_UPDATE_TEXT)),
             // The caret messages (`ui_cocoa::caret`).
             ("SCI_SETCARETSTYLE", i64::from(SCI_SETCARETSTYLE)),
             ("SCI_GETCARETSTYLE", i64::from(SCI_GETCARETSTYLE)),
@@ -10556,6 +10633,9 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn range_to_format_full_layout_matches_c_abi() {
         use core::mem::{align_of, offset_of, size_of};
+        assert_eq!(size_of::<Sci_TextToFindFull>(), 40);
+        assert_eq!(offset_of!(Sci_TextToFindFull, text), 16);
+        assert_eq!(offset_of!(Sci_TextToFindFull, chrg_text), 24);
         assert_eq!(size_of::<Sci_RangeToFormatFull>(), 64);
         assert_eq!(align_of::<Sci_RangeToFormatFull>(), 8);
         assert_eq!(offset_of!(Sci_RangeToFormatFull, hdc), 0);

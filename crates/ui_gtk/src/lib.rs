@@ -578,6 +578,8 @@ pub(crate) fn connect_view(
 ///      made inside a borrow and leave the top unsettled. The same handler
 ///      fits the line-number margin to the numbers on screen
 ///      (`EditorHandle::fit_line_number_width`).
+///      On `SCN_UPDATEUI` it marks what the selection and the caret ask
+///      for (`EditorHandle::highlight`), for the same reason.
 ///   4. The keyboard coming to the view, which brings it to the front
 ///      (`panes::view_focused`).
 fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle, pane: Pane) {
@@ -658,6 +660,11 @@ fn connect_sci_notify(sci_widget: &gtk::Widget, editor: EditorHandle, pane: Pane
                 // The plugins that supply lexers load once a frame is on
                 // screen; the first paint asks, and nothing after.
                 plugin::lexer_plugins_after_paint();
+            }
+            // What the selection and the caret ask for.
+            if let Some(updated) = ui_updated(values) {
+                let other = with_state(|st| st.shown_beside(pane)).flatten();
+                editor.highlight(updated, other.as_ref());
             }
             None
         })
@@ -1010,6 +1017,21 @@ fn notification_code(values: &[glib::Value]) -> Option<u32> {
     // SAFETY: non-null, and points at a live `SCNotification` for the
     // duration of this handler.
     Some(unsafe { (*header).code })
+}
+
+/// The `updated` flags of an `SCN_UPDATEUI` emission, or `None` for any
+/// other notification. Companion to [`notification_code`].
+fn ui_updated(values: &[glib::Value]) -> Option<i32> {
+    if notification_code(values) != Some(codepp_scintilla_sys::SCN_UPDATEUI) {
+        return None;
+    }
+    // SAFETY: as in `notification_code`, which found the payload non-null;
+    // it is a whole `SCNotification`, live for this handler.
+    unsafe {
+        let notification = glib::gobject_ffi::g_value_get_boxed(values.last()?.as_ptr())
+            .cast::<codepp_plugin_host::SCNotification>();
+        Some((*notification).updated)
+    }
 }
 
 /// The `position` field of an `SCN_STYLENEEDED` emission — the byte offset

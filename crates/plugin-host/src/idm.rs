@@ -149,6 +149,28 @@ pub const IDM_SEARCH_GOTOLINE: i32 = IDM_SEARCH + 4;
 pub const IDM_SEARCH_FINDPREV: i32 = IDM_SEARCH + 10;
 /// Search → Find in Files.
 pub const IDM_SEARCH_FINDINFILES: i32 = IDM_SEARCH + 13;
+/// Search → Style All Occurrences of Token → the first style.
+pub const IDM_SEARCH_MARKALLEXT1: i32 = IDM_SEARCH + 22;
+/// Search → Clear Style → the first style.
+pub const IDM_SEARCH_UNMARKALLEXT1: i32 = IDM_SEARCH + 23;
+/// Search → Style All Occurrences of Token → the second style.
+pub const IDM_SEARCH_MARKALLEXT2: i32 = IDM_SEARCH + 24;
+/// Search → Clear Style → the second style.
+pub const IDM_SEARCH_UNMARKALLEXT2: i32 = IDM_SEARCH + 25;
+/// Search → Style All Occurrences of Token → the third style.
+pub const IDM_SEARCH_MARKALLEXT3: i32 = IDM_SEARCH + 26;
+/// Search → Clear Style → the third style.
+pub const IDM_SEARCH_UNMARKALLEXT3: i32 = IDM_SEARCH + 27;
+/// Search → Style All Occurrences of Token → the fourth style.
+pub const IDM_SEARCH_MARKALLEXT4: i32 = IDM_SEARCH + 28;
+/// Search → Clear Style → the fourth style.
+pub const IDM_SEARCH_UNMARKALLEXT4: i32 = IDM_SEARCH + 29;
+/// Search → Style All Occurrences of Token → the fifth style.
+pub const IDM_SEARCH_MARKALLEXT5: i32 = IDM_SEARCH + 30;
+/// Search → Clear Style → the fifth style.
+pub const IDM_SEARCH_UNMARKALLEXT5: i32 = IDM_SEARCH + 31;
+/// Search → Clear Style → every style.
+pub const IDM_SEARCH_CLEARALLMARKS: i32 = IDM_SEARCH + 32;
 
 /// The View menu.
 pub const IDM_VIEW: i32 = IDM + 4000;
@@ -567,6 +589,17 @@ mod tests {
         ("IDM_SEARCH_REPLACE", IDM_SEARCH_REPLACE, 43_003),
         ("IDM_SEARCH_GOTOLINE", IDM_SEARCH_GOTOLINE, 43_004),
         ("IDM_SEARCH_FINDINFILES", IDM_SEARCH_FINDINFILES, 43_013),
+        ("IDM_SEARCH_MARKALLEXT1", IDM_SEARCH_MARKALLEXT1, 43_022),
+        ("IDM_SEARCH_UNMARKALLEXT1", IDM_SEARCH_UNMARKALLEXT1, 43_023),
+        ("IDM_SEARCH_MARKALLEXT2", IDM_SEARCH_MARKALLEXT2, 43_024),
+        ("IDM_SEARCH_UNMARKALLEXT2", IDM_SEARCH_UNMARKALLEXT2, 43_025),
+        ("IDM_SEARCH_MARKALLEXT3", IDM_SEARCH_MARKALLEXT3, 43_026),
+        ("IDM_SEARCH_UNMARKALLEXT3", IDM_SEARCH_UNMARKALLEXT3, 43_027),
+        ("IDM_SEARCH_MARKALLEXT4", IDM_SEARCH_MARKALLEXT4, 43_028),
+        ("IDM_SEARCH_UNMARKALLEXT4", IDM_SEARCH_UNMARKALLEXT4, 43_029),
+        ("IDM_SEARCH_MARKALLEXT5", IDM_SEARCH_MARKALLEXT5, 43_030),
+        ("IDM_SEARCH_UNMARKALLEXT5", IDM_SEARCH_UNMARKALLEXT5, 43_031),
+        ("IDM_SEARCH_CLEARALLMARKS", IDM_SEARCH_CLEARALLMARKS, 43_032),
         ("IDM_VIEW", IDM_VIEW, 44_000),
         ("IDM_VIEW_WRAP", IDM_VIEW_WRAP, 44_022),
         ("IDM_VIEW_ZOOMIN", IDM_VIEW_ZOOMIN, 44_023),
