@@ -50,6 +50,7 @@ mod delegate;
 mod dock;
 mod docmap;
 mod dropview;
+mod editor_menu;
 mod fif;
 mod menu;
 mod panes;
@@ -309,6 +310,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: Perf) -> Result<(), CocoaUiError
     //
     // SAFETY: `sci_ptr` is the live view.
     unsafe { connect_view(sci_ptr, Pane::Main) };
+    editor_menu::install(&sci_view, editor, Pane::Main, &actions, mtm);
 
     // The caret blinks as a layer of its own, so a blink redraws no view
     // content (DESIGN.md §8, "macOS 27.0.1"). The layer is attached once
@@ -2905,6 +2907,13 @@ pub(crate) fn refresh_highlights() {
 pub(crate) fn style_token(style: usize) {
     if let Some(editor) = with_state(|st| st.editor()) {
         editor.style_token(style);
+    }
+}
+
+/// Search → Style One Token. As above.
+pub(crate) fn style_one_token(style: usize) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.style_one_token(style);
     }
 }
 
@@ -5973,6 +5982,37 @@ mod source_invariants {
             body.contains("t.path.is_none() && t.pending_load.is_none()"),
             "Save treats a file still loading as untitled and opens Save As"
         );
+    }
+
+    /// Both editor views have Code++'s context menu in place of Scintilla's. It
+    /// is for the view that was clicked, stays empty where the host may not
+    /// act, and its command runs once it is gone, for the same buffer only.
+    #[test]
+    fn an_editors_context_menu_is_for_the_view_it_was_opened_in() {
+        let squash = |body: String| code_only(&body).replace(char::is_whitespace, "");
+        assert!(squash(fn_body(production_src(), "run"))
+            .contains("editor_menu::install(&sci_view,editor,Pane::Main,&actions,mtm);"));
+        assert!(squash(fn_body(&plugin_src(), "ensure_second_view"))
+            .contains("editor_menu::install(&second_sci_view,editor,pane,&actions,mtm);"));
+        let menu = include_str!("editor_menu.rs");
+        let install = squash(fn_body(menu, "install"));
+        assert!(install.contains("editor.send(codepp_scintilla_sys::SCI_USEPOPUP,never,0);"));
+        assert!(install.contains("menu.setDelegate(Some(ProtocolObject::from_ref(actions)));"));
+        let rebuild = squash(fn_body(menu, "rebuild"));
+        let order = [
+            "menu.removeAllItems();",
+            "if!crate::state::state_is_free()||crate::drains_are_held(){return;}",
+            "crate::panes::go_to_pane(pane)",
+            ".filter(|_|st.shell.front_pane()==pane)?",
+            "fill(menu,&items,&mutcommands,actions,mtm);",
+        ];
+        let places = order.map(|part| rebuild.find(part).unwrap_or_else(|| panic!("no {part}")));
+        assert!(places.is_sorted(), "{places:?}");
+        let choose = squash(fn_body(menu, "choose"));
+        assert!(choose.contains("crate::command::later(0.0,run_chosen);"));
+        assert!(!choose.contains("carry_out"), "run inside the menu's loop");
+        assert!(squash(fn_body(menu, "run_chosen"))
+            .contains("ifcrate::quitting()||!crate::is_in_front(pane,tab){"));
     }
 
     /// Both editor views tell one callback, which knows which of them it is:

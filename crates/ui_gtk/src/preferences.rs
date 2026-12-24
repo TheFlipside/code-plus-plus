@@ -579,7 +579,10 @@ fn highlighting_page(config: HighlightingConfig) -> (gtk::Box, HighlightingCheck
         let weak = weak.clone();
         check.connect_toggled(move |_| {
             crate::at_callback_boundary("preferences:highlighting:toggled", (), || {
-                let checks: Vec<_> = weak.iter().filter_map(|c| c.upgrade()).collect();
+                let checks: Vec<_> = weak
+                    .iter()
+                    .filter_map(gtk::glib::WeakRef::upgrade)
+                    .collect();
                 if let Ok(checks) = HighlightingChecks::try_from(checks) {
                     grey_highlighting(&checks);
                 }
@@ -622,7 +625,7 @@ fn highlighting_page(config: HighlightingConfig) -> (gtk::Box, HighlightingCheck
 
 /// The settings `checks` stand for.
 fn highlighting_of(checks: &HighlightingChecks) -> HighlightingConfig {
-    HighlightingConfig::from_checks(checks.each_ref().map(|check| check.is_active()))
+    HighlightingConfig::from_checks(checks.each_ref().map(ToggleButtonExt::is_active))
 }
 
 /// Grey the checkboxes that have no effect with the others as they are.

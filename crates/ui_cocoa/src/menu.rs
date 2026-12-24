@@ -177,6 +177,8 @@ define_class!(
                     // After the rebuild, so a UDL row added just now can
                     // carry the mark on the pass that created it.
                     mark_language_letter_groups(menu);
+                } else if let Some(pane) = crate::editor_menu::pane_of(menu) {
+                    crate::editor_menu::rebuild(menu, pane, self);
                 } else if is_plugins_menu(menu) {
                     crate::plugin::ensure_loaded_and_rebuild(menu, self);
                 }
@@ -634,6 +636,27 @@ define_class!(
             crate::at_callback_boundary("menu:styleToken", (), || {
                 if let Some(style) = sender.and_then(|s| usize::try_from(s.tag()).ok()) {
                     crate::style_token(style);
+                }
+            });
+        }
+
+        /// Search → Style One Token; the tag is the style.
+        #[unsafe(method(codeppStyleOneToken:))]
+        fn style_one_token(&self, sender: Option<&NSMenuItem>) {
+            crate::at_callback_boundary("menu:styleOneToken", (), || {
+                if let Some(style) = sender.and_then(|s| usize::try_from(s.tag()).ok()) {
+                    crate::style_one_token(style);
+                }
+            });
+        }
+
+        /// An entry of an editor's context menu; the tag is its place among
+        /// the commands of that menu.
+        #[unsafe(method(codeppEditorMenuCommand:))]
+        fn editor_menu_command(&self, sender: Option<&NSMenuItem>) {
+            crate::at_callback_boundary("editor:contextMenu", (), || {
+                if let Some(sender) = sender {
+                    crate::editor_menu::choose(sender.tag());
                 }
             });
         }
@@ -1594,6 +1617,14 @@ fn build_search_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMen
         (
             codepp_shell::STYLE_TOKEN_MENU,
             sel!(codeppStyleToken:),
+            &[][..],
+        ),
+        (
+            (
+                codepp_shell::STYLE_ONE_TOKEN_TITLE,
+                codepp_shell::STYLE_TOKEN_MENU.1,
+            ),
+            sel!(codeppStyleOneToken:),
             &[][..],
         ),
         (

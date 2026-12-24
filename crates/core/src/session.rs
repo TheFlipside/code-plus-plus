@@ -37,6 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::Encoding;
 use crate::eol::Eol;
+use crate::styled_text::{styled_pieces, styled_records, StyledPiece, StyledRecord};
 use crate::view_position::{kept_folds, ViewPosition};
 
 /// One open tab's persistent state.
@@ -188,13 +189,13 @@ pub struct Tab {
     /// color, and in a session written before colors were recorded. A
     /// number no color has, as a hand-edited file can hold, is read back
     /// as no color by the shell; anything that is not a number from 0 to
-    /// 255 is read as no color here ([`lenient_u8`]), so one bad value
+    /// 255 is read as no color here ([`lenient_number`]), so one bad value
     /// never makes the whole session unreadable.
     #[serde(
         rename = "@color",
         skip_serializing_if = "Option::is_none",
         default,
-        deserialize_with = "lenient_u8"
+        deserialize_with = "lenient_number"
     )]
     pub color: Option<u8>,
     /// The anchor end of the selection, when something was selected; the
@@ -228,6 +229,10 @@ pub struct Tab {
     /// The tab's place in the other view, for a tab that was cloned there.
     #[serde(rename = "clone", default, skip_serializing_if = "Option::is_none")]
     pub cloned: Option<ClonedTab>,
+    /// The pieces of its text that were given a style, one `<styled>` child
+    /// for those that are alike. Read back through [`Self::styled_pieces`].
+    #[serde(rename = "styled", default, skip_serializing_if = "Vec::is_empty")]
+    pub styled: Vec<StyledRecord>,
 }
 
 /// Where a tab that is in both editor views stands in the view that
@@ -298,12 +303,13 @@ fn anchor_of(pos: ViewPosition) -> Option<u64> {
     (pos.anchor != pos.caret).then_some(pos.anchor)
 }
 
-/// An optional small number read from an attribute's text, `None` for
+/// An optional number read from an attribute's text, `None` for
 /// text that is not one: a hand-edited or truncated `session.xml` must not
 /// lose every tab over one attribute.
-fn lenient_u8<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+pub(crate) fn lenient_number<'de, D, N>(deserializer: D) -> Result<Option<N>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    N: std::str::FromStr,
 {
     let text: Option<String> = Option::deserialize(deserializer)?;
     Ok(text.and_then(|t| t.trim().parse().ok()))
@@ -345,6 +351,18 @@ impl Tab {
     #[must_use]
     pub fn fold_lines(&self) -> Vec<u64> {
         kept_folds(self.folds.iter().map(|f| f.line).collect())
+    }
+
+    /// The styled pieces recorded, in the order of the text and bounded
+    /// ([`styled_pieces`]).
+    #[must_use]
+    pub fn styled_pieces(&self) -> Vec<StyledPiece> {
+        styled_pieces(&self.styled)
+    }
+
+    /// Record `pieces` as the ones that have a style.
+    pub fn set_styled_pieces(&mut self, pieces: &[StyledPiece]) {
+        self.styled = styled_records(pieces);
     }
 
     /// Record `lines` as the contracted fold headers.
@@ -960,6 +978,24 @@ impl Session {
         dropped
     }
 
+    /// Keep at most `budget` bytes of styled pieces across every tab, the
+    /// first tabs' first; returns how many records were cut or dropped. See
+    /// [`crate::MAX_SESSION_STYLED_BYTES`].
+    pub fn limit_styled(&mut self, budget: usize) -> usize {
+        let mut left = budget;
+        let mut changed = 0;
+        for tab in &mut self.tabs {
+            tab.styled.retain_mut(|record| {
+                let before = record.at.len();
+                let taken = record.cut_to(left);
+                left -= taken.unwrap_or(0);
+                changed += usize::from(record.at.len() != before || taken.is_none());
+                taken.is_some()
+            });
+        }
+        changed
+    }
+
     /// Point everything that names a tab by its index at where `to` says the
     /// tab is now, or at nothing where it is gone: for whatever leaves out or
     /// reorders [`Self::tabs`].
@@ -1028,7 +1064,9 @@ impl Session {
     ///     holds, becomes the name of the language it meant, or nothing
     ///     ([`Self::name_legacy_langs`]);
     ///   * the contracted folds are limited to [`crate::MAX_SESSION_FOLDS`]
-    ///     ([`Self::limit_folds`]), as a save limits them;
+    ///     ([`Self::limit_folds`]) and the styled pieces to
+    ///     [`crate::MAX_SESSION_STYLED_BYTES`] ([`Self::limit_styled`]), as a
+    ///     save limits them;
     ///   * in the dock layout, a panel whose key is longer than any panel's
     ///     can be is dropped, a command seal that is not 64 hex digits is
     ///     dropped, and a side that names no side is cleared. Each is what
@@ -1096,8 +1134,9 @@ impl Session {
             0
         };
         let folds = self.limit_folds(crate::MAX_SESSION_FOLDS);
+        let styled = self.limit_styled(crate::MAX_SESSION_STYLED_BYTES);
         let dock = self.dock.as_mut().map_or(0, clamp_dock);
-        if backups + labels + udls + langs + paths + folds + dock > 0 {
+        if backups + labels + udls + langs + paths + folds + styled + dock > 0 {
             tracing::warn!(
                 backups,
                 labels,
@@ -1105,6 +1144,7 @@ impl Session {
                 langs,
                 paths,
                 folds,
+                styled,
                 dock,
                 "session.xml held values past their bounds; they were not kept as written",
             );
@@ -1571,6 +1611,16 @@ mod tests {
                     .map(|l| crate::MAX_FOLD_LINE - l)
                     .collect();
                 tab.set_fold_lines(&lines);
+                // Alike in no two, so that each is a record of its own.
+                let styled: Vec<_> = (0..200)
+                    .map(|i| crate::StyledPiece {
+                        style: 4,
+                        start: u64::MAX,
+                        len: u64::MAX - i,
+                        check: u32::MAX,
+                    })
+                    .collect();
+                tab.set_styled_pieces(&styled);
                 tab.second_view = true;
                 tab.cloned = Some(ClonedTab::new(usize::MAX, tab.view_position(), &lines));
                 tab
@@ -1581,6 +1631,7 @@ mod tests {
             ..Session::default()
         };
         session.limit_folds(crate::MAX_SESSION_FOLDS);
+        assert!(session.limit_styled(crate::MAX_SESSION_STYLED_BYTES) > 0);
         session.save_within(&path, MAX_SESSION_FILE_BYTES).unwrap();
         let written = std::fs::metadata(&path).unwrap().len();
         assert!(written <= MAX_SESSION_FILE_BYTES, "{written} bytes");
@@ -1999,6 +2050,47 @@ mod tests {
         let loaded = read_file(&path).unwrap();
         assert_eq!(loaded.tabs[0].color, Some(3));
         assert_eq!(loaded.tabs[1].color, None);
+    }
+
+    /// The styled pieces round-trip, a bad value costs its own record only,
+    /// and what a session holds of them is bounded, the first tabs' first.
+    #[test]
+    fn styled_pieces_round_trip_and_are_bounded() {
+        let (_dir, path) = temp_session_path();
+        let piece = |start| crate::StyledPiece {
+            style: 4,
+            start,
+            len: 5,
+            check: u32::MAX,
+        };
+        let mut session = Session {
+            tabs: vec![Tab::default(), Tab::default()],
+            ..Session::default()
+        };
+        session.tabs[0].set_styled_pieces(&[piece(3), piece(10)]);
+        session.save_to_xml(&path).unwrap();
+        let xml = std::fs::read_to_string(&path).unwrap();
+        let record = r#"<styled style="5" len="5" check="4294967295" at="3 7"/>"#;
+        assert_eq!(xml.matches("<styled").count(), 1, "{xml}");
+        assert!(xml.contains(record), "{xml}");
+        let loaded = read_file(&path).unwrap();
+        assert_eq!(loaded, session);
+        assert_eq!(loaded.tabs[0].styled_pieces(), [piece(3), piece(10)]);
+
+        for bad in ["999", "-1", "", "x"] {
+            let xml = xml.replace("4294967295", bad).replace("style=\"5\"", "");
+            std::fs::write(&path, xml).unwrap();
+            let loaded = read_file(&path).unwrap();
+            assert_eq!(loaded.tabs.len(), 2);
+            assert!(loaded.tabs[0].styled_pieces().is_empty());
+        }
+
+        session.tabs[1].set_styled_pieces(&[piece(1), piece(2)]);
+        assert_eq!(session.limit_styled(80 + 3 + 80 + 1), 1);
+        assert_eq!(session.tabs[0].styled_pieces(), [piece(3), piece(10)]);
+        assert_eq!(session.tabs[1].styled_pieces(), [piece(1)]);
+        assert_eq!(session.limit_styled(100), 1);
+        assert!(session.tabs[1].styled.is_empty());
     }
 
     /// A `@color` that is no small number reads as no color, and the rest

@@ -149,7 +149,7 @@ fn run(id: i32) {
 
 /// Call what the menu item for `command` calls.
 #[allow(clippy::too_many_lines)] // one arm for each command
-fn carry_out(command: &HostCommand) {
+pub(crate) fn carry_out(command: &HostCommand) {
     use crate::{docmap, menu, plugin, print, search, workspace};
     use HostCommand as H;
     match command {
@@ -182,6 +182,7 @@ fn carry_out(command: &HostCommand) {
         H::FindInFiles => search::show_find_in_files(),
         H::GoToLine => search::show_goto(),
         H::StyleToken(style) => menu::style_token(*style),
+        H::StyleOneToken(style) => menu::style_one_token(*style),
         H::ClearTokenStyle(style) => menu::clear_token_styles(*style),
         H::ToggleView(toggle) => {
             let toggle = *toggle;

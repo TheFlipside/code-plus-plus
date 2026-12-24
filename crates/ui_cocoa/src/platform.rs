@@ -392,6 +392,14 @@ impl UiPlatform for CocoaUi {
         self.editor.apply_folds(lines);
     }
 
+    fn token_styles(&mut self) -> Vec<codepp_shell::StyledPiece> {
+        self.editor.token_styles()
+    }
+
+    fn apply_token_styles(&mut self, pieces: &[codepp_shell::StyledPiece]) {
+        self.editor.apply_token_styles(pieces);
+    }
+
     fn cursor_text(&mut self, which: codepp_shell::CursorText) -> String {
         self.editor.cursor_text(which)
     }

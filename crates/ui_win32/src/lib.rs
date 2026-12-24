@@ -98,6 +98,7 @@ mod dark_menus;
 mod dialog_text;
 mod dlgtemplate;
 mod dock_panels;
+mod editor_menu;
 mod instance;
 mod lexer_plugins;
 mod menu_bar_plus;
@@ -164,23 +165,24 @@ use codepp_scintilla_sys::{
     SCI_SETSELECTIONEND, SCI_SETSELECTIONMODE, SCI_SETSELECTIONSTART, SCI_SETTABWIDTH,
     SCI_SETTARGETEND, SCI_SETTARGETSTART, SCI_SETTEXT, SCI_SETVIEWEOL, SCI_SETVIEWWS,
     SCI_SETVSCROLLBAR, SCI_SETWRAPMODE, SCI_SETZOOM, SCI_STYLEGETBACK, SCI_STYLEGETFORE,
-    SCI_TEXTHEIGHT, SCI_UNDO, SCI_VISIBLEFROMDOCLINE, SCI_ZOOMIN, SCI_ZOOMOUT, SCN_FOCUSIN,
-    SCN_MODIFIED, SCN_PAINTED, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED, SCN_STYLENEEDED,
-    SCN_UPDATEUI, SC_AUTOMATICFOLD_CHANGE, SC_AUTOMATICFOLD_CLICK, SC_AUTOMATICFOLD_SHOW,
-    SC_CP_UTF8, SC_DOCUMENTOPTION_DEFAULT, SC_EFF_QUALITY_LCD_OPTIMIZED,
+    SCI_TEXTHEIGHT, SCI_UNDO, SCI_USEPOPUP, SCI_VISIBLEFROMDOCLINE, SCI_ZOOMIN, SCI_ZOOMOUT,
+    SCN_FOCUSIN, SCN_MODIFIED, SCN_PAINTED, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED,
+    SCN_STYLENEEDED, SCN_UPDATEUI, SC_AUTOMATICFOLD_CHANGE, SC_AUTOMATICFOLD_CLICK,
+    SC_AUTOMATICFOLD_SHOW, SC_CP_UTF8, SC_DOCUMENTOPTION_DEFAULT, SC_EFF_QUALITY_LCD_OPTIMIZED,
     SC_EFF_QUALITY_NON_ANTIALIASED, SC_FOLDFLAG_LINEAFTER_CONTRACTED, SC_IV_LOOKBOTH, SC_IV_NONE,
     SC_MARGIN_SYMBOL, SC_MARKNUM_FOLDER, SC_MARKNUM_FOLDEREND, SC_MARKNUM_FOLDERMIDTAIL,
     SC_MARKNUM_FOLDEROPEN, SC_MARKNUM_FOLDEROPENMID, SC_MARKNUM_FOLDERSUB, SC_MARKNUM_FOLDERTAIL,
     SC_MARK_BOXMINUS, SC_MARK_BOXMINUSCONNECTED, SC_MARK_BOXPLUS, SC_MARK_BOXPLUSCONNECTED,
     SC_MARK_LCORNER, SC_MARK_TCORNER, SC_MARK_VLINE, SC_MASK_FOLDERS, SC_MOD_DELETETEXT,
-    SC_MOD_INSERTTEXT, SC_SEL_RECTANGLE, SC_SEL_STREAM, SC_UPDATE_CONTENT, SC_UPDATE_SELECTION,
-    SC_UPDATE_V_SCROLL, STYLE_DEFAULT,
+    SC_MOD_INSERTTEXT, SC_POPUP_NEVER, SC_SEL_RECTANGLE, SC_SEL_STREAM, SC_UPDATE_CONTENT,
+    SC_UPDATE_SELECTION, SC_UPDATE_V_SCROLL, STYLE_DEFAULT,
 };
 use codepp_shell::{
     pick_next_close_target, sanitize_filename_for_display, sanitize_path_for_display,
     sanitize_str_for_display, tab_display_name, CloseMultiKind, HostHandles, NetworkPaths,
     OpenFileOutcome, Pane, PendingDialog, SearchFlags, Shell, Tab, UiPlatform, CLEAR_STYLES_ROW,
-    CLEAR_STYLE_MENU, EOL_CONVERSION_ROWS, MAX_SESSION_TABS, STYLE_TOKEN_MENU,
+    CLEAR_STYLE_MENU, EOL_CONVERSION_ROWS, MAX_SESSION_TABS, STYLE_ONE_TOKEN_TITLE,
+    STYLE_TOKEN_MENU,
 };
 use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -265,12 +267,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETNONCLIENTMETRICS, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_DROPFILES,
-    WM_ERASEBKGND, WM_HSCROLL, WM_INITDIALOG, WM_INITMENUPOPUP, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_DROPFILES, WM_ERASEBKGND, WM_HSCROLL, WM_INITDIALOG, WM_INITMENUPOPUP, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SETREDRAW,
     WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME,
     WS_EX_LAYERED, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_GROUP, WS_HSCROLL,
@@ -490,6 +492,9 @@ const ID_SEARCH_UNSTYLE_BASE: u16 = 1211;
 const ID_SEARCH_UNSTYLE_END: u16 = 1215;
 /// Search → Clear Style → every style.
 const ID_SEARCH_UNSTYLE_ALL: u16 = 1216;
+/// Search → Style One Token, one id for each style.
+const ID_SEARCH_STYLE_ONE_BASE: u16 = 1217;
+const ID_SEARCH_STYLE_ONE_END: u16 = 1221;
 
 // View (1300-1399).
 const ID_VIEW_WORDWRAP: u16 = 1300;
@@ -1039,6 +1044,8 @@ unsafe fn capture_editor(hwnd: HWND) -> windows::core::Result<EditorHandle> {
 /// startup and the second one as it is made; the styles, the colours
 /// of the scheme and the language come after, from [`UiPlatform`].
 fn configure_editor_view(editor: &EditorHandle) {
+    // The context menu is `editor_menu`'s.
+    editor.send(SCI_USEPOPUP, SC_POPUP_NEVER as usize, 0);
     // Horizontal scroll: by default Scintilla seeds scrollWidth
     // at 2000 px and never shrinks it, so the user can scroll
     // far past the end of any visible line into empty space.
@@ -2752,6 +2759,14 @@ impl UiPlatform for Win32Ui {
 
     fn apply_folds(&mut self, lines: &[u64]) {
         self.editor.apply_folds(lines);
+    }
+
+    fn token_styles(&mut self) -> Vec<codepp_shell::StyledPiece> {
+        self.editor.token_styles()
+    }
+
+    fn apply_token_styles(&mut self, pieces: &[codepp_shell::StyledPiece]) {
+        self.editor.apply_token_styles(pieces);
     }
 
     fn cursor_text(&mut self, which: codepp_shell::CursorText) -> String {
@@ -7109,6 +7124,11 @@ fn build_main_menu() -> windows::core::Result<BuiltMenuBar> {
         AppendMenuW(search_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         for ((title, rows), base, last) in [
             (STYLE_TOKEN_MENU, ID_SEARCH_STYLE_BASE, None),
+            (
+                (STYLE_ONE_TOKEN_TITLE, STYLE_TOKEN_MENU.1),
+                ID_SEARCH_STYLE_ONE_BASE,
+                None,
+            ),
             (
                 CLEAR_STYLE_MENU,
                 ID_SEARCH_UNSTYLE_BASE,
@@ -27313,6 +27333,19 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 // Fall through to default processing.
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_CONTEXTMENU => {
+                // Both halves are -1 for one asked for with the keyboard.
+                let at = POINT {
+                    x: i32::from((lparam.0 & 0xFFFF) as u16 as i16),
+                    y: i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16),
+                };
+                let screen = (at != POINT { x: -1, y: -1 }).then_some(at);
+                let view = HWND(wparam.0 as *mut c_void);
+                if editor_menu::show(hwnd, view, screen) {
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             panes::WM_APP_VIEW_FOCUSED => {
                 panes::on_view_focused(hwnd);
                 LRESULT(0)
@@ -28852,6 +28885,12 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     ID_SEARCH_STYLE_BASE..=ID_SEARCH_STYLE_END => {
                         if let Some(editor) = state_from_hwnd(hwnd).map(|s| s.editor()) {
                             editor.style_token(usize::from(cmd_u16 - ID_SEARCH_STYLE_BASE));
+                        }
+                    }
+                    ID_SEARCH_STYLE_ONE_BASE..=ID_SEARCH_STYLE_ONE_END => {
+                        if let Some(editor) = state_from_hwnd(hwnd).map(|s| s.editor()) {
+                            let style = usize::from(cmd_u16 - ID_SEARCH_STYLE_ONE_BASE);
+                            editor.style_one_token(style);
                         }
                     }
                     ID_SEARCH_UNSTYLE_BASE..=ID_SEARCH_UNSTYLE_END => {
@@ -39554,26 +39593,191 @@ mod occurrence_tests {
         view.send(sci("SCI_GOTOPOS"), 5, 0);
         view.style_token(0);
         assert_eq!(styled()[0], [(0, 3), (4, 7)]);
-        // By the settings, and beside the other style.
+        // By the settings. A place has one style, the last one given.
         let _options = Options::set(|c| {
             c.style_all.match_case = true;
             c.style_all.whole_word = false;
         });
         view.style_token(4);
         assert_eq!(styled()[4], [(4, 7), (8, 11)]);
+        assert_eq!(styled()[0], [(0, 3)]);
         // What is selected, and what has the style already keeps it.
         view.send(sci("SCI_SETSEL"), 0, 1);
         view.style_token(4);
         assert_eq!(styled()[4], [(0, 1), (4, 7), (8, 11)]);
         // They do not go with the selection.
         view.highlight(SC_UPDATE_SELECTION, None);
-        assert_eq!(styled()[0], [(0, 3), (4, 7)]);
+        assert_eq!(styled()[0], [(1, 3)]);
         assert_eq!(view.send(sci("SCI_GETMODIFY"), 0, 0), 0);
         view.clear_token_styles(Some(0));
         assert_eq!((styled()[0].len(), styled()[4].len()), (0, 3));
         view.style_token(1);
         view.clear_token_styles(None);
         assert_eq!(styled().concat(), []);
+    }
+
+    #[test]
+    fn one_token_is_styled_and_its_likes_are_not() {
+        let control = scintilla(400, 300, b"one two one two");
+        let view = &control.editor;
+        let styled = || TOKEN_STYLE_INDICATORS.map(|indicator| ranges(view, indicator));
+        view.send(sci("SCI_SETSAVEPOINT"), 0, 0);
+        select(view, 8, 11);
+        view.style_one_token(1);
+        assert_eq!(styled()[1], [(8, 11)]);
+        // Without a selection the word at the caret, and every range of
+        // several, each with nothing of another style left.
+        view.send(sci("SCI_GOTOPOS"), 9, 0);
+        view.style_one_token(2);
+        assert_eq!((styled()[1].len(), &styled()[2]), (0, &vec![(8, 11)]));
+        view.send(sci("SCI_SETSELECTION"), 3, 0);
+        view.send(sci("SCI_ADDSELECTION"), 15, 12);
+        view.style_one_token(4);
+        assert_eq!(styled()[4], [(0, 3), (12, 15)]);
+        assert_eq!(styled()[2], [(8, 11)]);
+        assert_eq!(view.send(sci("SCI_GETMODIFY"), 0, 0), 0);
+    }
+
+    /// A style is seen as it is given, though the word is still selected.
+    /// Selected again, the word is marked over the style, which shows once
+    /// more when the selection is gone.
+    #[test]
+    fn a_new_selection_is_marked_over_the_token_styles() {
+        let control = scintilla(400, 300, b"one two one one");
+        let view = &control.editor;
+        let purple = || ranges(view, TOKEN_STYLE_INDICATORS[3]);
+        let at = |start, end| {
+            select(view, start, end);
+            view.highlight(SC_UPDATE_SELECTION, None);
+            marks(view)
+        };
+        assert_eq!(at(0, 3), [(8, 11), (12, 15)]);
+        view.style_token(3);
+        assert_eq!(marks(view), []);
+        // Also when the same selection is looked at again.
+        view.highlight(SC_UPDATE_SELECTION | SC_UPDATE_TEXT, None);
+        assert_eq!(marks(view), []);
+
+        assert_eq!(at(5, 5), []);
+        assert_eq!(at(0, 3), [(8, 11), (12, 15)], "the same word again");
+        assert_eq!(at(8, 11), [(0, 3), (12, 15)]);
+        assert_eq!(at(5, 5), []);
+        assert_eq!(purple(), [(0, 3), (8, 11), (12, 15)], "still there");
+        for style in TOKEN_STYLE_INDICATORS {
+            assert!(OCCURRENCE_INDICATOR > style, "drawn later");
+        }
+
+        // A style given to another word leaves the marks over the styles.
+        at(0, 3);
+        view.send(sci("SCI_SETSEL"), 5, 5);
+        view.style_token(1);
+        assert_eq!(marks(view), [(8, 11), (12, 15)]);
+        at(5, 5);
+        at(0, 3);
+        view.style_token(3);
+        assert_eq!(marks(view), []);
+        // An edit that moves the selection makes no new one of it.
+        let space = b" \0";
+        view.send(sci("SCI_INSERTTEXT"), 0, space.as_ptr() as isize);
+        view.highlight(SC_UPDATE_SELECTION | SC_UPDATE_TEXT, None);
+        assert_eq!(marks(view), []);
+        view.send(sci("SCI_UNDO"), 0, 0);
+        at(5, 5);
+        at(0, 3);
+        view.style_token(3);
+        view.clear_token_styles(None);
+        assert_eq!(marks(view), [(8, 11), (12, 15)], "nothing to leave out");
+    }
+
+    #[test]
+    fn styles_are_read_and_given_back_where_the_text_is_the_same() {
+        let long = "x".repeat(200);
+        let text = format!("one two {long}one");
+        let control = scintilla(400, 300, text.as_bytes());
+        let view = &control.editor;
+        let styled = || TOKEN_STYLE_INDICATORS.map(|indicator| ranges(view, indicator));
+        assert_eq!(view.token_styles(), []);
+        for (style, from, to) in [(0, 0, 3), (4, 8, 208), (1, 208, 211)] {
+            select(view, from, to);
+            view.style_one_token(style);
+        }
+        let kept = view.token_styles();
+        let places: Vec<_> = kept.iter().map(|p| (p.style, p.start, p.len)).collect();
+        assert_eq!(places, [(0, 0, 3), (4, 8, 200), (1, 208, 3)]);
+        let before = styled();
+
+        let load = |text: &str| view.set_loaded_text(text);
+        load(&text);
+        assert_eq!(styled().concat(), [], "new text has none");
+        view.apply_token_styles(&kept);
+        assert_eq!(styled(), before);
+        assert_eq!(view.send(sci("SCI_GETMODIFY"), 0, 0), 0);
+        assert_eq!(view.token_styles(), kept);
+
+        // Changed text loses its own, and what is past the end is not there.
+        load(&text.replacen("one", "ONE", 1));
+        view.apply_token_styles(&kept);
+        assert_eq!(styled()[0], []);
+        assert_eq!((styled()[1].len(), styled()[4].len()), (1, 1));
+        load("one");
+        view.apply_token_styles(&kept);
+        assert_eq!(styled().concat(), [(0, 3)]);
+        // Read while the text is typed into, they are where they moved to.
+        view.send(sci("SCI_INSERTTEXT"), 0, c"ab".as_ptr() as isize);
+        assert_eq!(view.token_styles()[0].start, 2);
+        let odd = codepp_shell::StyledPiece {
+            style: 9,
+            ..kept[0]
+        };
+        view.clear_token_styles(None);
+        view.apply_token_styles(&[odd]);
+        assert_eq!(styled().concat(), []);
+    }
+
+    /// What the context menu offers, and where the keyboard opens it.
+    #[test]
+    fn a_view_says_what_there_is_to_do() {
+        let control = scintilla(400, 300, b"one  two\nthree");
+        let view = &control.editor;
+        view.send(sci("SCI_EMPTYUNDOBUFFER"), 0, 0);
+        let at = |from, to| {
+            select(view, from, to);
+            view.can_do()
+        };
+        let word = at(1, 1);
+        assert!(word.style_token && word.style_one_token && !word.copy && !word.cut);
+        let none = at(4, 4);
+        assert!(!none.style_token && !none.style_one_token);
+        let part = at(0, 2);
+        assert!(part.style_token && part.copy && part.cut && !part.undo);
+        view.send(sci("SCI_REPLACESEL"), 0, c"x".as_ptr() as isize);
+        assert!(view.can_do().undo && !view.can_do().redo);
+        view.send(sci("SCI_UNDO"), 0, 0);
+        assert!(view.can_do().redo);
+        view.send(sci("SCI_SETREADONLY"), 1, 0);
+        let locked = at(0, 2);
+        assert!(locked.copy && locked.style_token);
+        assert!(!locked.cut && !locked.paste && !locked.redo);
+
+        // A right click takes the caret along, but not out of a selection.
+        let click = |pos: isize| {
+            let x = view.send(sci("SCI_POINTXFROMPOSITION"), 0, pos) + 1;
+            let y = view.send(sci("SCI_POINTYFROMPOSITION"), 0, pos) + 1;
+            view.caret_to_right_click(x as i32, y as i32);
+            let end = |which| view.send(sci(which), 0, 0);
+            (end("SCI_GETANCHOR"), end("SCI_GETCURRENTPOS"))
+        };
+        select(view, 5, 8);
+        assert_eq!(click(6), (5, 8));
+        assert_eq!(click(11), (11, 11));
+
+        let below = |pos| {
+            view.send(sci("SCI_GOTOPOS"), pos, 0);
+            view.point_below_caret()
+        };
+        let (first, second) = (below(0), below(9));
+        assert_eq!((second.0, second.1), (first.0, 2 * first.1));
+        assert!(below(2).0 > first.0);
     }
 
     #[test]

@@ -171,6 +171,16 @@ pub const IDM_SEARCH_MARKALLEXT5: i32 = IDM_SEARCH + 30;
 pub const IDM_SEARCH_UNMARKALLEXT5: i32 = IDM_SEARCH + 31;
 /// Search → Clear Style → every style.
 pub const IDM_SEARCH_CLEARALLMARKS: i32 = IDM_SEARCH + 32;
+/// Search → Style One Token → the first style.
+pub const IDM_SEARCH_MARKONEEXT1: i32 = IDM_SEARCH + 62;
+/// Search → Style One Token → the second style.
+pub const IDM_SEARCH_MARKONEEXT2: i32 = IDM_SEARCH + 63;
+/// Search → Style One Token → the third style.
+pub const IDM_SEARCH_MARKONEEXT3: i32 = IDM_SEARCH + 64;
+/// Search → Style One Token → the fourth style.
+pub const IDM_SEARCH_MARKONEEXT4: i32 = IDM_SEARCH + 65;
+/// Search → Style One Token → the fifth style.
+pub const IDM_SEARCH_MARKONEEXT5: i32 = IDM_SEARCH + 66;
 
 /// The View menu.
 pub const IDM_VIEW: i32 = IDM + 4000;
@@ -600,6 +610,11 @@ mod tests {
         ("IDM_SEARCH_MARKALLEXT5", IDM_SEARCH_MARKALLEXT5, 43_030),
         ("IDM_SEARCH_UNMARKALLEXT5", IDM_SEARCH_UNMARKALLEXT5, 43_031),
         ("IDM_SEARCH_CLEARALLMARKS", IDM_SEARCH_CLEARALLMARKS, 43_032),
+        ("IDM_SEARCH_MARKONEEXT1", IDM_SEARCH_MARKONEEXT1, 43_062),
+        ("IDM_SEARCH_MARKONEEXT2", IDM_SEARCH_MARKONEEXT2, 43_063),
+        ("IDM_SEARCH_MARKONEEXT3", IDM_SEARCH_MARKONEEXT3, 43_064),
+        ("IDM_SEARCH_MARKONEEXT4", IDM_SEARCH_MARKONEEXT4, 43_065),
+        ("IDM_SEARCH_MARKONEEXT5", IDM_SEARCH_MARKONEEXT5, 43_066),
         ("IDM_VIEW", IDM_VIEW, 44_000),
         ("IDM_VIEW_WRAP", IDM_VIEW_WRAP, 44_022),
         ("IDM_VIEW_ZOOMIN", IDM_VIEW_ZOOMIN, 44_023),

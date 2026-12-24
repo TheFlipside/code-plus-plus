@@ -81,7 +81,7 @@ use codepp_core::npp_session::NppSessionDoc;
 use codepp_core::session::ClonedTab;
 use codepp_core::{
     kept_folds, Encoding, Eol, FindHistory, LangType, LoadResult, Preferences, RecentFiles,
-    RequestId, Session, WindowGeometry, MAX_SESSION_FOLDS,
+    RequestId, Session, WindowGeometry, MAX_SESSION_FOLDS, MAX_SESSION_STYLED_BYTES,
 };
 use codepp_platform::watch::{FileChange, FileWatcher};
 use codepp_plugin_host::{
@@ -90,6 +90,7 @@ use codepp_plugin_host::{
     NPPPLUGINMENU,
 };
 
+pub mod editor_menu;
 pub mod fif;
 pub mod host_command;
 pub mod panes;
@@ -100,8 +101,9 @@ pub mod updater;
 pub mod updater_state;
 pub mod view_sessions;
 pub use codepp_core::colour::ColourScheme;
-pub use codepp_core::ViewPosition;
+pub use codepp_core::{StyledPiece, ViewPosition};
 pub use codepp_editor::CursorText;
+pub use editor_menu::{editor_menu, EditorMenuItem};
 pub use fif::{FifError, FifEvent, FifJobId, FifRequest, FifStats, OpenBufferOutcome};
 pub use host_command::{
     host_command, CommandUnderWay, HostCommand, TabTarget, ViewToggle, MAX_NESTED_COMMANDS,
@@ -337,6 +339,10 @@ pub const STYLE_TOKEN_MENU: (&str, [&str; codepp_editor::occurrences::TOKEN_STYL
     ],
 );
 
+/// The title of Search → Style One Token, whose rows are
+/// [`STYLE_TOKEN_MENU`]'s. Each runs `EditorHandle::style_one_token`.
+pub const STYLE_ONE_TOKEN_TITLE: &str = "Style One Token";
+
 /// The same for Search → Clear Style. The row for every style,
 /// [`CLEAR_STYLES_ROW`], follows these. Each runs
 /// `EditorHandle::clear_token_styles`.
@@ -468,6 +474,17 @@ pub trait UiPlatform {
     /// before [`Self::set_view_position`], since contracting a fold moves
     /// the display lines the scroll is turned into.
     fn apply_folds(&mut self, lines: &[u64]);
+
+    /// The pieces of the document the view shows that have a token style
+    /// (`EditorHandle::token_styles`). They belong to the document and go
+    /// with its text, so the shell keeps them for each tab
+    /// ([`Tab::styled`]).
+    fn token_styles(&mut self) -> Vec<StyledPiece>;
+
+    /// Give them back to the document the view shows
+    /// (`EditorHandle::apply_token_styles`). The shell calls this whenever it
+    /// has put text into the document.
+    fn apply_token_styles(&mut self, pieces: &[StyledPiece]);
 
     /// The text at the caret that `which` names, from the view the
     /// plugins' `SCI_*` messages reach
@@ -1136,6 +1153,8 @@ pub enum SessionRestoreEntry {
         /// Persisted tab color. The backend gives it to the restored tab
         /// with [`Shell::set_tab_color`].
         color: Option<TabColor>,
+        /// The pieces of the text that had a token style.
+        styled: Vec<StyledPiece>,
     },
     /// Re-create a tab that was bound to `path` but had unsaved
     /// edits at session-save time. The tab opens with `path`
@@ -1194,6 +1213,8 @@ pub enum SessionRestoreEntry {
         /// Persisted tab color, as
         /// [`SessionRestoreEntry::UntitledFromBackup::color`].
         color: Option<TabColor>,
+        /// The pieces of the text that had a token style.
+        styled: Vec<StyledPiece>,
     },
 }
 
@@ -1580,6 +1601,13 @@ pub struct Tab {
     /// above a fold before it is shown again may have another fold header
     /// at that line, which is contracted, or none, which is passed over.
     pub folds: Vec<u64>,
+    /// The pieces of the text that have a token style, as the view last left
+    /// them ([`UiPlatform::token_styles`]). While a view shows the document
+    /// it is the document that knows them ([`Shell::tab_styled`]).
+    pub styled: Vec<StyledPiece>,
+    /// The document's text was replaced where no view shows it, and the
+    /// styles went with it: they are put back when one does.
+    pub styles_owed: bool,
     /// The view shows this tab's document, but the kept position and folds
     /// have not been put back yet ([`Shell::show_kept_view`]). Set by a bind
     /// that swapped the document or filled it, and cleared once the lexer
@@ -1655,6 +1683,8 @@ impl Default for Tab {
             twin: None,
             view: ViewPosition::at(0),
             folds: Vec::new(),
+            styled: Vec::new(),
+            styles_owed: false,
             view_owed: false,
             disk_stamp: None,
         }
@@ -6792,6 +6822,8 @@ impl Shell {
             };
         }
 
+        // Where the styled pieces are, before their text goes.
+        self.note_both_positions(ui);
         let written = {
             let _withheld = codepp_plugin_host::sci_relay::ModificationsWithheld::enter();
             ui.replace_doc_text(doc, new_text)
@@ -6819,6 +6851,15 @@ impl Shell {
         // buffer. The unsaved-work check above is made at *this*
         // moment, so it does not cover the reverse order on its own.
         self.tabs[idx].doc_needs_text = false;
+        // The new text has none of the token styles until it is shown.
+        self.tabs[idx].styles_owed = true;
+        for pane in Pane::BOTH {
+            in_pane(ui, pane, |ui| {
+                if ui.bound_doc() == doc {
+                    self.give_back_styles(ui, idx);
+                }
+            });
+        }
         self.cancel_reload_consent(idx);
         self.pending_notifications
             .push(Notification::GlobalModified { buffer_id });
@@ -7122,6 +7163,9 @@ impl Shell {
         if !self.view_holds_its_tab(ui, idx) {
             return;
         }
+        if !self.tabs[idx].styles_owed {
+            self.tabs[idx].styled = ui.token_styles();
+        }
         let (view, folds) = (ui.view_position(), ui.contracted_folds());
         let (kept, kept_folds, _) = self.tabs[idx].standing_mut(ui.pane());
         let unmoved = (view.anchor, view.caret) == (kept.anchor, kept.caret);
@@ -7185,6 +7229,42 @@ impl Shell {
         })
         .flatten()
         .unwrap_or_else(|| tab.standing(pane).1.to_vec())
+    }
+
+    /// The styled pieces a session saved now records for the tab at `idx`:
+    /// the document's own while a view holds it, and the ones kept for the
+    /// tab otherwise.
+    fn tab_styled<U: UiPlatform>(&self, ui: &mut U, idx: usize) -> Vec<StyledPiece> {
+        let Some(tab) = self.tabs.get(idx) else {
+            return Vec::new();
+        };
+        let live = |pane| {
+            in_pane(ui, pane, |ui| {
+                (self.view_holds_its_tab(ui, idx) && !tab.styles_owed).then(|| ui.token_styles())
+            })
+            .flatten()
+        };
+        Pane::BOTH
+            .into_iter()
+            .find_map(live)
+            .unwrap_or_else(|| tab.styled.clone())
+    }
+
+    /// Put `text`, the tab at `idx`'s, into the document the view shows,
+    /// which is that tab's, with the caret at `caret`, and give it back the
+    /// token styles it had where the text is still the same.
+    fn fill_document<U: UiPlatform>(&mut self, ui: &mut U, idx: usize, text: &str, caret: u64) {
+        ui.set_buffer_text(text, caret);
+        self.give_back_styles(ui, idx);
+    }
+
+    /// Give the document the view shows, the tab at `idx`'s, the token
+    /// styles kept for it.
+    fn give_back_styles<U: UiPlatform>(&mut self, ui: &mut U, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.styles_owed = false;
+            ui.apply_token_styles(&tab.styled);
+        }
     }
 
     /// Put the view at the tab at `idx`'s kept position, folds first, if it
@@ -7282,7 +7362,10 @@ impl Shell {
         }
         let installs = existing_doc == 0 || (stale && !clobbers_edits);
         if installs {
-            ui.set_buffer_text(&text, self.tabs[idx].standing(pane).0.caret);
+            let caret = self.tabs[idx].standing(pane).0.caret;
+            self.fill_document(ui, idx, &text, caret);
+        } else if self.tabs[idx].styles_owed {
+            self.give_back_styles(ui, idx);
         }
         let Some(tab) = self.tabs.get_mut(idx) else {
             return bound;
@@ -7451,7 +7534,7 @@ impl Shell {
         }
         if let Some(text) = text {
             self.release_marker_before_install(idx, keeps_shadow);
-            ui.set_buffer_text(&text, caret);
+            self.fill_document(ui, idx, &text, caret);
             self.settle_marker_after_install(idx, keeps_shadow);
             // The document now holds what the tab holds, so it is no longer
             // stale, whatever an earlier landing in the background flagged.
@@ -7462,6 +7545,8 @@ impl Shell {
             if let Some(tab) = self.tabs.get_mut(idx) {
                 tab.doc_needs_text = false;
             }
+        } else if self.tabs[idx].styles_owed {
+            self.give_back_styles(ui, idx);
         }
         if let Some(buffer_id) = self.show_language(ui, idx) {
             self.pending_notifications
@@ -7600,7 +7685,7 @@ impl Shell {
                 // Language-menu override, and the pin state. A reload has
                 // none, and applies none of them anyway.
                 let stored = record.as_ref();
-                let (view, folds) = Self::recorded_view(stored);
+                let recorded = RecordedView::of(stored);
                 // The language and pin a first load sets, resolved before
                 // the `&mut tab` borrow below so the UDL-registry read (a
                 // separate field) can't conflict with it. A reload sets
@@ -7652,7 +7737,7 @@ impl Shell {
                 // A first load never gives its file to a tab whose work it
                 // would not install: see `divert_first_load`.
                 if let Some(values) = first_load.filter(|_| keeps_work) {
-                    self.divert_first_load(ui, target_idx, loaded, values, (view, folds), pending);
+                    self.divert_first_load(ui, target_idx, loaded, values, recorded, pending);
                     return;
                 }
                 let Some(tab) = self.tabs.get_mut(target_idx) else {
@@ -7676,8 +7761,9 @@ impl Shell {
                     tab.custom_name = None;
                     // Shown now if the tab is in front, and when it is
                     // next shown otherwise.
-                    tab.view = view;
-                    tab.folds = folds;
+                    tab.view = recorded.view;
+                    tab.folds = recorded.folds;
+                    tab.styled = recorded.styled;
                 } else if !keeps_work {
                     // **A reload that takes the file keeps the caret and the
                     // scroll, and selects nothing.** A selection marked text
@@ -7962,7 +8048,7 @@ impl Shell {
         idx: usize,
         loaded: codepp_core::file::LoadedFile,
         (lang, pinned, color): (LangType, bool, Option<TabColor>),
-        (view, folds): (ViewPosition, Vec<u64>),
+        recorded: RecordedView,
         pending: &mut Vec<PendingDialog>,
     ) {
         let seq = self.next_untitled_seq();
@@ -8048,8 +8134,9 @@ impl Shell {
                 lang,
                 pinned,
                 color,
-                view,
-                folds,
+                view: recorded.view,
+                folds: recorded.folds,
+                styled: recorded.styled,
                 disk_stamp: stamp,
                 ..Tab::default()
             },
@@ -9139,14 +9226,6 @@ impl Shell {
             } else {
                 true
             }
-    }
-
-    /// Where the view stood in a file and which folds were contracted, as
-    /// the session read at startup or by Load Session recorded them
-    /// (`stored`), for a tab's first load of it to show it at. A file the
-    /// session does not name is shown at its start, unfolded.
-    fn recorded_view(stored: Option<&codepp_core::Tab>) -> (ViewPosition, Vec<u64>) {
-        stored.map_or_else(Default::default, |t| (t.view_position(), t.fold_lines()))
     }
 
     /// A restored record's language, resolved as
@@ -10434,6 +10513,11 @@ impl Shell {
                 "the session records only its first contracted folds"
             );
         }
+        // The styled pieces for the same reason.
+        let dropped = session.limit_styled(MAX_SESSION_STYLED_BYTES);
+        if dropped > 0 {
+            tracing::debug!(dropped, "the session records only its first styled pieces");
+        }
         SavedSession { session, backups }
     }
 
@@ -10582,6 +10666,7 @@ impl Shell {
         let pane = self.tabs[idx].pane;
         record.set_view_position(self.tab_position(ui, pane, idx));
         record.set_fold_lines(&self.tab_folds(ui, pane, idx));
+        record.set_styled_pieces(&self.tab_styled(ui, idx));
         self.record_places(ui, idx, record);
     }
 
@@ -10693,6 +10778,7 @@ impl Shell {
         if let Some(stored) = stored {
             file.set_view_position(stored.view_position());
             file.set_fold_lines(&stored.fold_lines());
+            file.set_styled_pieces(&stored.styled_pieces());
         }
         // The landing puts the file beside the work, in the view that is the
         // tab's own; the work keeps a clone's other place.
@@ -10983,6 +11069,7 @@ impl Shell {
                             lang,
                             pinned: t.pinned,
                             color,
+                            styled: t.styled_pieces(),
                         })
                     } else {
                         opened_from_disk.insert(path.clone());
@@ -11015,6 +11102,7 @@ impl Shell {
                             lang,
                             pinned: t.pinned,
                             color,
+                            styled: t.styled_pieces(),
                         }
                     })
                 };
@@ -11088,6 +11176,7 @@ impl Shell {
                 lang,
                 pinned,
                 color,
+                styled,
             } => {
                 let idx = self.restore_untitled_with_text(
                     ui,
@@ -11103,6 +11192,7 @@ impl Shell {
                     pinned,
                 );
                 self.set_tab_color(idx, color);
+                self.restore_styles(ui, idx, styled);
                 Some(idx)
             }
             SessionRestoreEntry::DirtyFromBackup {
@@ -11117,6 +11207,7 @@ impl Shell {
                 lang,
                 pinned,
                 color,
+                styled,
             } => {
                 let idx = self.restore_dirty_with_text(
                     ui,
@@ -11132,11 +11223,19 @@ impl Shell {
                     pinned,
                 );
                 self.set_tab_color(idx, color);
+                self.restore_styles(ui, idx, styled);
                 Some(idx)
             }
         };
         let id = idx.and_then(|idx| self.tabs.get(idx)).map(|tab| tab.id);
         self.restoring.restored(id);
+    }
+
+    /// Give the tab at `idx`, just restored from its backup and shown, the
+    /// token styles the session recorded for it.
+    fn restore_styles<U: UiPlatform>(&mut self, ui: &mut U, idx: usize, styled: Vec<StyledPiece>) {
+        self.tabs[idx].styled = styled;
+        self.give_back_styles(ui, idx);
     }
 
     /// Backwards-compatible wrapper that returns just the disk
@@ -11233,6 +11332,8 @@ impl Shell {
             twin: None,
             view,
             folds: kept_folds(folds),
+            styled: Vec::new(),
+            styles_owed: false,
             view_owed: true,
             disk_stamp: None,
         };
@@ -11385,6 +11486,8 @@ impl Shell {
             twin: None,
             view,
             folds: kept_folds(folds),
+            styled: Vec::new(),
+            styles_owed: false,
             view_owed: true,
             // None: the text is the backup's, not the file's, and nothing
             // records what the file looked like when the backup was made.
@@ -11752,6 +11855,27 @@ struct FirstLoad {
     /// ([`Shell::record_for_open`]), so the file's next open, once this
     /// load has landed or failed or its tab has closed, finds none.
     record: Option<codepp_core::Tab>,
+}
+
+/// What a session recorded of how a file was shown, for its first load to show
+/// it so.
+#[derive(Default)]
+struct RecordedView {
+    view: ViewPosition,
+    folds: Vec<u64>,
+    styled: Vec<StyledPiece>,
+}
+
+impl RecordedView {
+    /// What `stored` holds. A file the session does not name is shown at its
+    /// start, unfolded, with nothing styled.
+    fn of(stored: Option<&codepp_core::Tab>) -> Self {
+        stored.map_or_else(Self::default, |t| Self {
+            view: t.view_position(),
+            folds: t.fold_lines(),
+            styled: t.styled_pieces(),
+        })
+    }
 }
 
 /// Which restored tab a backup named in `session.xml` belongs to, for
@@ -15079,6 +15203,8 @@ mod tests {
         /// a fold above the top line moves it on, as it does in Scintilla,
         /// so a position put before the folds comes out wrong.
         folds: Vec<u64>,
+        /// The token styles of each document. They go with its text.
+        styled_pieces: std::collections::HashMap<isize, Vec<StyledPiece>>,
         /// The documents a lexer has styled, so that they have the fold
         /// levels a fold needs: `apply_lang` styles the bound one, and
         /// replacing a document's text drops its levels until it is styled
@@ -15498,6 +15624,7 @@ mod tests {
                 other.folds.clear();
             }
             self.styled_docs.remove(&self.current_doc);
+            self.styled_pieces.remove(&self.current_doc);
             self.set_text_calls.push((text.to_string(), cursor));
         }
         fn get_buffer_text(&mut self) -> String {
@@ -15555,6 +15682,17 @@ mod tests {
                 }
             }
             self.folds.sort_unstable();
+        }
+        fn token_styles(&mut self) -> Vec<StyledPiece> {
+            let styled = self.styled_pieces.get(&self.current_doc);
+            styled.cloned().unwrap_or_default()
+        }
+        fn apply_token_styles(&mut self, pieces: &[StyledPiece]) {
+            // Into the document, as the editor does.
+            let end = self.buffer_text.len() as u64;
+            let fits = pieces.iter().filter(|p| p.start + p.len <= end);
+            let styled = self.styled_pieces.entry(self.current_doc).or_default();
+            styled.extend(fits.copied());
         }
         fn cursor_text(&mut self, which: CursorText) -> String {
             self.cursor_text_calls.push(which);
@@ -15918,6 +16056,7 @@ mod tests {
             self.edits_withheld
                 .push(codepp_plugin_host::sci_relay::modifications_are_withheld());
             self.doc_text.insert(doc, text.to_string());
+            self.styled_pieces.remove(&doc);
             if doc == self.current_doc {
                 self.buffer_text = text.to_string();
             }
@@ -35725,6 +35864,57 @@ mod tests {
         assert_eq!(ui.view.caret, 3);
     }
 
+    /// A Replace in Files into a tab behind, whose reload is then declined
+    /// for it, with the tab brought to the front meanwhile: the landing shows
+    /// the new text with the styles it is owed.
+    #[test]
+    fn a_declined_landing_gives_back_the_styles_owed() {
+        let (mut shell, mut ui, _dir, paths) = open_settled(&["a.txt", "b.txt"]);
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        let a_doc = shell.tabs[0].scintilla_doc;
+        ui.styled_pieces.insert(a_doc, vec![styled(0, 0)]);
+        assert!(shell.switch_to_tab(1));
+        shell.bind_active_view(&mut ui);
+
+        shell.request_reload(paths[0].clone(), ReloadConsent::Unconfirmed);
+        let job = FifJobId::for_test(1);
+        shell.apply_open_buffer_replacement(&mut ui, job, paths[0].clone(), "new text\n", 1);
+        ui.doc_dirty.insert(a_doc, true);
+        assert!(shell.tabs[0].styles_owed, "precondition: replaced behind");
+        // A plugin's switch, with no rebind.
+        assert!(shell.switch_to_tab(0));
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(ui.current_doc, a_doc, "precondition: declined");
+        assert!(!shell.tabs[0].styles_owed);
+        assert_eq!(ui.token_styles(), [styled(0, 0)]);
+        // From here on the document knows them.
+        ui.styled_pieces.clear();
+        assert_eq!(saved_styles(&shell, &mut ui).concat(), []);
+    }
+
+    /// A tab shown in both views has one set of styles, whichever of them is
+    /// in front, and a Replace in Files gives it back in either.
+    #[test]
+    fn a_cloned_tab_has_one_set_of_styles() {
+        let (mut shell, mut ui) = panes::tabs_holding(&["one", "two"]);
+        let path = PathBuf::from("two.txt");
+        shell.tabs[1].path = Some(path.clone());
+        assert!(shell.clone_to_other_pane(&mut ui));
+        let doc = shell.tabs[1].scintilla_doc;
+        let kept = vec![styled(3, 1)];
+        ui.styled_pieces.insert(doc, kept.clone());
+        assert_eq!(saved_styles(&shell, &mut ui), [vec![], kept.clone()]);
+        // Its view in the main one shows a.txt now: the second still has it.
+        assert!(shell.go_to_pane(&mut ui, Pane::Main));
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        let job = FifJobId::for_test(1);
+        shell.apply_open_buffer_replacement(&mut ui, job, path, "replaced\n", 1);
+        assert_eq!(ui.styled_pieces[&doc], kept, "in the view beside");
+        assert_eq!(saved_styles(&shell, &mut ui), [vec![], kept]);
+    }
+
     /// Save All puts the view back where it was in the tab in front, after
     /// binding every tab it writes. It used to leave the caret at the start.
     #[test]
@@ -36137,6 +36327,172 @@ mod tests {
             saved_views(&shell, &mut ui),
             [(vec![0, 2], Some(2)), (vec![1], Some(1))]
         );
+    }
+
+    /// A piece of text with a token style.
+    fn styled(style: u8, start: u64) -> StyledPiece {
+        StyledPiece {
+            style,
+            start,
+            len: 2,
+            check: 9,
+        }
+    }
+
+    /// The styled pieces a session saved now records for each tab.
+    fn saved_styles(shell: &Shell, ui: &mut FakeUi) -> Vec<Vec<StyledPiece>> {
+        let backups = tempfile::tempdir().unwrap();
+        let saved = shell.session_to_save(ui, Some(backups.path()), "ts");
+        let tabs = &saved.session.tabs;
+        tabs.iter().map(codepp_core::Tab::styled_pieces).collect()
+    }
+
+    /// The token styles are part of the document: they are saved for the tab
+    /// in front and for the others, stay through a reload and a Replace in
+    /// Files, in front and behind, and a new file has none of them.
+    #[test]
+    fn token_styles_stay_with_their_document() {
+        let (mut shell, mut ui, _dir, paths) = open_settled(&["a.txt", "b.txt"]);
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        let docs = [0, 1].map(|idx: usize| shell.tabs[idx].scintilla_doc);
+        let (in_a, in_b) = (vec![styled(0, 0), styled(4, 2)], vec![styled(1, 1)]);
+        ui.styled_pieces.insert(docs[0], in_a.clone());
+        assert!(shell.switch_to_tab(1));
+        shell.bind_active_view(&mut ui);
+        ui.styled_pieces.insert(docs[1], in_b.clone());
+        let both = [in_a.clone(), in_b.clone()];
+        assert_eq!(saved_styles(&shell, &mut ui), both);
+
+        for path in &paths {
+            std::fs::write(path, "changed\n").unwrap();
+            shell.request_reload(path.clone(), ReloadConsent::Unconfirmed);
+        }
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(ui.token_styles(), in_b, "reloaded in front");
+        assert_eq!(saved_styles(&shell, &mut ui), both, "a.txt not shown yet");
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        assert_eq!(ui.token_styles(), in_a, "reloaded behind it");
+
+        for path in &paths {
+            shell.apply_open_buffer_replacement(
+                &mut ui,
+                FifJobId::for_test(1),
+                path.clone(),
+                "replaced\n",
+                1,
+            );
+        }
+        assert_eq!(ui.token_styles(), in_a, "replaced in front");
+        assert_eq!(saved_styles(&shell, &mut ui), both, "b.txt not shown yet");
+        assert!(shell.switch_to_tab(1));
+        shell.bind_active_view(&mut ui);
+        assert_eq!(ui.token_styles(), in_b, "replaced behind it");
+        assert_eq!(ui.styled_pieces[&docs[0]], in_a, "given back only once");
+
+        ui.styled_pieces.clear();
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        assert!(ui.token_styles().is_empty());
+        assert_eq!(saved_styles(&shell, &mut ui), [vec![], vec![]], "cleared");
+        shell.new_untitled(&mut ui);
+        assert_eq!(saved_styles(&shell, &mut ui).concat(), []);
+    }
+
+    /// They come back at the next start: for a file when it lands, in front
+    /// or behind, and for a buffer restored from its backup.
+    #[test]
+    fn token_styles_come_back_with_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new();
+        for (name, start) in [("a.txt", 1), ("b.txt", 3)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "one two three\n").unwrap();
+            let mut record = codepp_core::Tab {
+                path: Some(path),
+                ..codepp_core::Tab::default()
+            };
+            record.set_styled_pieces(&[styled(2, start)]);
+            session.tabs.push(record);
+        }
+        session.active = Some(1);
+        let (mut shell, mut ui) = restore_files(session);
+        let both = [vec![styled(2, 1)], vec![styled(2, 3)]];
+        assert_eq!(saved_styles(&shell, &mut ui), both, "while they load");
+        drain_until_loads_settle(&mut shell, &mut ui);
+        assert_eq!(ui.token_styles(), both[1]);
+        assert_eq!(saved_styles(&shell, &mut ui), both, "once they have landed");
+        assert!(shell.switch_to_tab(0));
+        shell.bind_active_view(&mut ui);
+        assert_eq!(ui.token_styles(), both[0]);
+
+        for (path, start) in [(None, 0), (Some(dir.path().join("c.txt")), 2)] {
+            let styled = vec![styled(4, start)];
+            let (text, view) = ("unsaved\n".to_owned(), ViewPosition::default());
+            let entry = match path {
+                None => SessionRestoreEntry::UntitledFromBackup {
+                    untitled_seq: Some(1),
+                    text,
+                    view,
+                    folds: Vec::new(),
+                    encoding: Encoding::Utf8,
+                    eol: Eol::Lf,
+                    backup_modified_externally: false,
+                    custom_name: None,
+                    lang: None,
+                    pinned: false,
+                    color: None,
+                    styled: styled.clone(),
+                },
+                Some(path) => SessionRestoreEntry::DirtyFromBackup {
+                    path,
+                    text,
+                    view,
+                    folds: Vec::new(),
+                    encoding: Encoding::Utf8,
+                    eol: Eol::Lf,
+                    disk_changed_externally: false,
+                    backup_modified_externally: false,
+                    lang: None,
+                    pinned: false,
+                    color: None,
+                    styled: styled.clone(),
+                },
+            };
+            shell.restore_entry(&mut ui, entry);
+            assert_eq!(ui.token_styles(), styled);
+            assert_eq!(saved_styles(&shell, &mut ui).last(), Some(&styled));
+        }
+    }
+
+    /// A file that lands on a tab with typed text gets its recorded styles in
+    /// the tab it opens in, and the text keeps its own.
+    #[test]
+    fn a_diverted_file_takes_its_recorded_styles_along() {
+        let mut record = codepp_core::Tab::default();
+        record.set_styled_pieces(&[styled(3, 1)]);
+        let recorded = RecordedView::of(Some(&record));
+        assert_eq!(recorded.styled, [styled(3, 1)]);
+        let wake = Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>;
+        let mut shell = Shell::new(wake).unwrap();
+        let mut ui = FakeUi::default();
+        shell.new_untitled(&mut ui);
+        let doc = shell.tabs[0].scintilla_doc;
+        ui.styled_pieces.insert(doc, vec![styled(0, 0)]);
+        let loaded = codepp_core::file::LoadedFile {
+            id: 1,
+            path: PathBuf::from("landed.txt"),
+            text: "text of the file\n".into(),
+            encoding: Encoding::Utf8,
+            eol: None,
+            byte_len: 17,
+            stamp: None,
+        };
+        let values = (codepp_core::lang::L_TEXT, false, None);
+        shell.divert_first_load(&mut ui, 0, loaded, values, recorded, &mut Vec::new());
+        let expected = [vec![styled(0, 0)], vec![styled(3, 1)]];
+        assert_eq!(saved_styles(&shell, &mut ui), expected);
     }
 
     /// Save All keeps the folds and top line of every tab it binds to write.

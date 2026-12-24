@@ -3287,6 +3287,10 @@ pub(crate) fn ensure_second_view() -> *mut c_void {
     crate::platform::prepare_new_document(&editor);
     // SAFETY: the live view just made.
     unsafe { crate::connect_view(ptr, codepp_shell::Pane::Second) };
+    if let Some(actions) = with_state(|st| st.actions.clone()) {
+        let pane = codepp_shell::Pane::Second;
+        crate::editor_menu::install(&second_sci_view, editor, pane, &actions, mtm);
+    }
     // Beside the main view, hidden. Built with no borrow held, since a view
     // put into a window may notify.
     if let Some(mut columns) = with_state(|st| st.columns.clone()) {

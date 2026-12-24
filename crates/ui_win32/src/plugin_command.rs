@@ -59,6 +59,14 @@ enum Local {
     },
 }
 
+/// The id of `command`'s entry in the menu bar, or `None` where it has none.
+pub(crate) fn menu_id(command: &HostCommand) -> Option<u16> {
+    match local(command)? {
+        Local::Id(id) => Some(id),
+        _ => None,
+    }
+}
+
 /// How this window carries out `command`, or `None` when the command's
 /// own range has no such entry.
 fn local(command: &HostCommand) -> Option<Local> {
@@ -103,6 +111,7 @@ fn local(command: &HostCommand) -> Option<Local> {
         H::FindInFiles => ID_SEARCH_FINDINFILES,
         H::GoToLine => ID_SEARCH_GOTOLINE,
         H::StyleToken(i) => nth(ID_SEARCH_STYLE_BASE, ID_SEARCH_STYLE_END, *i)?,
+        H::StyleOneToken(i) => nth(ID_SEARCH_STYLE_ONE_BASE, ID_SEARCH_STYLE_ONE_END, *i)?,
         H::ClearTokenStyle(Some(i)) => nth(ID_SEARCH_UNSTYLE_BASE, ID_SEARCH_UNSTYLE_END, *i)?,
         H::ClearTokenStyle(None) => ID_SEARCH_UNSTYLE_ALL,
         H::ToggleView(ViewToggle::WordWrap) => ID_VIEW_WORDWRAP,
@@ -414,6 +423,8 @@ pub(crate) mod tests {
             (43_022, ID_SEARCH_STYLE_BASE),
             (43_031, ID_SEARCH_UNSTYLE_END),
             (43_032, ID_SEARCH_UNSTYLE_ALL),
+            (43_062, ID_SEARCH_STYLE_ONE_BASE),
+            (43_066, ID_SEARCH_STYLE_ONE_END),
             (44_019, ID_VIEW_SHOW_ALL_CHARS),
             (44_020, ID_VIEW_SHOW_INDENT_GUIDE),
             (44_022, ID_VIEW_WORDWRAP),

@@ -188,7 +188,7 @@ fn run(id: i32) {
 
 /// Call what the menu item for `command` calls.
 #[allow(clippy::too_many_lines)] // one arm for each command
-fn carry_out(command: &HostCommand) {
+pub(crate) fn carry_out(command: &HostCommand) {
     use crate::{docmap, menu, plugin, search, workspace};
     use codepp_scintilla_sys as sci;
     use HostCommand as H;
@@ -223,6 +223,7 @@ fn carry_out(command: &HostCommand) {
         H::FindInFiles => search::show_find_in_files(),
         H::GoToLine => search::show_goto(),
         H::StyleToken(style) => crate::style_token(*style),
+        H::StyleOneToken(style) => crate::style_one_token(*style),
         H::ClearTokenStyle(style) => crate::clear_token_styles(*style),
         H::ToggleView(toggle) => toggle_view(*toggle),
         H::ZoomIn => crate::editor_cmd(sci::SCI_ZOOMIN),

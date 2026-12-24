@@ -40,6 +40,7 @@
 mod command;
 mod dock;
 mod docmap;
+mod editor_menu;
 mod fif;
 mod input_gate;
 mod instance;
@@ -547,6 +548,7 @@ pub(crate) fn connect_view(
 ) {
     connect_sci_notify(sci_widget, editor, pane);
     connect_file_drop(sci_widget);
+    editor_menu::connect(sci_widget, editor, pane);
     connect_tab_strip_signals(strip, pane);
 }
 
@@ -5843,6 +5845,7 @@ mod display_tests {
         crate::toolbar::icon_display_tests::built_in_icons_keep_their_cell();
         crate::tabs::icon_display_tests::tab_icons_keep_their_square();
         crate::tab_menu::display_tests::the_menu_is_the_shells_tree();
+        crate::editor_menu::display_tests::the_menu_is_the_shells();
         crate::scheme::display_tests::the_scheme_follows_the_theme();
         crate::panes::display_tests::tabs_move_between_two_views_on_screen();
         // Last: it has a stand-in plugin told of notifications from here on.

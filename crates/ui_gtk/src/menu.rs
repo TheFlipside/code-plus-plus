@@ -1981,7 +1981,9 @@ fn build_search_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
         menu.append(&parent);
         sub
     };
-    styles(codepp_shell::STYLE_TOKEN_MENU, style_token);
+    let (style_all, rows) = codepp_shell::STYLE_TOKEN_MENU;
+    styles((style_all, rows), style_token);
+    styles((codepp_shell::STYLE_ONE_TOKEN_TITLE, rows), style_one_token);
     let clear = styles(codepp_shell::CLEAR_STYLE_MENU, |style| {
         clear_token_styles(Some(style));
     });
@@ -3465,6 +3467,13 @@ pub(crate) fn refresh_highlights() {
 pub(crate) fn style_token(style: usize) {
     if let Some(editor) = with_state(|st| st.editor()) {
         editor.style_token(style);
+    }
+}
+
+/// Search → Style One Token. As above.
+pub(crate) fn style_one_token(style: usize) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.style_one_token(style);
     }
 }
 

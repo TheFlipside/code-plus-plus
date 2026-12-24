@@ -281,7 +281,7 @@ const SWATCH_SCALE: u32 = 2;
 /// decodes the tab icons' PNGs, so no drawing context is needed. The
 /// bitmap has [`SWATCH_SCALE`] pixels per point, and the representation
 /// is given its size in points, so it is sharp on a Retina display.
-fn swatch_image(rgb: u32) -> Option<Retained<NSImage>> {
+pub(crate) fn swatch_image(rgb: u32) -> Option<Retained<NSImage>> {
     let bytes = swatch_bmp(rgb, SWATCH_PT * SWATCH_SCALE, SWATCH_SCALE);
     let data = NSData::with_bytes(&bytes);
     let rep = NSBitmapImageRep::imageRepWithData(&data)?;

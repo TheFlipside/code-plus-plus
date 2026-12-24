@@ -9,9 +9,13 @@
 //!   not exactly a word while whole words are asked for.
 //! * **Matching tags:** in HTML and XML, the tag the caret is in and the one
 //!   it goes with ([`crate::tags`]).
-//! * **Style All Occurrences of Token,** a command: every occurrence of the
-//!   selection or the word at the caret, in one of five styles, until it is
-//!   cleared.
+//! * **The token styles,** which commands give: Style All Occurrences of
+//!   Token to every occurrence of the selection or the word at the caret,
+//!   Style One Token to the selection alone. A piece of text has one of the
+//!   five styles or none, until it is cleared. They stay with the document:
+//!   the shell keeps them ([`EditorHandle::token_styles`]) and puts them back
+//!   where its text is loaded anew. Smart highlighting goes over them, but
+//!   for the selection a style was just given to.
 //!
 //! All are Scintilla indicators. Indicators belong to the *document*, so a
 //! tab shown in both views and the Document Map show them too; how they look
@@ -26,18 +30,23 @@
 use core::cell::{Cell, RefCell};
 
 use codepp_core::preferences::HighlightingConfig;
+pub use codepp_core::styled_text::TOKEN_STYLES;
+use codepp_core::styled_text::{StyledPiece, CHECKED_BYTES, MAX_KEPT_STYLED};
 use codepp_scintilla_sys::{
     sptr_t, uptr_t, Sci_CharacterRangeFull, Sci_TextRangeFull, Sci_TextToFindFull, INDIC_FULLBOX,
-    INDIC_HIDDEN, SCFIND_MATCHCASE, SCFIND_WHOLEWORD, SCI_DOCLINEFROMVISIBLE, SCI_FINDTEXTFULL,
-    SCI_GETCURRENTPOS, SCI_GETDOCPOINTER, SCI_GETFIRSTVISIBLELINE, SCI_GETINDICATORCURRENT,
-    SCI_GETINDICATORVALUE, SCI_GETLENGTH, SCI_GETLEXER, SCI_GETMODEVENTMASK, SCI_GETSELECTIONEND,
-    SCI_GETSELECTIONS, SCI_GETSELECTIONSTART, SCI_GETSTYLEDTEXTFULL, SCI_INDICATORCLEARRANGE,
-    SCI_INDICATORFILLRANGE, SCI_INDICSETALPHA, SCI_INDICSETFORE, SCI_INDICSETOUTLINEALPHA,
-    SCI_INDICSETSTYLE, SCI_INDICSETUNDER, SCI_ISRANGEWORD, SCI_LINEFROMPOSITION, SCI_LINESONSCREEN,
-    SCI_POSITIONFROMLINE, SCI_POSITIONFROMPOINT, SCI_SELECTIONISRECTANGLE, SCI_SETINDICATORCURRENT,
-    SCI_SETINDICATORVALUE, SCI_SETMODEVENTMASK, SCI_TEXTHEIGHT, SCI_WORDENDPOSITION,
-    SCI_WORDSTARTPOSITION, SCLEX_HTML, SCLEX_XML, SC_UPDATE_CONTENT, SC_UPDATE_SELECTION,
-    SC_UPDATE_TEXT,
+    INDIC_HIDDEN, SCFIND_MATCHCASE, SCFIND_WHOLEWORD, SCI_CANPASTE, SCI_CANREDO, SCI_CANUNDO,
+    SCI_DOCLINEFROMVISIBLE, SCI_FINDTEXTFULL, SCI_GETCURRENTPOS, SCI_GETDOCPOINTER,
+    SCI_GETFIRSTVISIBLELINE, SCI_GETINDICATORCURRENT, SCI_GETINDICATORVALUE, SCI_GETLENGTH,
+    SCI_GETLEXER, SCI_GETMODEVENTMASK, SCI_GETREADONLY, SCI_GETSELECTIONEMPTY, SCI_GETSELECTIONEND,
+    SCI_GETSELECTIONNEND, SCI_GETSELECTIONNSTART, SCI_GETSELECTIONS, SCI_GETSELECTIONSTART,
+    SCI_GETSTYLEDTEXTFULL, SCI_INDICATORALLONFOR, SCI_INDICATORCLEARRANGE, SCI_INDICATOREND,
+    SCI_INDICATORFILLRANGE, SCI_INDICATORVALUEAT, SCI_INDICSETALPHA, SCI_INDICSETFORE,
+    SCI_INDICSETOUTLINEALPHA, SCI_INDICSETSTYLE, SCI_INDICSETUNDER, SCI_ISRANGEWORD,
+    SCI_LINEFROMPOSITION, SCI_LINESONSCREEN, SCI_POINTXFROMPOSITION, SCI_POINTYFROMPOSITION,
+    SCI_POSITIONFROMLINE, SCI_POSITIONFROMPOINT, SCI_SELECTIONISRECTANGLE, SCI_SETEMPTYSELECTION,
+    SCI_SETINDICATORCURRENT, SCI_SETINDICATORVALUE, SCI_SETMODEVENTMASK, SCI_TEXTHEIGHT,
+    SCI_WORDENDPOSITION, SCI_WORDSTARTPOSITION, SCLEX_HTML, SCLEX_XML, SC_UPDATE_CONTENT,
+    SC_UPDATE_SELECTION, SC_UPDATE_TEXT,
 };
 
 use crate::tags::{self, Search, TagMatch};
@@ -55,10 +64,7 @@ pub const TAG_INDICATOR: uptr_t = 27;
 /// The indicator of those tags' attributes.
 pub const TAG_ATTRIBUTE_INDICATOR: uptr_t = 26;
 
-/// How many styles Style All Occurrences of Token has.
-pub const TOKEN_STYLES: usize = 5;
-
-/// Their indicators, the first style's first.
+/// The token styles' indicators, the first style's first.
 pub const TOKEN_STYLE_INDICATORS: [uptr_t; TOKEN_STYLES] = [25, 24, 23, 22, 21];
 
 /// The largest document marked whole, and the most text searched at once in
@@ -91,6 +97,26 @@ const FAR_TAGS: sptr_t = 1024 * 1024;
 /// has no counterpart, or none yet, stays quick.
 const FAR_TAGS_TYPING: sptr_t = 64 * 1024;
 
+/// What there is to do in a view: [`EditorHandle::can_do`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one for each entry of a menu
+pub struct CanDo {
+    /// Undo.
+    pub undo: bool,
+    /// Redo.
+    pub redo: bool,
+    /// Cut, and Delete.
+    pub cut: bool,
+    /// Copy.
+    pub copy: bool,
+    /// Paste.
+    pub paste: bool,
+    /// [`EditorHandle::style_token`].
+    pub style_token: bool,
+    /// [`EditorHandle::style_one_token`].
+    pub style_one_token: bool,
+}
+
 /// What a document is marked for.
 struct Marked {
     doc: sptr_t,
@@ -107,6 +133,10 @@ struct Marked {
     at: Option<sptr_t>,
     /// The part of the document that was searched.
     scope: (sptr_t, sptr_t),
+    /// Whether text with a token style was left out: the selection is the
+    /// one its style was given to, which is to be seen at once. Any later
+    /// selection is marked over the styles, until it is gone.
+    beside_styles: bool,
 }
 
 impl Marked {
@@ -273,7 +303,7 @@ impl EditorHandle {
                 if current {
                     m
                 } else {
-                    self.mark_text(m.view, doc, None, m.word, m.flags)
+                    self.mark_text(m.view, doc, None, m.word, m.flags, m.beside_styles)
                 }
             })
         } else {
@@ -284,18 +314,19 @@ impl EditorHandle {
                     None
                 }
                 (old, Some((at, word))) => {
-                    let current = old.filter(|m| {
-                        updated & SC_UPDATE_TEXT == 0
-                            && m.view.is(self)
-                            && m.at == Some(at)
-                            && m.word == word
-                            && m.flags == flags
-                            && self.covers_what_shows(m.scope)
-                    });
-                    Some(
-                        current
-                            .unwrap_or_else(|| self.mark_text(*self, doc, Some(at), word, flags)),
-                    )
+                    let edited = updated & SC_UPDATE_TEXT != 0;
+                    let same =
+                        old.filter(|m| m.view.is(self) && m.word == word && m.flags == flags);
+                    // An edit can have moved the selection, which is not a
+                    // new one for that.
+                    let beside_styles = same
+                        .as_ref()
+                        .is_some_and(|m| m.beside_styles && (edited || m.at == Some(at)));
+                    let current = same
+                        .filter(|m| !edited && m.at == Some(at) && self.covers_what_shows(m.scope));
+                    Some(current.unwrap_or_else(|| {
+                        self.mark_text(*self, doc, Some(at), word, flags, beside_styles)
+                    }))
                 }
             }
         };
@@ -310,7 +341,7 @@ impl EditorHandle {
                     |m: &&Marked| m.doc == there && m.view.is(other) && !m.is_for_another_view();
                 marked.iter().find(own).map(|m| (m.word.clone(), m.flags))
             })?;
-            (there != doc).then(|| self.mark_text(*other, doc, None, word, flags))
+            (there != doc).then(|| self.mark_text(*other, doc, None, word, flags, false))
         });
         let mine = new
             .as_ref()
@@ -364,7 +395,7 @@ impl EditorHandle {
                 });
                 if !keep {
                     drop(MARKED.with(|marked| take(marked, |m| m.doc == there)));
-                    let new = other.mark_text(*self, there, None, word, flags);
+                    let new = other.mark_text(*self, there, None, word, flags, false);
                     MARKED.with(|marked| marked.borrow_mut().push(new));
                 }
             }
@@ -515,23 +546,13 @@ impl EditorHandle {
         )
     }
 
-    /// Search → Style All Occurrences of Token: put `style`, counted from 0,
-    /// behind every occurrence of the selection, or of the word at the caret
-    /// where nothing is selected, the first [`MAX_STYLED`] of them, and the
-    /// first [`MAX_STYLED_IN_LINE`] of a line. What has
-    /// the style already keeps it.
+    /// Style All Occurrences of Token: put `style`, counted from 0, behind
+    /// every occurrence of the selection, or of the word at the caret where
+    /// nothing is selected, the first [`MAX_STYLED`] of them, and the first
+    /// [`MAX_STYLED_IN_LINE`] of a line.
     pub fn style_token(&self, style: usize) {
-        let Some(&indicator) = TOKEN_STYLE_INDICATORS.get(style) else {
-            return;
-        };
         let options = options().style_all;
-        let mut start = self.send(SCI_GETSELECTIONSTART, 0, 0);
-        let mut end = self.send(SCI_GETSELECTIONEND, 0, 0);
-        if start == end {
-            start = self.send(SCI_WORDSTARTPOSITION, start as uptr_t, 1);
-            end = self.send(SCI_WORDENDPOSITION, end as uptr_t, 1);
-        }
-        let Some(mut token) = self.one_selection(start, end, MAX_TOKEN_BYTES) else {
+        let Some(mut token) = self.token() else {
             return;
         };
         token.push(0);
@@ -545,17 +566,226 @@ impl EditorHandle {
             line = of;
             in_line <= MAX_STYLED_IN_LINE
         });
-        self.with_indicator(indicator, || self.fill(&found));
+        self.give_style(style, &found);
+        token.pop();
+        self.mark_anew(Some(&token));
     }
 
-    /// Search → Clear Style: take `style`, counted from 0, or every style
-    /// off the document.
+    /// Style One Token: put `style`, counted from 0, behind what is
+    /// selected, each selection of several, or behind the word at the main
+    /// caret where nothing is.
+    pub fn style_one_token(&self, style: usize) {
+        self.give_style(style, &self.selected_ranges());
+    }
+
+    /// Put the caret at a right click at (`x`, `y`), in the view's own
+    /// pixels, unless that is in what is selected. Scintilla does it itself on
+    /// Windows and Linux.
+    pub fn caret_to_right_click(&self, x: i32, y: i32) {
+        let at = self.send(SCI_POSITIONFROMPOINT, x.max(0) as uptr_t, y as sptr_t);
+        let selected = self.send(SCI_GETSELECTIONS, 0, 0) as uptr_t;
+        let inside = (0..selected).any(|n| {
+            let (start, end) = (
+                self.send(SCI_GETSELECTIONNSTART, n, 0),
+                self.send(SCI_GETSELECTIONNEND, n, 0),
+            );
+            start < end && (start..=end).contains(&at)
+        });
+        if !inside {
+            self.send(SCI_SETEMPTYSELECTION, at as uptr_t, 0);
+        }
+    }
+
+    /// The point below the caret, in the view's own pixels, for a menu the
+    /// keyboard asked for. Inside the text the view shows, also where the
+    /// caret has been scrolled out of it.
+    #[must_use]
+    pub fn point_below_caret(&self) -> (i32, i32) {
+        let caret = self.send(SCI_GETCURRENTPOS, 0, 0);
+        let line = usize::try_from(self.send(SCI_LINEFROMPOSITION, caret as uptr_t, 0));
+        let height = self.send(SCI_TEXTHEIGHT, line.unwrap_or(0), 0);
+        let bottom = self.send(SCI_LINESONSCREEN, 0, 0).saturating_mul(height);
+        let x = self.send(SCI_POINTXFROMPOSITION, 0, caret).max(0);
+        let y = self.send(SCI_POINTYFROMPOSITION, 0, caret);
+        let y = y.saturating_add(height).clamp(0, bottom.max(0));
+        let whole = |v| i32::try_from(v).unwrap_or(0);
+        (whole(x), whole(y))
+    }
+
+    /// What there is to do in this view as it stands, for its context menu.
+    #[must_use]
+    pub fn can_do(&self) -> CanDo {
+        let yes = |message| self.send(message, 0, 0) != 0;
+        let writable = !yes(SCI_GETREADONLY);
+        let selected = !yes(SCI_GETSELECTIONEMPTY);
+        CanDo {
+            undo: writable && yes(SCI_CANUNDO),
+            redo: writable && yes(SCI_CANREDO),
+            cut: writable && selected,
+            copy: selected,
+            paste: yes(SCI_CANPASTE),
+            style_token: self.token().is_some(),
+            style_one_token: !self.selected_ranges().is_empty(),
+        }
+    }
+
+    /// Clear Style: take `style`, counted from 0, or every style off the
+    /// document.
     pub fn clear_token_styles(&self, style: Option<usize>) {
         for (i, indicator) in TOKEN_STYLE_INDICATORS.into_iter().enumerate() {
             if style.is_none_or(|style| style == i) {
                 self.replace_marks(indicator, &[]);
             }
         }
+        self.mark_anew(None);
+    }
+
+    /// The pieces of the document that have a token style, in order, the
+    /// first [`MAX_KEPT_STYLED`] of them.
+    #[must_use]
+    pub fn token_styles(&self) -> Vec<StyledPiece> {
+        let len = self.send(SCI_GETLENGTH, 0, 0);
+        let mut pieces = Vec::new();
+        for (style, indicator) in (0_u8..).zip(TOKEN_STYLE_INDICATORS) {
+            let (mut at, mut kept) = (0, 0);
+            while at < len && kept < MAX_KEPT_STYLED {
+                let end = self.send(SCI_INDICATOREND, indicator, at);
+                // The document has it nowhere.
+                if end <= at {
+                    break;
+                }
+                if self.send(SCI_INDICATORVALUEAT, indicator, at) != 0 {
+                    pieces.push(StyledPiece {
+                        style,
+                        start: at as u64,
+                        len: (end - at) as u64,
+                        check: 0,
+                    });
+                    kept += 1;
+                }
+                at = end;
+            }
+        }
+        pieces.sort_unstable_by_key(|piece| (piece.start, piece.style));
+        pieces.truncate(MAX_KEPT_STYLED);
+        // Reading the text is what takes time: only for those that are kept.
+        for piece in &mut pieces {
+            piece.check = self.check_piece(piece.start as usize, piece.len as usize);
+        }
+        pieces
+    }
+
+    /// Give the document the styles `pieces` names, where the text is still
+    /// what it was: the file can have changed since, and `session.xml` can
+    /// name anything.
+    pub fn apply_token_styles(&self, pieces: &[StyledPiece]) {
+        let len = self.send(SCI_GETLENGTH, 0, 0);
+        for (style, indicator) in (0_u8..).zip(TOKEN_STYLE_INDICATORS) {
+            let still_there = |piece: &&StyledPiece| {
+                let end = piece.start.checked_add(piece.len);
+                piece.style == style
+                    && piece.len > 0
+                    && end.is_some_and(|end| end <= len as u64)
+                    && self.check_piece(piece.start as usize, piece.len as usize) == piece.check
+            };
+            let marks: Vec<_> = pieces
+                .iter()
+                .take(MAX_KEPT_STYLED)
+                .filter(still_there)
+                .map(|p| (p.start as sptr_t, (p.start + p.len) as sptr_t))
+                .collect();
+            if !marks.is_empty() {
+                self.with_indicator(indicator, || self.fill(&marks));
+            }
+        }
+    }
+
+    /// The check of the document's text from `start`, `len` bytes of it.
+    fn check_piece(&self, start: usize, len: usize) -> u32 {
+        let end = len.min(CHECKED_BYTES);
+        let text = |at| self.get_range_bytes(at, end).unwrap_or_default();
+        let tail = if len > CHECKED_BYTES {
+            text(start + len - end)
+        } else {
+            Vec::new()
+        };
+        StyledPiece::check_of(&text(start), &tail)
+    }
+
+    /// Give `ranges` the token style `style` and no other.
+    fn give_style(&self, style: usize, ranges: &[(sptr_t, sptr_t)]) {
+        let Some(&indicator) = TOKEN_STYLE_INDICATORS.get(style) else {
+            return;
+        };
+        if ranges.is_empty() {
+            return;
+        }
+        for other in TOKEN_STYLE_INDICATORS {
+            if other != indicator && self.has_indicator(other) {
+                self.with_indicator(other, || {
+                    for (start, end) in ranges {
+                        self.send(SCI_INDICATORCLEARRANGE, *start as uptr_t, end - start);
+                    }
+                });
+            }
+        }
+        self.with_indicator(indicator, || self.fill(ranges));
+    }
+
+    /// Whether the document may have `indicator` somewhere.
+    fn has_indicator(&self, indicator: uptr_t) -> bool {
+        self.send(SCI_INDICATOREND, indicator, 0) != 0
+    }
+
+    /// Mark the document's occurrences again, once their token styles have
+    /// come or gone: from here on beside the styles, if the marks are for the
+    /// token one was `given` to.
+    fn mark_anew(&self, given: Option<&[u8]>) {
+        let doc = self.doc();
+        if let Some(m) = MARKED.with(|marked| take(marked, |m| m.doc == doc)) {
+            let given = given.is_some_and(|token| token.eq_ignore_ascii_case(&m.word));
+            let beside_styles = given || m.beside_styles;
+            let new = self.mark_text(m.view, doc, m.at, m.word, m.flags, beside_styles);
+            MARKED.with(|marked| marked.borrow_mut().push(new));
+        }
+    }
+
+    /// The word at `at`, empty if there is none.
+    fn word_at(&self, at: sptr_t) -> (sptr_t, sptr_t) {
+        (
+            self.send(SCI_WORDSTARTPOSITION, at as uptr_t, 1),
+            self.send(SCI_WORDENDPOSITION, at as uptr_t, 1),
+        )
+    }
+
+    /// What Style All Occurrences of Token looks for: the selection, or the
+    /// word at the caret.
+    fn token(&self) -> Option<Vec<u8>> {
+        let mut start = self.send(SCI_GETSELECTIONSTART, 0, 0);
+        let mut end = self.send(SCI_GETSELECTIONEND, 0, 0);
+        if start == end {
+            (start, end) = self.word_at(start);
+        }
+        self.one_selection(start, end, MAX_TOKEN_BYTES)
+    }
+
+    /// Everything selected, or the word at the main caret where nothing is.
+    fn selected_ranges(&self) -> Vec<(sptr_t, sptr_t)> {
+        let count = self.send(SCI_GETSELECTIONS, 0, 0) as uptr_t;
+        let mut ranges: Vec<_> = (0..count.min(MAX_STYLED))
+            .map(|n| {
+                (
+                    self.send(SCI_GETSELECTIONNSTART, n, 0),
+                    self.send(SCI_GETSELECTIONNEND, n, 0),
+                )
+            })
+            .filter(|(start, end)| start < end)
+            .collect();
+        if ranges.is_empty() {
+            ranges.push(self.word_at(self.send(SCI_GETCURRENTPOS, 0, 0)));
+            ranges.retain(|(start, end)| start < end);
+        }
+        ranges
     }
 
     /// Forget what is marked for this view, which is about to be destroyed.
@@ -637,7 +867,8 @@ impl EditorHandle {
     }
 
     /// Find `word`, mark it everywhere in this view's document but at `at`,
-    /// for the selection of `view`, and say what was done.
+    /// for the selection of `view`, and say what was done. With
+    /// `beside_styles`, what has a token style is left out.
     fn mark_text(
         &self,
         view: EditorHandle,
@@ -645,6 +876,7 @@ impl EditorHandle {
         at: Option<sptr_t>,
         word: Vec<u8>,
         flags: uptr_t,
+        beside_styles: bool,
     ) -> Marked {
         let mut needle = word.clone();
         needle.push(0);
@@ -669,7 +901,14 @@ impl EditorHandle {
             find(scope)
         });
         found.truncate(MAX_MARKS);
-        found.retain(|(start, _)| Some(*start) != at);
+        let styles = TOKEN_STYLE_INDICATORS
+            .into_iter()
+            .filter(|&indicator| beside_styles && self.has_indicator(indicator))
+            .fold(0, |bits, indicator| bits | 1 << indicator);
+        found.retain(|(start, _)| {
+            let on = || self.send(SCI_INDICATORALLONFOR, *start as uptr_t, 0);
+            Some(*start) != at && (styles == 0 || on() & styles == 0)
+        });
         self.replace_marks(OCCURRENCE_INDICATOR, &found);
         Marked {
             doc,
@@ -679,6 +918,7 @@ impl EditorHandle {
             flags,
             at,
             scope,
+            beside_styles,
         }
     }
 

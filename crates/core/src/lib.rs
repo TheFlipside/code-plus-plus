@@ -20,6 +20,7 @@ pub mod preferences;
 pub mod recent_files;
 pub mod session;
 pub mod shortcuts;
+pub mod styled_text;
 pub mod styles;
 pub mod update;
 pub mod view_position;
@@ -46,6 +47,10 @@ pub use preferences::{
 pub use recent_files::{RecentFiles, RecentFilesError};
 pub use session::{ClonedTab, Fold, Session, SessionError, Tab, ViewsSession, WindowGeometry};
 pub use shortcuts::{PluginShortcut, PluginShortcuts, ShortcutsError};
+pub use styled_text::{
+    styled_pieces, styled_records, StyledPiece, StyledRecord, CHECKED_BYTES, MAX_KEPT_STYLED,
+    MAX_SESSION_STYLED_BYTES, TOKEN_STYLES,
+};
 pub use styles::{format_rgb_hex, parse_rgb_hex, StyleEntry, Styles, StylesError, Transparency};
 pub use update::{UpdaterState, UpdaterStateError};
 pub use view_position::{

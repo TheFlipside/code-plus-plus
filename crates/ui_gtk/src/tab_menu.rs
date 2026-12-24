@@ -95,21 +95,29 @@ fn show(pane: Pane, id: i32, press: &gtk::gdk::EventButton) {
     }) else {
         return;
     };
-    // Placed against the main window, which outlives the switch, at the
-    // point the press was made.
     let root = press.root();
+    let at = (clamp_px(root.0), clamp_px(root.1));
+    let popup = build_menu(&items, pane, id);
+    pop_up(&popup, &window, at, Some(&**press));
+}
+
+/// Pop `popup` up with its corner at `at`, a point of the screen, for
+/// `trigger`. It is destroyed once it is done with.
+///
+/// Placed against the main window, which outlives what the menu's command, or
+/// a switch before it, may destroy.
+pub(crate) fn pop_up(
+    popup: &gtk::Menu,
+    window: &gtk::Window,
+    at: (i32, i32),
+    trigger: Option<&gtk::gdk::Event>,
+) {
     let Some(gdk_window) = window.window() else {
         return;
     };
     let (_, origin_x, origin_y) = gdk_window.origin();
-    let at = gtk::gdk::Rectangle::new(
-        clamp_px(root.0) - origin_x,
-        clamp_px(root.1) - origin_y,
-        1,
-        1,
-    );
-    let popup = build_menu(&items, pane, id);
-    popup.set_attach_widget(Some(&window));
+    let at = gtk::gdk::Rectangle::new(at.0 - origin_x, at.1 - origin_y, 1, 1);
+    popup.set_attach_widget(Some(window));
     // Destroyed once the menu is done with: `selection-done` comes after
     // the chosen entry's `activate` has run, and also when the menu is
     // dismissed. A popup menu sits in a toplevel GTK keeps a reference
@@ -120,10 +128,9 @@ fn show(pane: Pane, id: i32, press: &gtk::gdk::EventButton) {
             let popup = popup.clone();
             glib::idle_add_local_once(move || {
                 crate::at_callback_boundary("tab_menu:destroy", (), || {
-                    tracing::debug!("tab menu destroyed");
-                    // SAFETY: the menu was built by `show` for this one
-                    // popup and is handed to nothing else; no Scintilla
-                    // view is in it.
+                    tracing::debug!("context menu destroyed");
+                    // SAFETY: the menu was built for this one popup and is
+                    // handed to nothing else; no Scintilla view is in it.
                     unsafe { popup.destroy() };
                 });
             });
@@ -135,13 +142,13 @@ fn show(pane: Pane, id: i32, press: &gtk::gdk::EventButton) {
         &at,
         gtk::gdk::Gravity::SouthEast,
         gtk::gdk::Gravity::NorthWest,
-        Some(&**press),
+        trigger,
     );
 }
 
 /// A root coordinate as a whole pixel, saturating.
 #[allow(clippy::cast_possible_truncation)]
-fn clamp_px(v: f64) -> i32 {
+pub(crate) fn clamp_px(v: f64) -> i32 {
     // `as` saturates for out-of-range floats and maps NaN to 0.
     v.round() as i32
 }
@@ -159,7 +166,7 @@ fn build_menu(items: &[TabMenuItem], pane: Pane, id: i32) -> gtk::Menu {
                 swatch,
             } => {
                 let entry = match swatch {
-                    Some(color) => swatch_item(label, *color),
+                    Some(color) => swatch_item(label, color.bar_rgb()),
                     None => gtk::MenuItem::with_label(label),
                 };
                 entry.set_sensitive(*enabled);
@@ -186,14 +193,14 @@ fn build_menu(items: &[TabMenuItem], pane: Pane, id: i32) -> gtk::Menu {
     menu
 }
 
-/// An entry with the square of `color` left of `label`.
-fn swatch_item(label: &str, color: TabColor) -> gtk::MenuItem {
+/// An entry with a square of the color `rgb` (`0xRRGGBB`) left of `label`.
+pub(crate) fn swatch_item(label: &str, rgb: u32) -> gtk::MenuItem {
     let entry = gtk::MenuItem::new();
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let square = gtk::DrawingArea::new();
     square.set_size_request(SWATCH_PX, SWATCH_PX);
     square.set_valign(gtk::Align::Center);
-    let (red, green, blue) = rgb_f64(color.bar_rgb());
+    let (red, green, blue) = rgb_f64(rgb);
     square.connect_draw(move |area, cr| {
         crate::at_callback_boundary("tab_menu:swatch:draw", glib::Propagation::Proceed, || {
             let width = f64::from(area.allocated_width());
@@ -551,7 +558,7 @@ mod guards {
                 .unwrap_or(body.len());
             assert!(refuse < first, "`{name}` acts before it checks");
         }
-        let show: String = fn_body(&this, "show").split_whitespace().collect();
+        let show: String = fn_body(&this, "pop_up").split_whitespace().collect();
         assert!(
             show.contains("popup.popup_at_rect(&gdk_window,") && !show.contains("popup_at_pointer"),
             "the menu is no longer placed against the main window"

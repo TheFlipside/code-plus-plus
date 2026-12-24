@@ -755,6 +755,20 @@ pub const SCI_GETINDICATORCURRENT: u32 = 2501;
 pub const SCI_SETINDICATORVALUE: u32 = 2502;
 /// `SCI_GETINDICATORVALUE()` — see [`SCI_SETINDICATORVALUE`].
 pub const SCI_GETINDICATORVALUE: u32 = 2503;
+/// `SCI_INDICATORALLONFOR(position)` — a bit for each indicator below 32
+/// that is on there.
+pub const SCI_INDICATORALLONFOR: u32 = 2506;
+/// `SCI_INDICATORVALUEAT(indicator, position)` — the indicator's value
+/// there, 0 where it is not on.
+pub const SCI_INDICATORVALUEAT: u32 = 2507;
+/// `SCI_INDICATOREND(indicator, position)` — where the run of one value the
+/// position is in ends; 0 for an indicator the document has nowhere.
+pub const SCI_INDICATOREND: u32 = 2509;
+/// `SCI_USEPOPUP(popUpMode)` — whether a right click shows Scintilla's own
+/// menu. With [`SC_POPUP_NEVER`] the click is left to the host.
+pub const SCI_USEPOPUP: u32 = 2371;
+/// Never; see [`SCI_USEPOPUP`].
+pub const SC_POPUP_NEVER: u32 = 0;
 /// `SCI_SETMODEVENTMASK(eventMask)` — which `SC_MOD_*` changes this view
 /// sends `SCN_MODIFIED` for.
 pub const SCI_SETMODEVENTMASK: u32 = 2359;
@@ -889,6 +903,9 @@ pub const SC_TECHNOLOGY_DEFAULT: usize = 0;
 /// glyph rendering.
 pub const SC_TECHNOLOGY_DIRECTWRITE: usize = 1;
 
+/// `SCI_POINTXFROMPOSITION(0, pos)` — the X coordinate of a position in
+/// the view, below 0 where the view is scrolled past it.
+pub const SCI_POINTXFROMPOSITION: u32 = 2164;
 /// `SCI_POINTYFROMPOSITION(0, pos)` — return the Y coordinate
 /// (in the view's client area) of the given byte position.
 /// Used by the Document Map's custom-drawn viewport highlight
@@ -1138,6 +1155,13 @@ pub const SC_UPDATE_TEXT: i32 = 0x10;
 pub const SCI_UNDO: u32 = 2176;
 pub const SCI_REDO: u32 = 2011;
 pub const SCI_CANUNDO: u32 = 2174;
+/// `SCI_CANPASTE()` — whether there is text to paste and the document takes
+/// it.
+pub const SCI_CANPASTE: u32 = 2173;
+/// `SCI_GETREADONLY()` — whether the document refuses edits.
+pub const SCI_GETREADONLY: u32 = 2140;
+/// `SCI_GETSELECTIONEMPTY()` — whether nothing is selected.
+pub const SCI_GETSELECTIONEMPTY: u32 = 2650;
 pub const SCI_CANREDO: u32 = 2016;
 pub const SCI_EMPTYUNDOBUFFER: u32 = 2175;
 /// Add a plugin-owned container action to the undo stack. `wparam`
@@ -10502,6 +10526,7 @@ mod tests {
     /// rather than restated, since a transcribed number that is wrong sends
     /// another message, which no other test here would notice.
     #[test]
+    #[allow(clippy::too_many_lines)] // one row for each constant
     fn the_view_and_cursor_messages_match_the_vendored_header() {
         for (name, value) in [
             (
@@ -10553,6 +10578,14 @@ mod tests {
             ),
             ("SCI_SETINDICATORVALUE", i64::from(SCI_SETINDICATORVALUE)),
             ("SCI_GETINDICATORVALUE", i64::from(SCI_GETINDICATORVALUE)),
+            ("SCI_INDICATORALLONFOR", i64::from(SCI_INDICATORALLONFOR)),
+            ("SCI_INDICATORVALUEAT", i64::from(SCI_INDICATORVALUEAT)),
+            ("SCI_INDICATOREND", i64::from(SCI_INDICATOREND)),
+            ("SCI_USEPOPUP", i64::from(SCI_USEPOPUP)),
+            ("SCI_CANPASTE", i64::from(SCI_CANPASTE)),
+            ("SCI_GETREADONLY", i64::from(SCI_GETREADONLY)),
+            ("SCI_GETSELECTIONEMPTY", i64::from(SCI_GETSELECTIONEMPTY)),
+            ("SC_POPUP_NEVER", i64::from(SC_POPUP_NEVER)),
             ("SCI_SETMODEVENTMASK", i64::from(SCI_SETMODEVENTMASK)),
             ("SCI_GETMODEVENTMASK", i64::from(SCI_GETMODEVENTMASK)),
             ("SCI_POSITIONFROMPOINT", i64::from(SCI_POSITIONFROMPOINT)),
@@ -10583,6 +10616,7 @@ mod tests {
                 "SC_ELEMENT_CARET",
                 i64::try_from(SC_ELEMENT_CARET).expect("a small value"),
             ),
+            ("SCI_POINTXFROMPOSITION", i64::from(SCI_POINTXFROMPOSITION)),
             ("SCI_POINTYFROMPOSITION", i64::from(SCI_POINTYFROMPOSITION)),
             ("SCI_GETMARGINLEFT", i64::from(SCI_GETMARGINLEFT)),
             ("SCI_GETXOFFSET", i64::from(SCI_GETXOFFSET)),

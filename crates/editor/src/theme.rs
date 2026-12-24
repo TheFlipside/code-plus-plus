@@ -546,7 +546,8 @@ pub const DARK: Palette = Palette {
 };
 
 /// The light scheme's highlights: light green for the other occurrences,
-/// and paler shades of the hues Notepad++'s default theme gives the rest.
+/// paler shades of the hues Notepad++'s default theme gives the tags, and
+/// for the token styles five colours that are told apart at a glance.
 pub const HIGHLIGHTS_LIGHT: Highlights = Highlights {
     occurrence: 0x00_B4_EE_B4,    // #B4EEB4
     tag: 0x00_FF_C4_D8,           // #D8C4FF
@@ -555,8 +556,8 @@ pub const HIGHLIGHTS_LIGHT: Highlights = Highlights {
         0x00_FF_FF_80, // #80FFFF cyan
         0x00_70_B8_FF, // #FFB870 orange
         0x00_50_F0_FF, // #FFF050 yellow
-        0x00_FF_A8_CC, // #CCA8FF violet
-        0x00_80_D8_80, // #80D880 green
+        0x00_FF_80_C0, // #C080FF purple
+        0x00_00_96_00, // #009600 dark green
     ],
 };
 

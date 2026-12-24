@@ -166,23 +166,7 @@ pub(crate) unsafe fn show(main_hwnd: HWND, pane: Pane, idx: usize, screen: POINT
     // worker's result cannot move the tab in front, or change what the
     // menu greyed, while the menu is up.
     let freeze = DrainFreeze::new(main_hwnd);
-    let cmd = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            screen.x,
-            screen.y,
-            Some(0),
-            main_hwnd,
-            None,
-        )
-    };
-    unsafe {
-        let _ = DestroyMenu(menu);
-        for bitmap in bitmaps {
-            let _ = DeleteObject(bitmap.into());
-        }
-    }
+    let cmd = unsafe { track(menu, bitmaps, main_hwnd, screen) };
     // The choice is posted while the freeze still holds, and only if the
     // tab the menu was built for is still in front. Dropping the freeze
     // then re-posts any wake it held back, which therefore lands after the
@@ -190,15 +174,8 @@ pub(crate) unsafe fn show(main_hwnd: HWND, pane: Pane, idx: usize, screen: POINT
     // acts on, which is always the tab in front.
     let still_there =
         unsafe { state_from_hwnd(main_hwnd) }.is_some_and(|state| state.shell.front_pane() == pane);
-    if cmd.0 != 0 && still_there && unsafe { active_tab_is(main_hwnd, tab_id) } {
-        let _ = unsafe {
-            PostMessageW(
-                Some(main_hwnd),
-                WM_COMMAND,
-                WPARAM(cmd.0 as usize),
-                LPARAM(0),
-            )
-        };
+    if cmd != 0 && still_there && unsafe { active_tab_is(main_hwnd, tab_id) } {
+        let _ = unsafe { PostMessageW(Some(main_hwnd), WM_COMMAND, WPARAM(cmd), LPARAM(0)) };
     }
     drop(freeze);
 }
@@ -209,60 +186,118 @@ unsafe fn build_menu(items: &[TabMenuItem], bitmaps: &mut Vec<HBITMAP>) -> Optio
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     for item in items {
         match item {
-            TabMenuItem::Separator => unsafe {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            },
+            // SAFETY: the menu made above, and one this function made, here
+            // and below.
+            TabMenuItem::Separator => unsafe { append_separator(menu) },
             TabMenuItem::Command {
                 label,
                 command,
                 enabled,
                 swatch,
             } => {
-                let flags = MF_STRING | greyed(*enabled);
-                let text = HSTRING::from(*label);
+                let square = swatch.map(TabColor::bar_rgb);
                 let id = command_id(*command);
-                let appended = unsafe { AppendMenuW(menu, flags, usize::from(id), &text) }.is_ok();
-                if let Some(color) = swatch.filter(|_| appended) {
-                    if let Some(bitmap) = unsafe { swatch_bitmap(color.bar_rgb()) } {
-                        bitmaps.push(bitmap);
-                        let info = MENUITEMINFOW {
-                            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                            fMask: MIIM_BITMAP,
-                            hbmpItem: bitmap,
-                            ..Default::default()
-                        };
-                        // By command id: each entry's id is its own, so the
-                        // square cannot land on another entry.
-                        unsafe {
-                            let _ = SetMenuItemInfoW(menu, u32::from(id), false, &raw const info);
-                        }
-                    }
-                }
+                unsafe { append_command(menu, label, id, *enabled, square, bitmaps) };
             }
             TabMenuItem::Submenu {
                 label,
                 enabled,
                 items,
             } => {
-                let Some(sub) = (unsafe { build_menu(items, bitmaps) }) else {
-                    continue;
-                };
-                let text = HSTRING::from(*label);
-                // The submenu is owned by `menu` once appended, and goes with
-                // it; one that could not be appended is freed here.
-                let appended = unsafe {
-                    AppendMenuW(menu, MF_POPUP | greyed(*enabled), sub.0 as usize, &text)
-                }
-                .is_ok();
-                if !appended {
-                    unsafe {
-                        let _ = DestroyMenu(sub);
-                    }
+                if let Some(sub) = unsafe { build_menu(items, bitmaps) } {
+                    unsafe { append_submenu(menu, label, sub, *enabled) };
                 }
             }
         }
     }
     Some(menu)
+}
+
+/// Show `menu` at `screen` and answer the id of the entry chosen, or 0. The
+/// menu and the `bitmaps` it shows are gone afterwards.
+///
+/// # Safety
+///
+/// Call on the UI thread, with no borrow of the window's state held: a popup
+/// menu runs a loop of its own.
+pub(crate) unsafe fn track(
+    menu: HMENU,
+    bitmaps: Vec<HBITMAP>,
+    main_hwnd: HWND,
+    screen: POINT,
+) -> usize {
+    let how = TPM_LEFTALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON;
+    // SAFETY: a live menu the caller hands over, with its bitmaps.
+    unsafe {
+        let chosen = TrackPopupMenu(menu, how, screen.x, screen.y, Some(0), main_hwnd, None);
+        let _ = DestroyMenu(menu);
+        for bitmap in bitmaps {
+            let _ = DeleteObject(bitmap.into());
+        }
+        // With `TPM_RETURNCMD` this is the id.
+        usize::try_from(chosen.0).unwrap_or(0)
+    }
+}
+
+/// Append a line to `menu`.
+///
+/// # Safety
+///
+/// `menu` must be a live menu of this thread's.
+pub(crate) unsafe fn append_separator(menu: HMENU) {
+    // SAFETY: the caller's contract.
+    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+}
+
+/// Append an entry that sends `id`, with a square of the color `swatch`
+/// (`0xRRGGBB`) in front of `label`. The square's bitmap is pushed onto
+/// `bitmaps`, and has to outlive the menu. Each entry of a popup with a square
+/// needs an id of its own there: it is found by it.
+///
+/// # Safety
+///
+/// As for [`append_separator`].
+pub(crate) unsafe fn append_command(
+    menu: HMENU,
+    label: &str,
+    id: u16,
+    enabled: bool,
+    swatch: Option<u32>,
+    bitmaps: &mut Vec<HBITMAP>,
+) {
+    let flags = MF_STRING | greyed(enabled);
+    let text = HSTRING::from(label);
+    // SAFETY: the caller's contract, here and below. The label is copied.
+    let appended = unsafe { AppendMenuW(menu, flags, usize::from(id), &text) }.is_ok();
+    let bitmap = swatch
+        .filter(|_| appended)
+        .and_then(|rgb| unsafe { swatch_bitmap(rgb) });
+    if let Some(bitmap) = bitmap {
+        bitmaps.push(bitmap);
+        let info = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_BITMAP,
+            hbmpItem: bitmap,
+            ..Default::default()
+        };
+        let _ = unsafe { SetMenuItemInfoW(menu, u32::from(id), false, &raw const info) };
+    }
+}
+
+/// Append an entry that opens `sub`, which goes with `menu` from then on.
+///
+/// # Safety
+///
+/// As for [`append_separator`], for both menus.
+pub(crate) unsafe fn append_submenu(menu: HMENU, label: &str, sub: HMENU, enabled: bool) {
+    let flags = MF_POPUP | greyed(enabled);
+    let text = HSTRING::from(label);
+    // SAFETY: the caller's contract. A submenu that was not taken is freed.
+    unsafe {
+        if AppendMenuW(menu, flags, sub.0 as usize, &text).is_err() {
+            let _ = DestroyMenu(sub);
+        }
+    }
 }
 
 fn greyed(enabled: bool) -> MENU_ITEM_FLAGS {
@@ -537,19 +572,19 @@ mod tests {
     fn the_choice_is_posted_after_the_menu_is_freed() {
         let src = squashed(include_str!("tab_menu.rs"));
         let freeze = src
-            .find("letfreeze=DrainFreeze::new(main_hwnd);letcmd=unsafe{TrackPopupMenu(")
+            .find("letfreeze=DrainFreeze::new(main_hwnd);letcmd=unsafe{track(")
             .expect("the popup's loop runs under a freeze");
-        let track = src.find("TrackPopupMenu(").expect("a popup");
-        assert!(freeze < track);
         let checked = src
-            .find("ifcmd.0!=0&&still_there&&unsafe{active_tab_is(main_hwnd,tab_id)}{")
+            .find("ifcmd!=0&&still_there&&unsafe{active_tab_is(main_hwnd,tab_id)}{")
             .expect("the choice is posted only for the tab the menu was for");
         let dropped = src.find("drop(freeze);").expect("the freeze is dropped");
         let destroy = src.find("let_=DestroyMenu(menu);").expect("the menu freed");
         let post = src
             .find("PostMessageW(Some(main_hwnd),WM_COMMAND")
             .expect("posted");
-        assert!(track < destroy && destroy < checked && checked < post);
+        assert!(freeze < checked && checked < post);
+        let track = src.find("TrackPopupMenu(").expect("a popup");
+        assert!(track < destroy, "freed while it is up");
         assert!(
             post < dropped,
             "posted before the freeze re-posts a held wake"
