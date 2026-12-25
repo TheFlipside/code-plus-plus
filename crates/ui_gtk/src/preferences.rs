@@ -6,9 +6,10 @@
 //! **Editing 1** ([`codepp_core::preferences::EditingConfig`]), the
 //! "Current Line Indicator", the "Caret Settings", the "Line Wrap" and nine
 //! checkboxes;
-//! **Margins/Border/Edge** ([`codepp_core::preferences::EdgeConfig`]), the
-//! "Vertical Edge Settings": the columns the editor marks, and
-//! "Background mode"; **Recent Files History**
+//! **Margins/Border/Edge**, the "Fold Margin Style"
+//! ([`codepp_core::preferences::MarginsConfig`]) and the "Vertical Edge
+//! Settings" ([`codepp_core::preferences::EdgeConfig`]): the columns the
+//! editor marks, and "Background mode"; **Recent Files History**
 //! ([`codepp_core::preferences::RecentFilesHistoryConfig`]),
 //! **Highlighting** ([`codepp_core::preferences::HighlightingConfig`]), laid
 //! out as Notepad++'s page is,
@@ -39,13 +40,14 @@ use std::cell::RefCell;
 
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
-    HighlightingFrame, Platform, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
-    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL,
-    CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL, CARET_CHOICES,
-    CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE,
-    CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
-    EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY,
-    EDITING_CHECKS, EDITING_CHECK_COUNT, FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY,
+    HighlightingFrame, MarginsConfig, Platform, Preferences, RecentFileDisplayMode,
+    RecentFilesHistoryConfig, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE,
+    CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL,
+    CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES,
+    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
+    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
+    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, EDITING_CHECKS, EDITING_CHECK_COUNT,
+    FASTEST_CARET_BLINK_MS, FOLD_MARGIN_CHOICES, FOLD_MARGIN_FRAME_TITLE, HIGHLIGHTING_CATEGORY,
     HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE,
     MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
     MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
@@ -118,6 +120,9 @@ struct EditingControls {
 
 /// The Margins/Border/Edge page's controls.
 struct EdgeControls {
+    /// The "Fold Margin Style" radio buttons, in [`FOLD_MARGIN_CHOICES`]'
+    /// order.
+    fold_style: [gtk::RadioButton; FOLD_MARGIN_CHOICES.len()],
     /// The column field, [`EDGE_FIELD_LINES`] lines tall, which takes
     /// digits, spaces and line breaks only.
     columns: gtk::TextView,
@@ -277,7 +282,7 @@ fn build_dialog(
 /// drop-down is greyed.
 fn build_content(current: &Preferences, can_self_update: bool) -> Body {
     let (editing_page, editing) = editing_page(current.editing);
-    let (edge_page, edge) = edge_page(&current.edge);
+    let (edge_page, edge) = edge_page(current.margins, &current.edge);
     let (recent_files, history) = recent_files_page(&current.recent_files_history);
     let (highlighting_page, highlighting) = highlighting_page(current.highlighting);
     let (security, verify) = security_page(current.security.verify_panel_commands);
@@ -642,8 +647,9 @@ fn preview_editing(config: EditingConfig) {
     });
 }
 
-/// The Margins/Border/Edge page: a frame with "Vertical Edge Settings"
-/// centred in its top line, holding, down the frame, a centred "?" whose
+/// The Margins/Border/Edge page: the "Fold Margin Style", a radio button for
+/// each of [`FOLD_MARGIN_CHOICES`], and right of it a frame with "Vertical
+/// Edge Settings" centred in its top line, holding, down the frame, a centred "?" whose
 /// tooltip is [`EDGE_HELP`], the column field, [`EDGE_FIELD_LINES`] lines
 /// tall with a blue line under it while it has the focus, and the
 /// "Background mode" checkbox, seeded from `cfg`. The field keeps only
@@ -651,7 +657,24 @@ fn preview_editing(config: EditingConfig) {
 /// ([`filter_edge_text`]), and the checkbox is sensitive only while the
 /// field names exactly one column. Every change is shown on the editor at
 /// once ([`preview_edge`]). Returns the page and its controls.
-fn edge_page(cfg: &EdgeConfig) -> (gtk::Box, EdgeControls) {
+fn edge_page(margins: MarginsConfig, cfg: &EdgeConfig) -> (gtk::Box, EdgeControls) {
+    let fold_section = section_box();
+    let fold_style = radio_buttons(
+        FOLD_MARGIN_CHOICES.map(|(label, _)| label),
+        margins.fold_style_row(),
+        &fold_section,
+    );
+    for (row, radio) in fold_style.iter().enumerate() {
+        radio.connect_toggled(move |radio| {
+            crate::at_callback_boundary("preferences:fold-style:toggled", (), || {
+                // The one that is switched off says so as well.
+                if radio.is_active() {
+                    preview_fold_style(row);
+                }
+            });
+        });
+    }
+
     let section = section_box();
     let help = gtk::Label::new(Some("?"));
     help.set_tooltip_text(Some(EDGE_HELP));
@@ -720,13 +743,18 @@ fn edge_page(cfg: &EdgeConfig) -> (gtk::Box, EdgeControls) {
         });
     });
 
-    let frame = framed(EDGE_FRAME_TITLE, &section);
-    frame.set_label_align(0.5, 0.5);
+    let columns_of_frames = gtk::Box::new(gtk::Orientation::Horizontal, PAD);
+    let fold_frame = editing_frame(FOLD_MARGIN_FRAME_TITLE, &fold_section);
+    fold_frame.set_valign(gtk::Align::Start);
+    columns_of_frames.pack_start(&fold_frame, false, false, 0);
+    let frame = editing_frame(EDGE_FRAME_TITLE, &section);
+    columns_of_frames.pack_start(&frame, true, true, 0);
     let page = page_box();
-    page.pack_start(&frame, false, false, 0);
+    page.pack_start(&columns_of_frames, false, false, 0);
     (
         page,
         EdgeControls {
+            fold_style,
             columns,
             background,
         },
@@ -800,6 +828,17 @@ fn field_text(view: &gtk::TextView) -> String {
         })
         .map(String::from)
         .unwrap_or_default()
+}
+
+/// Draw the editor's fold margin in the style of row `row`, without storing
+/// it.
+fn preview_fold_style(row: usize) {
+    let mut margins = MarginsConfig::default();
+    margins.set_fold_style_row(row);
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        shell.preview_margins(&mut ui, margins);
+    });
 }
 
 /// Show the edge the page holds on the editor at once; closing the dialog
@@ -1062,6 +1101,14 @@ fn read_back(c: &Controls, prior: &Preferences) -> Preferences {
     // back with a single column; `EdgeConfig::mode` decides whether it
     // takes effect.
     updated.edge.set_columns_text(&field_text(&c.edge.columns));
+    if let Some(row) = c
+        .edge
+        .fold_style
+        .iter()
+        .position(ToggleButtonExt::is_active)
+    {
+        updated.margins.set_fold_style_row(row);
+    }
     updated.edge.background_mode = c.edge.background.is_active();
     // No row selected is no choice, and changes nothing.
     if let Some(row) = c.auto_updater.active() {
@@ -1101,10 +1148,10 @@ fn framed(title: &str, child: &impl IsA<gtk::Widget>) -> gtk::Frame {
 pub(crate) mod dialog_tests {
     use super::{build_content, build_dialog, read_back, Body};
     use codepp_core::preferences::{
-        CaretShape, CurrentLineIndicator, EditingConfig, LineWrap, Preferences,
+        CaretShape, CurrentLineIndicator, EditingConfig, FoldMarginStyle, LineWrap, Preferences,
         RecentFileDisplayMode, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE,
         CUSTOM_MAX_LENGTH_LIMIT, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP,
-        MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+        FOLD_MARGIN_CHOICES, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
     };
     use gtk::prelude::*;
 
@@ -1233,7 +1280,7 @@ pub(crate) mod dialog_tests {
         let greyed: Vec<usize> = (0..c.editing.checks.len())
             .filter(|i| !c.editing.checks[*i].is_sensitive())
             .collect();
-        assert_eq!(greyed, [0, 2, 7], "what does nothing on Linux");
+        assert_eq!(greyed, [0, 7], "what does nothing on Linux");
         for check in &c.editing.checks {
             check.set_active(!check.is_active());
         }
@@ -1428,6 +1475,17 @@ pub(crate) mod dialog_tests {
         );
         assert!(!edge.columns.accepts_tab(), "Tab moves the focus on");
 
+        // The "Fold Margin Style" is beside the edge's frame, at its left.
+        let styles = &edge.fold_style;
+        let titles: Vec<_> = styles.iter().filter_map(ButtonExt::label).collect();
+        assert_eq!(titles, FOLD_MARGIN_CHOICES.map(|(title, _)| title));
+        let frame_of = |widget: &gtk::Widget| widget.ancestor(gtk::Frame::static_type());
+        let fold_frame = frame_of(styles[0].upcast_ref()).expect("in a frame");
+        let edge_frame = frame_of(edge.columns.upcast_ref()).expect("in a frame");
+        let (left, right) = (fold_frame.allocation(), edge_frame.allocation());
+        assert!(left.x() + left.width() <= right.x(), "{left:?} {right:?}");
+        assert_eq!(left.y(), right.y());
+
         // The frame's title and the "?" are centred, and the "?" carries
         // the help as its tooltip.
         let page = edge
@@ -1552,6 +1610,7 @@ pub(crate) mod dialog_tests {
         flipped.editing.set_checks(checks);
         flipped.edge.set_columns_text("72 80 100");
         flipped.edge.background_mode = true;
+        flipped.margins.fold_style = FoldMarginStyle::Simple;
 
         let mut one_edge = Preferences::default();
         one_edge.edge.set_columns_text("80");
@@ -1562,6 +1621,7 @@ pub(crate) mod dialog_tests {
         limits.editing.caret = CaretShape::Hidden;
         limits.editing.caret_blink_ms = 50;
         limits.editing.line_wrap = LineWrap::LeftEdge;
+        limits.margins.fold_style = FoldMarginStyle::None;
         let h = &mut limits.recent_files_history;
         h.display_mode = RecentFileDisplayMode::CustomMaxLength;
         h.max_entries = MAX_ENTRIES_LIMIT;

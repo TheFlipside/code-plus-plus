@@ -139,6 +139,7 @@ use codepp_editor::{sc_eol_mode, EditorHandle};
 // so the GTK backend can share them; imported by name here so the
 // call sites read exactly as they did before the move.
 use codepp_core::dock::DockPanel;
+use codepp_editor::folding::FOLD_LEVELS;
 use codepp_editor::theme::{
     apply_brace_styles, apply_default_styles, apply_indent_guide_style, apply_line_number_margin,
     LIGHT,
@@ -157,7 +158,7 @@ use codepp_scintilla_sys::{
     SCI_GETFIRSTVISIBLELINE, SCI_GETINDENTATIONGUIDES, SCI_GETLENGTH, SCI_GETLINECOUNT,
     SCI_GETMODIFY, SCI_GETOVERTYPE, SCI_GETSELECTIONEND, SCI_GETSELECTIONS, SCI_GETSELECTIONSTART,
     SCI_GETSELTEXT, SCI_GETTEXT, SCI_GETVIEWEOL, SCI_GETVIEWWS, SCI_GETWRAPMODE, SCI_GETZOOM,
-    SCI_GOTOLINE, SCI_GOTOPOS, SCI_LINEFROMPOSITION, SCI_LINESCROLL, SCI_LINESONSCREEN, SCI_PASTE,
+    SCI_GOTOPOS, SCI_LINEFROMPOSITION, SCI_LINESCROLL, SCI_LINESONSCREEN, SCI_PASTE,
     SCI_POINTYFROMPOSITION, SCI_POSITIONAFTER, SCI_POSITIONFROMLINE, SCI_POSITIONFROMPOINTCLOSE,
     SCI_REDO, SCI_RELEASEDOCUMENT, SCI_REPLACETARGET, SCI_SELECTALL, SCI_SETCARETSTYLE,
     SCI_SETCODEPAGE, SCI_SETDOCPOINTER, SCI_SETEMPTYSELECTION, SCI_SETEOLMODE, SCI_SETHSCROLLBAR,
@@ -168,21 +169,16 @@ use codepp_scintilla_sys::{
     SCI_SETWRAPMODE, SCI_SETZOOM, SCI_STYLEGETBACK, SCI_STYLEGETFORE, SCI_TEXTHEIGHT, SCI_UNDO,
     SCI_USEPOPUP, SCI_VISIBLEFROMDOCLINE, SCI_ZOOMIN, SCI_ZOOMOUT, SCN_FOCUSIN, SCN_MODIFIED,
     SCN_PAINTED, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED, SCN_STYLENEEDED, SCN_UPDATEUI,
-    SC_AUTOMATICFOLD_CHANGE, SC_AUTOMATICFOLD_CLICK, SC_AUTOMATICFOLD_SHOW, SC_CP_UTF8,
-    SC_DOCUMENTOPTION_DEFAULT, SC_FOLDFLAG_LINEAFTER_CONTRACTED, SC_IV_LOOKBOTH, SC_IV_NONE,
-    SC_MARGIN_SYMBOL, SC_MARKNUM_FOLDER, SC_MARKNUM_FOLDEREND, SC_MARKNUM_FOLDERMIDTAIL,
-    SC_MARKNUM_FOLDEROPEN, SC_MARKNUM_FOLDEROPENMID, SC_MARKNUM_FOLDERSUB, SC_MARKNUM_FOLDERTAIL,
-    SC_MARK_BOXMINUS, SC_MARK_BOXMINUSCONNECTED, SC_MARK_BOXPLUS, SC_MARK_BOXPLUSCONNECTED,
-    SC_MARK_LCORNER, SC_MARK_TCORNER, SC_MARK_VLINE, SC_MASK_FOLDERS, SC_MOD_DELETETEXT,
+    SC_CP_UTF8, SC_DOCUMENTOPTION_DEFAULT, SC_IV_LOOKBOTH, SC_IV_NONE, SC_MOD_DELETETEXT,
     SC_MOD_INSERTTEXT, SC_POPUP_NEVER, SC_SEL_RECTANGLE, SC_SEL_STREAM, SC_UPDATE_CONTENT,
     SC_UPDATE_SELECTION, SC_UPDATE_V_SCROLL, STYLE_DEFAULT,
 };
 use codepp_shell::{
     pick_next_close_target, sanitize_filename_for_display, sanitize_path_for_display,
-    sanitize_str_for_display, tab_display_name, CloseMultiKind, HostHandles, NetworkPaths,
-    OpenFileOutcome, Pane, PendingDialog, SearchFlags, Shell, Tab, UiPlatform, CLEAR_STYLES_ROW,
-    CLEAR_STYLE_MENU, EOL_CONVERSION_ROWS, MAX_SESSION_TABS, STYLE_ONE_TOKEN_TITLE,
-    STYLE_TOKEN_MENU,
+    sanitize_str_for_display, tab_display_name, CloseMultiKind, FoldTarget, HostHandles,
+    NetworkPaths, OpenFileOutcome, Pane, PendingDialog, SearchFlags, Shell, Tab, UiPlatform,
+    CLEAR_STYLES_ROW, CLEAR_STYLE_MENU, EOL_CONVERSION_ROWS, FOLD_LEVEL_MENUS, FOLD_MENU,
+    MAX_SESSION_TABS, STYLE_ONE_TOKEN_TITLE, STYLE_TOKEN_MENU,
 };
 use windows::core::{w, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -515,6 +511,14 @@ const ID_VIEW_DOCLIST: u16 = 1311;
 const ID_VIEW_FUNCLIST: u16 = 1312;
 const ID_VIEW_FOLDER_AS_WORKSPACE: u16 = 1313;
 const ID_VIEW_FOCUS_OTHER: u16 = 1314;
+/// The folding commands: `FOLD_MENU`'s rows, and a level's of each of
+/// `FOLD_LEVEL_MENUS` ([`fold_command`]).
+const ID_VIEW_FOLD_BASE: u16 = 1315;
+const ID_VIEW_FOLD_END: u16 = 1318;
+const ID_VIEW_FOLD_LEVEL_BASE: u16 = 1320;
+const ID_VIEW_FOLD_LEVEL_END: u16 = 1327;
+const ID_VIEW_UNFOLD_LEVEL_BASE: u16 = 1330;
+const ID_VIEW_UNFOLD_LEVEL_END: u16 = 1337;
 
 // Encoding (1400-1499) — m1 ships the menu shape with disabled
 // conversion stubs; the radio marker reflects the active buffer's
@@ -1115,17 +1119,10 @@ fn configure_editor_view(editor: &EditorHandle) {
     // should either change.
     apply_eol_mode(editor, codepp_shell::NEW_DOCUMENT_EOL);
 
-    // Fold margin GEOMETRY: allocate margin index 2, install the
-    // box-style markers, set colours, enable automatic click-
-    // toggle and auto-expand-on-edit. Must run AFTER
-    // `configure_change_history_margin` — that function's defensive
-    // `set_margin_mask(1..=3, 0)` loop would otherwise wipe our
-    // mask right back to zero. The fold *classifier* property
-    // (`fold=1`) is issued per-language in `apply_lang` because
-    // it lives on the lexer instance, which doesn't exist yet
-    // here and gets replaced with a fresh instance on every
-    // `SCI_SETILEXER`.
-    apply_fold_margin(editor);
+    // After `configure_change_history_margin`, which clears the margins up
+    // to its own. In the light scheme's colours until the first
+    // `apply_default_style`.
+    codepp_editor::folding::configure(editor, &LIGHT.fold);
 }
 
 /// The second view, which plugins are handed as `_scintillaSecondHandle`,
@@ -2868,6 +2865,15 @@ impl UiPlatform for Win32Ui {
         }
     }
 
+    fn apply_margins(&mut self, margins: codepp_core::preferences::MarginsConfig) {
+        use codepp_editor::folding::{self, FOLD_MARGIN_PX};
+        // The same views as the edge. As wide as on a screen of 96 DPI.
+        let width = scale_for_dpi(FOLD_MARGIN_PX, menu_bar_plus::window_dpi(self.status_hwnd));
+        for view in self.editor_views() {
+            folding::apply(&view, margins, width);
+        }
+    }
+
     fn apply_editing(&mut self, editing: codepp_core::preferences::EditingConfig, preview: bool) {
         // The same views as the edge.
         let palette = codepp_editor::theme::palette(scheme::current());
@@ -3009,7 +3015,7 @@ impl UiPlatform for Win32Ui {
             // every change of scheme both reach them.
             codepp_editor::theme::apply_caret_and_selection(&view, palette);
             view.style_highlights(&palette.highlights);
-            apply_fold_colours(&view, fold_colours(scheme));
+            codepp_editor::folding::configure(&view, &palette.fold);
         }
 
         // The Document Map's miniature takes the same pair, so in the dark
@@ -3071,7 +3077,7 @@ impl UiPlatform for Win32Ui {
         match self.editor.search_next(query, flags.bits()) {
             -1 => None,
             pos => {
-                center_caret_if_offscreen(&self.editor);
+                self.editor.center_caret(true);
                 Some(pos as u64)
             }
         }
@@ -3087,7 +3093,7 @@ impl UiPlatform for Win32Ui {
         match self.editor.search_prev(query, flags.bits()) {
             -1 => None,
             pos => {
-                center_caret_if_offscreen(&self.editor);
+                self.editor.center_caret(true);
                 Some(pos as u64)
             }
         }
@@ -3244,7 +3250,7 @@ impl UiPlatform for Win32Ui {
         let match_end = self.editor.target_end();
         self.editor.send(SCI_SETSELECTIONSTART, pos as usize, 0);
         self.editor.send(SCI_SETSELECTIONEND, match_end as usize, 0);
-        center_caret_if_offscreen(&self.editor);
+        self.editor.center_caret(true);
         Some(pos)
     }
 
@@ -3291,7 +3297,7 @@ impl UiPlatform for Win32Ui {
         let (pos, match_end) = last?;
         self.editor.send(SCI_SETSELECTIONSTART, pos as usize, 0);
         self.editor.send(SCI_SETSELECTIONEND, match_end as usize, 0);
-        center_caret_if_offscreen(&self.editor);
+        self.editor.center_caret(true);
         Some(pos)
     }
 
@@ -4580,6 +4586,7 @@ impl Win32Ui {
                 codepp_editor::theme::palette(scheme::current()),
             );
             self.editor.send(SCI_COLOURISE, 0, -1);
+            codepp_editor::folding::refresh(&self.editor);
             return;
         };
         // Container-lexer mode: no Lexilla lexer attached. Every
@@ -4618,79 +4625,6 @@ impl Win32Ui {
 /// must repeat at every doc creation for the same reason.
 const TAB_WIDTH_DEFAULT: usize = 4;
 
-/// The colours of the main view that are this backend's own rather than
-/// the shared palette's: the fold margin's, which the other two backends
-/// do not draw. View state, so `SCI_STYLECLEARALL` leaves them; set at
-/// editor creation and on every change of scheme
-/// ([`apply_fold_colours`]). COLORREF values (`0x00BBGGRR`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FoldColours {
-    /// The fold markers' outline, fill and hover fill.
-    marker_fg: u32,
-    marker_bg: u32,
-    marker_active: u32,
-    /// The fold margin's checkerboard, base and highlight.
-    margin_bg: u32,
-    margin_hi: u32,
-}
-
-// N++'s "Fold" and "Fold margin" entries in stylers.model.xml (verified
-// against ScintillaEditView.cpp:3236-3245 and :4624-4640) apply the
-// XML `bgColor` to the marker foreground and `fgColor` to the marker
-// background — a deliberate swap. The effective palette:
-//   - marker outline (fore): #F3F3F3 light grey
-//   - marker fill (back):    #808080 mid grey
-//   - marker active (hover): #FF0000 red (matches STYLE_BRACELIGHT)
-//   - margin strip base:     #E9E9E9 near-white
-//   - margin strip hover:    #FFFFFF pure white
-// Greys and white are palindromic in BBGGRR.
-/// The light scheme's: Notepad++'s fold colours.
-const LIGHT_FOLD: FoldColours = FoldColours {
-    marker_fg: 0x00_F3_F3_F3,
-    marker_bg: 0x00_80_80_80,
-    marker_active: 0x00_00_00_FF,
-    margin_bg: 0x00_E9_E9_E9,
-    margin_hi: 0x00_FF_FF_FF,
-};
-
-/// The dark scheme's, on the dark palette's `#1E1E1E`: a fold margin of
-/// the line numbers' `#252526` with grey markers and the dark palette's
-/// red for the one under the mouse.
-const DARK_FOLD: FoldColours = FoldColours {
-    marker_fg: 0x00_26_25_25,
-    marker_bg: 0x00_85_85_85,
-    marker_active: 0x00_47_47_F4,
-    margin_bg: 0x00_26_25_25,
-    margin_hi: 0x00_2D_2D_2D,
-};
-
-/// The fold margin's colours in `scheme`.
-const fn fold_colours(scheme: codepp_core::colour::ColourScheme) -> &'static FoldColours {
-    match scheme {
-        codepp_core::colour::ColourScheme::Light => &LIGHT_FOLD,
-        codepp_core::colour::ColourScheme::Dark => &DARK_FOLD,
-    }
-}
-
-/// Set the fold margin's colours from `colours`.
-fn apply_fold_colours(editor: &EditorHandle, colours: &FoldColours) {
-    for marker in [
-        SC_MARKNUM_FOLDEROPEN,
-        SC_MARKNUM_FOLDER,
-        SC_MARKNUM_FOLDERSUB,
-        SC_MARKNUM_FOLDERTAIL,
-        SC_MARKNUM_FOLDEREND,
-        SC_MARKNUM_FOLDEROPENMID,
-        SC_MARKNUM_FOLDERMIDTAIL,
-    ] {
-        editor.marker_set_fore(marker, colours.marker_fg);
-        editor.marker_set_back(marker, colours.marker_bg);
-        editor.marker_set_back_selected(marker, colours.marker_active);
-    }
-    editor.set_fold_margin_colour(true, colours.margin_bg);
-    editor.set_fold_margin_hi_colour(true, colours.margin_hi);
-}
-
 /// Margin index for the change-history strip — the narrow vertical
 /// bar that shows which lines were edited: orange until they are saved,
 /// green once they are. Skips the conventionally-reserved indices
@@ -4711,16 +4645,6 @@ const CHANGE_HISTORY_MARGIN_PX: i32 = 4;
 // the other backends use the identical pair so the strip matches across
 // platforms. Only the placement constants (`CHANGE_HISTORY_MARGIN`,
 // `_PX`) stay here as the Win32 call's arguments.
-
-// --- Fold margin geometry (its colours are `FoldColours`') ----------
-
-/// Margin index for the fold column. Sits between the line-number
-/// margin (index 0) and the change-history strip (index 4). N++
-/// uses index 3, but Code++'s layout puts change-history at 4, not
-/// between bookmark and fold — so fold lands at index 2.
-const FOLD_MARGIN: u32 = 2;
-/// Pixel width of [`FOLD_MARGIN`]. 14 px matches N++'s default.
-const FOLD_MARGIN_PX: i32 = 14;
 
 /// Issue `SCI_SETEOLMODE` for [`Eol`] on the currently-bound
 /// document. Sets the byte sequence Scintilla inserts when the user
@@ -4803,72 +4727,6 @@ fn apply_tab_width(editor: &EditorHandle) {
     editor.send(SCI_SETTABWIDTH, TAB_WIDTH_DEFAULT, 0);
 }
 
-/// Configure the fold margin's view state: allocate margin 2 as a
-/// `SC_MASK_FOLDERS` symbol margin, define the BOXPLUS/BOXMINUS
-/// shape family with CONNECTED variants for mid-region markers
-/// (N++'s default "Box" style), set marker + margin-strip colours,
-/// enable selected-marker highlighting, install the "draw
-/// horizontal line below collapsed region" flag, and delegate
-/// click / marker visibility / auto-expand-on-edit to Scintilla
-/// via `SCI_SETAUTOMATICFOLD`.
-///
-/// **Must be called AFTER `EditorHandle::configure_change_history_margin`** — that
-/// function's defensive `set_margin_mask(1..=3, 0)` loop would
-/// otherwise wipe [`FOLD_MARGIN`]'s mask right back to zero. The
-/// call order at editor creation is
-/// `EditorHandle::configure_change_history_margin` → `EditorHandle::enable_change_history` →
-/// [`apply_fold_margin`].
-///
-/// The `fold` property itself is NOT set here — it lives on the
-/// attached lexer instance (which doesn't exist yet at editor
-/// creation) and, critically, does not carry across
-/// `SCI_SETILEXER`: every fresh `CreateLexer` call in
-/// [`Win32Ui::apply_lang`] mints a new instance whose
-/// `options.fold` starts `false`. `LexState::PropSet` at
-/// `ScintillaBase.cxx:687-694` is `if (instance) { … }` — a
-/// silent no-op with no lexer bound. See
-/// [`Win32Ui::apply_lang`] where the universal `fold` /
-/// `fold.compact` / `fold.comment` trio is (re-)issued on every
-/// language switch alongside the per-lexer extras.
-fn apply_fold_margin(editor: &EditorHandle) {
-    editor.set_margin_type(FOLD_MARGIN, SC_MARGIN_SYMBOL);
-    editor.set_margin_mask(FOLD_MARGIN, SC_MASK_FOLDERS);
-    editor.set_margin_sensitive(FOLD_MARGIN, true);
-    editor.set_margin_width(FOLD_MARGIN, FOLD_MARGIN_PX);
-
-    // Marker shapes — N++ default "Box" style, verified against
-    // ScintillaEditView.cpp:4624-4640. The CONNECTED variants for
-    // FOLDEREND / FOLDEROPENMID render the vertical continuation
-    // line through the +/- glyph when nested inside a parent fold.
-    for (marker, shape) in [
-        (SC_MARKNUM_FOLDEROPEN, SC_MARK_BOXMINUS),
-        (SC_MARKNUM_FOLDER, SC_MARK_BOXPLUS),
-        (SC_MARKNUM_FOLDERSUB, SC_MARK_VLINE),
-        (SC_MARKNUM_FOLDERTAIL, SC_MARK_LCORNER),
-        (SC_MARKNUM_FOLDEREND, SC_MARK_BOXPLUSCONNECTED),
-        (SC_MARKNUM_FOLDEROPENMID, SC_MARK_BOXMINUSCONNECTED),
-        (SC_MARKNUM_FOLDERMIDTAIL, SC_MARK_TCORNER),
-    ] {
-        editor.marker_define(marker, shape);
-    }
-    editor.marker_enable_highlight(true);
-    // The markers' and the margin's colours: the light scheme's until
-    // the first `apply_default_style` puts the scheme's on.
-    apply_fold_colours(editor, &LIGHT_FOLD);
-
-    // 0x10 = SC_FOLDFLAG_LINEAFTER_CONTRACTED — draws the horizontal
-    // rule below a collapsed region so the user always sees a
-    // "you-collapsed-a-region-here" cue.
-    editor.set_fold_flags(SC_FOLDFLAG_LINEAFTER_CONTRACTED);
-
-    // Vanilla click-to-toggle + marker visibility + auto-expand on
-    // edit. Shift/Ctrl-click extensions (fold-all-children) would
-    // require a manual SCN_MARGINCLICK handler; deferred.
-    editor.set_automatic_fold(
-        SC_AUTOMATICFOLD_SHOW | SC_AUTOMATICFOLD_CLICK | SC_AUTOMATICFOLD_CHANGE,
-    );
-}
-
 /// Return `true` if `c` is one of the six ASCII bracket characters
 /// that Scintilla's `SCI_BRACEMATCH` recognises: `()`, `[]`, `{}`,
 /// `<>`. N++ matches without filtering by lexer (spurious `<>`
@@ -4933,59 +4791,6 @@ fn update_brace_highlight(editor: &EditorHandle) {
 /// numbers on screen (`fit_line_number_width`) — see the `SCN_PAINTED`
 /// arm.
 const LINE_NUMBER_MARGIN: u32 = 0;
-
-/// Bring the caret line into view: if it's already in the visible
-/// region just leave the viewport alone (Notepad++ style — quiet
-/// on small jumps), otherwise scroll so the caret line lands at
-/// the centre of the viewport. Used after Find Next / Find
-/// Previous so the user sees the new selection without the view
-/// snapping to the bottom edge.
-///
-/// Note: line numbers here are document lines, which equal visual
-/// lines while we're not running with folding or word wrap on.
-/// If those land later, swap to `SCI_VISIBLEFROMDOCLINE` for the
-/// match-line conversion.
-fn center_caret_if_offscreen(editor: &EditorHandle) {
-    center_caret_impl(editor, false);
-}
-
-/// Unconditionally center the caret line in the viewport.
-///
-/// Use this after Scintilla messages that auto-scroll (`SCI_SETSEL`,
-/// `SCI_SETSELECTIONSTART/END`, `SCI_GOTOPOS`), where
-/// [`center_caret_if_offscreen`] would short-circuit because the
-/// preceding command already pulled the line on-screen at the
-/// nearest edge. Find Next uses `SCI_SEARCHNEXT` which doesn't
-/// scroll, so its centring helper can rely on the offscreen check;
-/// the FIF "open at result" jump uses `SCI_SETSEL` and needs the
-/// re-scroll to land the match in the middle of the editor — even
-/// more important when the bottom dock is showing and the editor's
-/// usable height is reduced.
-fn center_caret(editor: &EditorHandle) {
-    center_caret_impl(editor, true);
-}
-
-/// Shared centring math. With `force = false` we early-return if
-/// the caret line is already on-screen (Find Next behaviour: don't
-/// jump the viewport on every successful match); with `force = true`
-/// we always re-scroll (FIF dblclk behaviour: `SCI_SETSEL` has just
-/// pulled the line edge-visible, so "already on-screen" means "at
-/// the bottom edge under the dock" — which is what we're trying to
-/// avoid).
-fn center_caret_impl(editor: &EditorHandle, force: bool) {
-    let pos = editor.send(SCI_GETCURRENTPOS, 0, 0).max(0) as usize;
-    let line = editor.send(SCI_LINEFROMPOSITION, pos, 0).max(0);
-    let first = editor.send(SCI_GETFIRSTVISIBLELINE, 0, 0).max(0);
-    let lines = editor.send(SCI_LINESONSCREEN, 0, 0).max(1);
-    if !force && line >= first && line < first + lines {
-        return;
-    }
-    let target_first = (line - lines / 2).max(0);
-    let delta = target_first - first;
-    if delta != 0 {
-        editor.send(SCI_LINESCROLL, 0, delta);
-    }
-}
 
 /// Convert `(r, g, b)` (display order) to a Win32 `COLORREF`
 /// (`0x00BBGGRR`). The same packing Scintilla expects for its
@@ -7185,6 +6990,8 @@ fn build_main_menu() -> windows::core::Result<BuiltMenuBar> {
             ID_VIEW_FOCUS_OTHER as usize,
             w!("Focus on Another Vie&w\tF8"),
         )?;
+        AppendMenuW(view_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        append_fold_menu(view_menu)?;
         AppendMenuW(bar, MF_POPUP, view_menu.0 as usize, w!("&View"))?;
 
         // ----- Encoding ----- (radio refreshed in WM_INITMENUPOPUP;
@@ -7619,6 +7426,58 @@ unsafe fn refresh_view_menu(
             u32::from(ID_VIEW_FOCUS_OTHER),
             MF_BYCOMMAND | grey,
         );
+    }
+}
+
+/// Append the folding commands to the View menu.
+fn append_fold_menu(view_menu: HMENU) -> Result<()> {
+    let append = |menu: HMENU, id: u16, label: &str, keys: &str| {
+        // `AppendMenuW` copies the label before it returns.
+        let label = wide_terminated(&format!("{label}\t{keys}"));
+        // SAFETY: a live menu of the caller's, and a NUL-terminated label.
+        unsafe { AppendMenuW(menu, MF_STRING, usize::from(id), PCWSTR(label.as_ptr())) }
+    };
+    let keys = ["Alt+0", "Alt+Shift+0", "Ctrl+Alt+F", "Ctrl+Alt+Shift+F"];
+    for ((id, (label, ..)), keys) in (ID_VIEW_FOLD_BASE..).zip(FOLD_MENU).zip(keys) {
+        append(view_menu, id, label, keys)?;
+    }
+    let submenus = [
+        (ID_VIEW_FOLD_LEVEL_BASE, "Alt"),
+        (ID_VIEW_UNFOLD_LEVEL_BASE, "Alt+Shift"),
+    ];
+    for ((title, _), (base, modifiers)) in FOLD_LEVEL_MENUS.into_iter().zip(submenus) {
+        // SAFETY: a new menu, which the View menu owns once it is appended.
+        let menu = unsafe { CreatePopupMenu() }?;
+        for (id, level) in (base..).zip(1..=FOLD_LEVELS) {
+            append(
+                menu,
+                id,
+                &level.to_string(),
+                &format!("{modifiers}+{level}"),
+            )?;
+        }
+        let title = wide_terminated(title);
+        // SAFETY: as above.
+        unsafe { AppendMenuW(view_menu, MF_POPUP, menu.0 as usize, PCWSTR(title.as_ptr())) }?;
+    }
+    Ok(())
+}
+
+/// What the View menu's folding command `id` folds, and whether it folds or
+/// unfolds it. `None` for another command.
+fn fold_command(id: u16) -> Option<(FoldTarget, bool)> {
+    let level = |base: u16| u8::try_from(id - base + 1).ok().map(FoldTarget::Level);
+    match id {
+        ID_VIEW_FOLD_BASE..=ID_VIEW_FOLD_END => FOLD_MENU
+            .get(usize::from(id - ID_VIEW_FOLD_BASE))
+            .map(|&(_, target, contract)| (target, contract)),
+        ID_VIEW_FOLD_LEVEL_BASE..=ID_VIEW_FOLD_LEVEL_END => {
+            level(ID_VIEW_FOLD_LEVEL_BASE).map(|target| (target, true))
+        }
+        ID_VIEW_UNFOLD_LEVEL_BASE..=ID_VIEW_UNFOLD_LEVEL_END => {
+            level(ID_VIEW_UNFOLD_LEVEL_BASE).map(|target| (target, false))
+        }
+        _ => None,
     }
 }
 
@@ -10108,6 +9967,17 @@ pub(crate) fn preview_editing(main_hwnd: HWND, editing: codepp_core::preferences
     };
     let (shell, mut ui) = state.split();
     shell.preview_editing(&mut ui, editing);
+}
+
+/// Draw the margins of the main window's editor as `margins` asks for, as
+/// [`preview_vertical_edge`] does the edge.
+pub(crate) fn preview_margins(main_hwnd: HWND, margins: codepp_core::preferences::MarginsConfig) {
+    // SAFETY: as in `preview_vertical_edge`.
+    let Some(state) = (unsafe { state_from_hwnd(main_hwnd) }) else {
+        return;
+    };
+    let (shell, mut ui) = state.split();
+    shell.preview_margins(&mut ui, margins);
 }
 
 /// Show `edge` on the main window's editor: the Preferences dialog's live
@@ -18503,7 +18373,7 @@ fn build_default_accel_table() -> Vec<ACCEL> {
     let ctrl_shift = ACCEL_VIRT_FLAGS(FCONTROL.0 | FSHIFT.0 | FVIRTKEY.0);
     let ctrl_alt = ACCEL_VIRT_FLAGS(FCONTROL.0 | FALT.0 | FVIRTKEY.0);
     let alt_shift = ACCEL_VIRT_FLAGS(FALT.0 | FSHIFT.0 | FVIRTKEY.0);
-    vec![
+    let mut table = vec![
         // File — the Save family follows Notepad++'s conventions:
         //   Ctrl+S       → Save (active buffer)
         //   Ctrl+Alt+S   → Save As (opens dialog for active buffer)
@@ -18695,7 +18565,36 @@ fn build_default_accel_table() -> Vec<ACCEL> {
             key: VK_B.0,
             cmd: ID_EDIT_BEGIN_END_SELECT_COLUMN,
         },
-    ]
+    ];
+    // View → the folding commands, on Notepad++'s keys.
+    let alt = ACCEL_VIRT_FLAGS(FALT.0 | FVIRTKEY.0);
+    let ctrl_alt_shift = ACCEL_VIRT_FLAGS(ctrl_alt.0 | FSHIFT.0);
+    let keys = [
+        (alt, VK_0),
+        (alt_shift, VK_0),
+        (ctrl_alt, VK_F),
+        (ctrl_alt_shift, VK_F),
+    ];
+    let rows = (ID_VIEW_FOLD_BASE..).zip(keys);
+    let levels = |base: u16, modifiers| {
+        let digits = (VK_0.0 + 1..).take(usize::from(FOLD_LEVELS));
+        (base..).zip(digits.map(move |digit| {
+            (
+                modifiers,
+                windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(digit),
+            )
+        }))
+    };
+    table.extend(
+        rows.chain(levels(ID_VIEW_FOLD_LEVEL_BASE, alt))
+            .chain(levels(ID_VIEW_UNFOLD_LEVEL_BASE, alt_shift))
+            .map(|(cmd, (modifiers, key))| ACCEL {
+                fVirt: modifiers,
+                key: key.0,
+                cmd,
+            }),
+    );
+    table
 }
 
 /// Run the Code++ Win32 event loop. Blocks until the user exits.
@@ -22609,12 +22508,11 @@ unsafe fn apply_pending_fif_jumps(main_hwnd: HWND) {
     // scrolled the matched line on-screen at the nearest edge —
     // for the dock case, that edge is just above the dock's
     // header, which leaves the match looking pinned to the
-    // bottom. `center_caret` (vs `_if_offscreen`) ignores the
-    // already-on-screen short-circuit and re-scrolls so the
-    // matched line lands in the middle of the editor's reduced
-    // height.
+    // bottom. So the matched line goes to the middle of the
+    // editor's reduced height, wherever it is now. A fold that hides it
+    // is expanded.
     if applied_any {
-        center_caret(&editor);
+        editor.center_caret(false);
     }
 }
 
@@ -27783,6 +27681,17 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         toggle_docmap_panel(hwnd);
                     }
                     ID_VIEW_FOCUS_OTHER => panes::focus_other_view(hwnd),
+                    ID_VIEW_FOLD_BASE..=ID_VIEW_FOLD_END
+                    | ID_VIEW_FOLD_LEVEL_BASE..=ID_VIEW_FOLD_LEVEL_END
+                    | ID_VIEW_UNFOLD_LEVEL_BASE..=ID_VIEW_UNFOLD_LEVEL_END => {
+                        // With no borrow held: the view notifies as it folds.
+                        let editor = state_from_hwnd(hwnd).map(|s| s.editor());
+                        if let (Some(editor), Some((target, contract))) =
+                            (editor, fold_command(cmd_u16))
+                        {
+                            editor.fold(target, contract);
+                        }
+                    }
                     IDC_WORKSPACE_UNFOLD => {
                         // Workspace panel: start the async
                         // "Unfold All" walk. See
@@ -28785,7 +28694,7 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     // and the document's line count + length off the
                     // editor so the dialog can populate both axes
                     // independently. After the user picks, dispatch
-                    // to SCI_GOTOLINE (zero-based line) or SCI_GOTOPOS
+                    // to `go_to_line` (zero-based line) or `go_to_position`
                     // (zero-based byte offset) per the result variant
                     // and re-focus Scintilla so the user can type
                     // immediately.
@@ -28819,14 +28728,11 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                                 {
                                     match target {
                                         GotoTarget::Line(n) => {
-                                            state.editor().send(
-                                                SCI_GOTOLINE,
-                                                n.saturating_sub(1) as usize,
-                                                0,
-                                            );
+                                            let line = n.saturating_sub(1) as usize;
+                                            state.editor().go_to_line(line);
                                         }
                                         GotoTarget::Offset(p) => {
-                                            state.editor().send(SCI_GOTOPOS, p as usize, 0);
+                                            state.editor().go_to_position(p as usize);
                                         }
                                     }
                                 }
@@ -30491,11 +30397,22 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 // The `+` is measured in the window's DPI, and Windows
                 // does not measure an owner-drawn item again by itself.
                 remeasure_menu_bar_plus(hwnd);
+                // So is the fold margin.
+                if let Some(state) = state_from_hwnd(hwnd) {
+                    let (shell, mut ui) = state.split();
+                    ui.apply_margins(shell.preferences.margins);
+                }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
+}
+
+/// `pixels` of a screen of 96 DPI on one of `dpi`.
+fn scale_for_dpi(pixels: i32, dpi: u32) -> i32 {
+    let dpi = i32::try_from(dpi).unwrap_or(96);
+    (pixels.saturating_mul(dpi) + 48) / 96
 }
 
 /// Has Windows measure the menu bar's `+` again, and redraws the bar,
@@ -32881,18 +32798,16 @@ mod status_lang_label_tests {
 
 #[cfg(test)]
 mod brace_match_tests {
-    // Fold-margin geometry and the brace predicate are still this
-    // crate's; the brace *colours* and the fold *properties* moved to
-    // `editor` with the lexer theme table.
-    use super::{
-        fold_colours, is_brace, FoldColours, DARK_FOLD, FOLD_MARGIN, FOLD_MARGIN_PX, LIGHT_FOLD,
-    };
+    // The brace predicate is this crate's; the brace *colours* and the fold
+    // margin are `editor`'s.
+    use super::is_brace;
     use codepp_core::lang::{
         L_BASH, L_BATCH, L_C, L_CPP, L_CS, L_JAVA, L_JAVASCRIPT, L_LISP, L_LUA, L_MAKEFILE, L_OBJC,
         L_PYTHON, L_RC, L_RUST, L_SCHEME, L_TCL, L_TEXT,
     };
+    use codepp_editor::folding::{FoldColours, FOLD_MARGIN_PX};
     use codepp_editor::theme::{
-        extra_fold_properties, BG_BRACE_LIGHT, FG_BRACE_BAD, FG_BRACE_LIGHT,
+        extra_fold_properties, BG_BRACE_LIGHT, FG_BRACE_BAD, FG_BRACE_LIGHT, LIGHT,
     };
 
     #[test]
@@ -32967,7 +32882,7 @@ mod brace_match_tests {
         // COLORREF, so these values match N++'s RGB #F3F3F3 /
         // #808080 / #FF0000 / #E9E9E9 / #FFFFFF verbatim.
         assert_eq!(
-            LIGHT_FOLD,
+            LIGHT.fold,
             FoldColours {
                 marker_fg: 0x00_F3_F3_F3,
                 marker_bg: 0x00_80_80_80,
@@ -32976,19 +32891,14 @@ mod brace_match_tests {
                 margin_hi: 0x00_FF_FF_FF,
             }
         );
-        // Margin index + width match N++'s ScintillaEditView.cpp
-        // defaults (index 3 in N++, index 2 here per Code++'s
-        // change-history at index 4 layout).
-        assert_eq!(FOLD_MARGIN, 2);
         assert_eq!(FOLD_MARGIN_PX, 14);
     }
 
-    /// Each scheme's fold colours are its own.
     #[test]
-    fn each_scheme_has_its_fold_colours() {
-        use codepp_core::colour::ColourScheme;
-        assert_eq!(fold_colours(ColourScheme::Light), &LIGHT_FOLD);
-        assert_eq!(fold_colours(ColourScheme::Dark), &DARK_FOLD);
+    fn a_width_is_scaled_to_the_screen() {
+        for (dpi, wide) in [(96, 14), (120, 18), (144, 21), (192, 28)] {
+            assert_eq!(super::scale_for_dpi(FOLD_MARGIN_PX, dpi), wide);
+        }
     }
 }
 
@@ -36988,7 +36898,7 @@ pub(crate) mod view_position_tests {
     /// than a string, so a test can hold a sequence that is not valid UTF-8.
     pub(super) fn scintilla(width: i32, height: i32, text: &[u8]) -> Control {
         static REGISTER: Once = Once::new();
-        static FOLDING: Once = Once::new();
+        static FIRST_USE: Once = Once::new();
         // SAFETY: plain Win32 calls on this thread. The direct-call pair is
         // the control's own, read back from it, and the control outlives
         // every use of the handle, since `Control` destroys it last.
@@ -37023,11 +36933,14 @@ pub(crate) mod view_position_tests {
             let direct_fn: ScintillaDirectFunction = std::mem::transmute(direct_fn);
             let editor = EditorHandle::new(hwnd.0, direct_fn, direct_ptr as *mut c_void);
             editor.send(SCI_SETCODEPAGE, SC_CP_UTF8 as usize, 0);
-            // The first search makes Scintilla's case tables, which every
-            // control shares, and takes no lock: the editor has one UI
-            // thread, and the tests have many.
-            FOLDING.call_once(|| {
+            // The first search makes Scintilla's case tables, and the first
+            // lexer Lexilla's list of lexers. Every control shares them, and
+            // neither takes a lock: the editor has one UI thread, and the
+            // tests have many.
+            FIRST_USE.call_once(|| {
                 let _ = editor.search_next("x", 0);
+                assert!(editor.set_lexer_by_name("null"));
+                editor.clear_lexer();
             });
             let mut bytes = text.to_vec();
             bytes.push(0);
@@ -38229,6 +38142,377 @@ mod line_wrap_tests {
         editor.send(SCI_STYLECLEARALL, 0, 0);
         editor.send(SCI_SETDOCPOINTER, 0, 0);
         assert_eq!(editor.send(SCI_GETWRAPINDENTMODE, 0, 0), mode);
+    }
+}
+
+#[cfg(test)]
+mod fold_margin_tests {
+    //! The fold margin and the folding commands, against a real Scintilla
+    //! control: `codepp_editor::folding`, which every backend calls.
+
+    use codepp_core::lang::{LangType, L_BATCH, L_CPP, L_HTML, L_JAVA, L_PYTHON, L_TEXT, L_XML};
+    use codepp_core::preferences::{EditingConfig, FoldMarginStyle, MarginsConfig};
+    use codepp_editor::folding::{self, FoldTarget, FOLD_MARGIN, FOLD_MARGIN_PX};
+    use codepp_editor::theme::{apply_lang_theme, LIGHT};
+    use codepp_editor::EditorHandle;
+    use codepp_scintilla_sys::{
+        SCI_GETCURRENTPOS, SCI_GETFIRSTVISIBLELINE, SCI_GETLENGTH, SCI_GETLINECOUNT,
+        SCI_GETLINEVISIBLE, SCI_GETMARGINWIDTHN, SCI_GETMODIFY, SCI_GOTOLINE, SCI_GOTOPOS,
+        SCI_INSERTTEXT, SCI_LINEFROMPOSITION, SCI_LINESONSCREEN, SCI_MARKERSYMBOLDEFINED,
+        SCI_POINTYFROMPOSITION, SCI_POSITIONFROMLINE, SCI_SETFIRSTVISIBLELINE, SCI_SETSAVEPOINT,
+        SCI_SETSEL, SCI_SETSELECTION, SCI_SETWRAPMODE, SCI_TEXTHEIGHT, SC_MARKNUM_FOLDEROPEN,
+        SC_MARK_BOXMINUS, SC_MARK_MINUS, SC_WRAP_WORD,
+    };
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+    use super::view_position_tests::{scintilla, Control};
+
+    /// Two functions, with a block in the first.
+    const CODE: &str = "\
+void a() {
+    if (x) {
+        b();
+    }
+    c();
+}
+
+void d() {
+    e();
+}
+end
+";
+
+    fn view(text: &str, lang: LangType) -> Control {
+        let control = scintilla(500, 400, text.as_bytes());
+        folding::configure(&control.editor, &LIGHT.fold);
+        set_style(&control.editor, FoldMarginStyle::BoxTree);
+        apply_lang_theme(&control.editor, lang, &LIGHT);
+        control.editor.send(SCI_SETSAVEPOINT, 0, 0);
+        control
+    }
+
+    fn set_style(editor: &EditorHandle, fold_style: FoldMarginStyle) {
+        folding::apply(editor, MarginsConfig { fold_style }, FOLD_MARGIN_PX);
+    }
+
+    fn margin(editor: &EditorHandle) -> i32 {
+        i32::try_from(editor.send(SCI_GETMARGINWIDTHN, FOLD_MARGIN as usize, 0)).unwrap()
+    }
+
+    /// The lines on screen, folds taken out.
+    fn shown(editor: &EditorHandle) -> Vec<usize> {
+        (0..editor.send(SCI_GETLINECOUNT, 0, 0) as usize)
+            .filter(|&line| editor.send(SCI_GETLINEVISIBLE, line, 0) != 0)
+            .collect()
+    }
+
+    fn caret_line(editor: &EditorHandle) -> isize {
+        let caret = editor.send(SCI_GETCURRENTPOS, 0, 0) as usize;
+        editor.send(SCI_LINEFROMPOSITION, caret, 0)
+    }
+
+    /// The margin is there for a language that folds and gone for one that
+    /// does not, and for none in the style without one.
+    #[test]
+    fn the_margin_is_there_where_the_language_folds() {
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        assert_eq!(margin(editor), FOLD_MARGIN_PX);
+        for (lang, width) in [
+            (L_TEXT, 0),
+            (L_XML, FOLD_MARGIN_PX),
+            (L_BATCH, 0),
+            (L_PYTHON, FOLD_MARGIN_PX),
+        ] {
+            apply_lang_theme(editor, lang, &LIGHT);
+            assert_eq!(margin(editor), width, "{lang:?}");
+        }
+        set_style(editor, FoldMarginStyle::None);
+        assert_eq!(margin(editor), 0);
+        apply_lang_theme(editor, L_CPP, &LIGHT);
+        assert_eq!(margin(editor), 0);
+        set_style(editor, FoldMarginStyle::Simple);
+        assert_eq!(margin(editor), FOLD_MARGIN_PX);
+        let symbol = |editor: &EditorHandle| {
+            editor.send(SCI_MARKERSYMBOLDEFINED, SC_MARKNUM_FOLDEROPEN as usize, 0) as u32
+        };
+        assert_eq!(symbol(editor), SC_MARK_MINUS);
+        set_style(editor, FoldMarginStyle::BoxTree);
+        assert_eq!(symbol(editor), SC_MARK_BOXMINUS);
+    }
+
+    /// An element, and a comment of several lines, fold in XML and in HTML.
+    #[test]
+    fn markup_folds() {
+        let text = "<a>\n<b>\ntext\n</b>\n<!--\nx\n-->\n</a>\nend\n";
+        for lang in [L_XML, L_HTML] {
+            let control = view(text, lang);
+            let editor = &control.editor;
+            editor.fold(FoldTarget::Level(2), true);
+            assert_eq!(shown(editor), [0, 1, 4, 7, 8, 9], "{lang:?}");
+            editor.fold(FoldTarget::All, true);
+            assert_eq!(shown(editor), [0, 8, 9], "{lang:?}");
+        }
+    }
+
+    /// A click in the margin folds and unfolds, and is no edit.
+    #[test]
+    fn a_click_in_the_margin_folds() {
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        let click = |line: usize| {
+            let start = editor.send(SCI_POSITIONFROMLINE, line, 0);
+            let y = editor.send(SCI_POINTYFROMPOSITION, 0, start) + 3;
+            let x: isize = (0..FOLD_MARGIN as usize)
+                .map(|margin| editor.send(SCI_GETMARGINWIDTHN, margin, 0))
+                .sum::<isize>()
+                + 5;
+            for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                // SAFETY: the test's own control, on its thread.
+                unsafe {
+                    SendMessageW(
+                        control.hwnd(),
+                        msg,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(y << 16 | x)),
+                    );
+                }
+            }
+        };
+        let all = shown(editor);
+        click(0);
+        assert_eq!(shown(editor), [0, 6, 7, 8, 9, 10, 11]);
+        click(0);
+        assert_eq!(shown(editor), all);
+        // A line that starts no fold.
+        click(4);
+        assert_eq!(shown(editor), all);
+        assert_eq!(editor.send(SCI_GETMODIFY, 0, 0), 0);
+    }
+
+    #[test]
+    fn the_commands_fold_what_they_name() {
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        let all = shown(editor);
+        let outer = [0, 6, 7, 10, 11];
+        let inner = [0, 1, 4, 5, 6, 7, 8, 9, 10, 11];
+
+        editor.fold(FoldTarget::Level(1), true);
+        assert_eq!(shown(editor), outer);
+        // The block inside was not folded with its function.
+        editor.fold(FoldTarget::Level(1), false);
+        assert_eq!(shown(editor), all);
+        editor.fold(FoldTarget::Level(2), true);
+        assert_eq!(shown(editor), inner);
+        editor.fold(FoldTarget::Level(3), true);
+        editor.fold(FoldTarget::Level(8), false);
+        assert_eq!(shown(editor), inner);
+        editor.fold(FoldTarget::All, false);
+        editor.fold(FoldTarget::All, true);
+        assert_eq!(shown(editor), outer);
+        // Everything inside too.
+        editor.fold(FoldTarget::Level(1), false);
+        assert_eq!(shown(editor), inner);
+        editor.fold(FoldTarget::All, false);
+        assert_eq!(shown(editor), all);
+
+        // The innermost one the caret is in, and then the one around it.
+        editor.send(SCI_GOTOLINE, 2, 0);
+        editor.fold(FoldTarget::Current, true);
+        assert_eq!(shown(editor), inner);
+        assert_eq!(caret_line(editor), 2, "the caret stays, hidden");
+        // The fold that hides it is the one meant, and is folded already.
+        editor.fold(FoldTarget::Current, true);
+        assert_eq!(shown(editor), inner);
+        editor.fold(FoldTarget::Current, false);
+        assert_eq!(shown(editor), all);
+        // With the caret hidden by two folds, in the inner one's first line
+        // or after it, the one that can be seen.
+        for line in [1, 2] {
+            editor.send(SCI_GOTOLINE, line, 0);
+            editor.fold(FoldTarget::All, true);
+            editor.fold(FoldTarget::Current, false);
+            assert_eq!(shown(editor), [0, 1, 4, 5, 6, 7, 10, 11], "{line}");
+            editor.fold(FoldTarget::All, false);
+        }
+        // In no fold.
+        editor.send(SCI_GOTOLINE, 10, 0);
+        editor.fold(FoldTarget::Current, true);
+        assert_eq!(shown(editor), all);
+        assert_eq!(editor.send(SCI_GETMODIFY, 0, 0), 0);
+    }
+
+    /// Preferences → Editing 1: either command folds and unfolds in turn.
+    #[test]
+    fn the_current_level_can_be_toggled() {
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        let all = shown(editor);
+        let editing = EditingConfig {
+            toggleable_fold_commands: true,
+            ..EditingConfig::default()
+        };
+        codepp_editor::editing::apply(editor, editing, 0);
+        editor.send(SCI_GOTOLINE, 8, 0);
+        for contract in [true, false] {
+            editor.fold(FoldTarget::Current, contract);
+            assert_eq!(shown(editor).len(), all.len() - 2, "{contract}");
+            editor.fold(FoldTarget::Current, contract);
+            assert_eq!(shown(editor), all, "{contract}");
+        }
+    }
+
+    /// A document that does not fold is left alone, one edited since it was
+    /// last coloured is folded as it is now.
+    #[test]
+    fn the_commands_go_by_the_text_as_it_is() {
+        let control = view(CODE, L_TEXT);
+        control.editor.fold(FoldTarget::All, true);
+        assert_eq!(shown(&control.editor).len(), 12);
+
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        editor.send(
+            SCI_INSERTTEXT,
+            0,
+            c"int z() {\n  y();\n}\n".as_ptr() as isize,
+        );
+        editor.fold(FoldTarget::Level(1), true);
+        assert_eq!(shown(editor), [0, 3, 9, 10, 13, 14]);
+
+        // Far below what is on screen, where nothing has been coloured yet.
+        let more = "int f() {\n  y();\n}\n".repeat(500) + "\0";
+        let end = editor.send(SCI_GETLENGTH, 0, 0);
+        editor.send(SCI_INSERTTEXT, end as usize, more.as_ptr() as isize);
+        editor.fold(FoldTarget::Level(1), true);
+        // The empty last line goes with the last of them.
+        assert_eq!(shown(editor).len(), 5 + 500);
+    }
+
+    /// What is contracted is shown again with a language that has no folds:
+    /// neither the margin nor a command could.
+    #[test]
+    fn a_language_without_folds_hides_nothing() {
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        let all = shown(editor);
+        editor.fold(FoldTarget::All, true);
+        // Another that folds leaves them.
+        apply_lang_theme(editor, L_JAVA, &LIGHT);
+        assert!(shown(editor).len() < all.len());
+        apply_lang_theme(editor, L_TEXT, &LIGHT);
+        assert_eq!(shown(editor), all);
+        // The document still has the fold levels it had, and a tab can have
+        // kept folds from when they counted.
+        editor.fold(FoldTarget::All, true);
+        editor.apply_folds(&[0, 7]);
+        assert_eq!(shown(editor), all);
+    }
+
+    /// Folds put back into a view hide what they did, one inside another
+    /// among them, which is contracted still once the outer one is not.
+    #[test]
+    fn nested_folds_come_back_as_they_were() {
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        editor.fold(FoldTarget::All, true);
+        let (hidden, kept) = (shown(editor), editor.contracted_folds());
+        assert_eq!(kept, [0, 1, 7]);
+        editor.fold(FoldTarget::All, false);
+        editor.apply_folds(&kept);
+        assert_eq!((shown(editor), editor.contracted_folds()), (hidden, kept));
+        editor.fold(FoldTarget::Level(1), false);
+        assert_eq!(shown(editor), [0, 1, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    /// Many folds inside each other, all contracted, are put back without a
+    /// freeze: a dirty tab beside it has the autosave do that every time.
+    #[test]
+    fn deep_folds_come_back_quickly() {
+        let deep = "{\n".repeat(2000) + &"x;\n".repeat(50_000) + &"}\n".repeat(2000);
+        let control = view(&deep, L_CPP);
+        let editor = &control.editor;
+        editor.fold(FoldTarget::All, true);
+        let kept = editor.contracted_folds();
+        assert_eq!(kept.len(), 2000);
+        editor.fold(FoldTarget::All, false);
+        let start = std::time::Instant::now();
+        editor.apply_folds(&kept);
+        let took = start.elapsed();
+        assert_eq!(shown(editor), [0]);
+        // Going through every fold's lines takes it far longer.
+        assert!(took.as_secs() < 2, "{took:?}");
+    }
+
+    /// The row of the match is what a jump shows, also far down a line that
+    /// is wrapped, whose first row may be off screen or the only one on it.
+    #[test]
+    fn a_match_far_down_a_wrapped_line_is_shown() {
+        let text = format!(
+            "start\n{}needle{}\nend",
+            "word ".repeat(2000),
+            " tail".repeat(2000)
+        );
+        let control = scintilla(400, 300, text.as_bytes());
+        let editor = &control.editor;
+        editor.send(SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
+        super::view_position_tests::wrap_now(editor);
+        let at = text.find("needle").unwrap();
+        let rows = editor.send(SCI_LINESONSCREEN, 0, 0);
+        for only_if_away in [false, true] {
+            editor.send(SCI_GOTOPOS, 0, 0);
+            editor.send(SCI_SETFIRSTVISIBLELINE, 0, 0);
+            // The selection alone, with the view left at the top.
+            editor.send(SCI_SETSELECTION, at + 6, at as isize);
+            editor.center_caret(only_if_away);
+            let y = editor.send(SCI_POINTYFROMPOSITION, 0, at as isize);
+            let row = y / editor.send(SCI_TEXTHEIGHT, 0, 0);
+            assert!((row - rows / 2).abs() <= 1, "{row} of {rows}, {y}");
+            // On screen, but not in the middle.
+            let top = editor.send(SCI_GETFIRSTVISIBLELINE, 0, 0);
+            editor.send(SCI_SETFIRSTVISIBLELINE, top as usize + 3, 0);
+            editor.center_caret(only_if_away);
+            let moved = editor.send(SCI_GETFIRSTVISIBLELINE, 0, 0) != top + 3;
+            assert_eq!(moved, !only_if_away);
+        }
+    }
+
+    /// A jump into a contracted fold shows the line it goes to.
+    #[test]
+    fn a_jump_opens_the_folds_it_ends_in() {
+        let control = view(CODE, L_CPP);
+        let editor = &control.editor;
+        let start = |line: usize| editor.send(SCI_POSITIONFROMLINE, line, 0);
+        let jumps: [&dyn Fn(); 3] = [
+            &|| {
+                // Past the end is the last line, in no fold here.
+                editor.go_to_line(9_999);
+                assert_eq!(caret_line(editor), 11);
+                editor.go_to_line(2);
+            },
+            &|| editor.go_to_position(start(2) as usize + 3),
+            &|| {
+                editor.send(SCI_SETSEL, start(2) as usize, start(2) + 4);
+                editor.center_caret(true);
+            },
+        ];
+        for (i, jump) in jumps.into_iter().enumerate() {
+            editor.fold(FoldTarget::All, true);
+            assert!(!shown(editor).contains(&2));
+            jump();
+            assert_eq!(caret_line(editor), 2, "{i}");
+            // The other function stays folded.
+            assert_eq!(shown(editor), [0, 1, 2, 3, 4, 5, 6, 7, 10, 11], "{i}");
+        }
+        // A last line that a fold does hide.
+        let control = view("void a() {\n  b();\n}\n", L_CPP);
+        let editor = &control.editor;
+        editor.fold(FoldTarget::All, true);
+        assert_eq!(shown(editor), [0]);
+        editor.go_to_line(9_999);
+        assert_eq!((caret_line(editor), shown(editor).len()), (3, 4));
     }
 }
 
@@ -40677,7 +40961,7 @@ mod plugin_scintilla_tests {
                 codepp_scintilla_sys::SCI_GETMULTIPLESELECTION,
                 0,
             ),
-            ("fold margin", codepp_scintilla_sys::SCI_GETMARGINWIDTHN, 2),
+            ("fold margin", codepp_scintilla_sys::SCI_GETMARGINMASKN, 2),
         ] {
             let (of_main, of_second) = (main.send(msg, index, 0), second.send(msg, index, 0));
             assert_eq!(of_second, of_main, "{what}");

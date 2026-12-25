@@ -404,6 +404,8 @@ pub fn apply_udl_lang(
             paint_udl_range(editor, rules, 0, &bytes);
         }
     }
+    // Code++ does not fold a UDL yet.
+    crate::folding::refresh(editor);
 }
 
 /// Paint the range Scintilla asked for in an `SCN_STYLENEEDED`

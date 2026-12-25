@@ -5016,6 +5016,7 @@ mod source_invariants {
         for required in [
             "apply_line_number_margin",
             "configure_change_history_margin",
+            "folding::configure",
             "apply_brace_styles",
             "apply_indent_guide_style",
         ] {

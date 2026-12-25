@@ -45,6 +45,10 @@ use objc2_foundation::{
     NSObjectProtocol, NSSize, NSString, NSTimer, NSURL,
 };
 
+use codepp_editor::folding::FOLD_LEVELS;
+use codepp_shell::FoldTarget;
+
+use crate::state::with_state;
 use crate::AUTOSAVE_INTERVAL_SECS;
 
 define_class!(
@@ -403,6 +407,17 @@ define_class!(
             );
         }
 
+        /// View → a folding command, the one `fold_command` gives the
+        /// item's tag.
+        #[unsafe(method(codeppFold:))]
+        fn fold(&self, sender: Option<&NSMenuItem>) {
+            crate::at_callback_boundary("view:fold", (), || {
+                if let Some((target, contract)) = sender.and_then(|s| fold_command(s.tag())) {
+                    fold(target, contract);
+                }
+            });
+        }
+
         // ---- m4d: the workspace tree -------------------------------
 
         /// The View menu's "Folder as Workspace" entry. With no folder
@@ -756,6 +771,17 @@ define_class!(
             crate::at_callback_boundary("menu:prefsEditing", (), || {
                 if let Some(control) = sender {
                     crate::preferences::editing_clicked(control);
+                }
+            });
+        }
+
+        /// A "Fold Margin Style" radio button of the Preferences dialog.
+        /// Sharing it groups them.
+        #[unsafe(method(codeppPrefsFoldStyle:))]
+        fn prefs_fold_style(&self, sender: Option<&NSButton>) {
+            crate::at_callback_boundary("menu:prefsFoldStyle", (), || {
+                if let Some(radio) = sender {
+                    crate::preferences::fold_style_clicked(radio);
                 }
             });
         }
@@ -1766,9 +1792,77 @@ fn build_search_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMen
 
 /// F8 as a key equivalent: `NSF8FunctionKey`.
 const F8_KEY: &str = "\u{F70B}";
+/// The arrow keys' (`NSLeftArrowFunctionKey`, `NSRightArrowFunctionKey`).
+const LEFT_ARROW_KEY: &str = "\u{F702}";
+const RIGHT_ARROW_KEY: &str = "\u{F703}";
 
-/// The View menu: zoom, the display toggles, the other view, and a
-/// window-size reset.
+/// The tags of the folding commands: `FOLD_MENU`'s rows from 0, and the
+/// levels of the two submenus from here.
+const FOLD_LEVEL_TAG: isize = 100;
+const UNFOLD_LEVEL_TAG: isize = 200;
+
+/// Append the folding commands to the View menu. Their keys are Notepad++'s
+/// with ⌥⌘ for its Alt and ⌃ for its Shift, but for the current level's,
+/// which are Xcode's: ⌥⌘F is Replace.
+fn add_fold_commands(menu: &NSMenu, actions: &Actions, mtm: MainThreadMarker) {
+    use NSEventModifierFlags as Mods;
+    let fold = Mods::Command | Mods::Option;
+    let unfold = fold | Mods::Control;
+    let add = |menu: &NSMenu, label: &str, key: &str, mods: Mods, tag: isize| {
+        let item = add(menu, mtm, label, sel!(codeppFold:), key, Some(actions));
+        item.setKeyEquivalentModifierMask(mods);
+        item.setTag(tag);
+    };
+    let keys = [
+        ("0", fold),
+        ("0", unfold),
+        (LEFT_ARROW_KEY, fold),
+        (RIGHT_ARROW_KEY, fold),
+    ];
+    for ((tag, (label, ..)), (key, mods)) in (0..).zip(codepp_shell::FOLD_MENU).zip(keys) {
+        add(menu, label, key, mods, tag);
+    }
+    let submenus = [(FOLD_LEVEL_TAG, fold), (UNFOLD_LEVEL_TAG, unfold)];
+    for ((title, _), (first, mods)) in codepp_shell::FOLD_LEVEL_MENUS.into_iter().zip(submenus) {
+        let (item, sub) = submenu(title, mtm);
+        for (tag, level) in (first..).zip(1..=FOLD_LEVELS) {
+            let level = level.to_string();
+            add(&sub, &level, &level, mods, tag);
+        }
+        menu.addItem(&item);
+    }
+}
+
+/// What the folding command with that tag folds, and whether it folds or
+/// unfolds it.
+fn fold_command(tag: isize) -> Option<(FoldTarget, bool)> {
+    if let Some(row) = usize::try_from(tag)
+        .ok()
+        .filter(|&row| row < codepp_shell::FOLD_MENU.len())
+    {
+        let (_, target, contract) = codepp_shell::FOLD_MENU[row];
+        return Some((target, contract));
+    }
+    [(FOLD_LEVEL_TAG, true), (UNFOLD_LEVEL_TAG, false)]
+        .into_iter()
+        .find_map(|(first, contract)| {
+            let level = u8::try_from(tag - first + 1).ok()?;
+            (1..=FOLD_LEVELS)
+                .contains(&level)
+                .then_some((FoldTarget::Level(level), contract))
+        })
+}
+
+/// Fold `target` in the view in front, or unfold it. On a copy of the handle,
+/// with no borrow held: the view notifies as it folds.
+pub(crate) fn fold(target: FoldTarget, contract: bool) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.fold(target, contract);
+    }
+}
+
+/// The View menu: zoom, the display toggles, the other view, the folding
+/// commands, and a window-size reset.
 fn build_view_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let (item, menu) = submenu("View", mtm);
     add(
@@ -1843,6 +1937,8 @@ fn build_view_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuI
         NSEventModifierFlags::empty(),
         Some(actions),
     );
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_fold_commands(&menu, actions, mtm);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     add(
         &menu,
@@ -2586,4 +2682,29 @@ pub(crate) fn add(
     }
     menu.addItem(&item);
     item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fold_command, FOLD_LEVEL_TAG, UNFOLD_LEVEL_TAG};
+    use codepp_shell::FoldTarget::{All, Current, Level};
+
+    #[test]
+    fn a_folding_items_tag_names_its_command() {
+        for (tag, command) in [
+            (0, (All, true)),
+            (1, (All, false)),
+            (2, (Current, true)),
+            (3, (Current, false)),
+            (FOLD_LEVEL_TAG, (Level(1), true)),
+            (FOLD_LEVEL_TAG + 7, (Level(8), true)),
+            (UNFOLD_LEVEL_TAG, (Level(1), false)),
+            (UNFOLD_LEVEL_TAG + 7, (Level(8), false)),
+        ] {
+            assert_eq!(fold_command(tag), Some(command), "{tag}");
+        }
+        for tag in [-1, 4, 99, FOLD_LEVEL_TAG + 8, 199, UNFOLD_LEVEL_TAG + 8] {
+            assert_eq!(fold_command(tag), None, "{tag}");
+        }
+    }
 }

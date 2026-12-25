@@ -94,8 +94,7 @@ pub fn show_goto() {
                 with_state(|st| {
                     // Zero-based for Scintilla; `line - 1` cannot
                     // underflow given the `>= 1` guard above.
-                    st.editor()
-                        .send(codepp_scintilla_sys::SCI_GOTOLINE, line - 1, 0);
+                    st.editor().go_to_line(line - 1);
                 });
             }
         }

@@ -33,7 +33,9 @@ use std::cell::RefCell;
 use codepp_core::{Encoding, Ending};
 use codepp_plugin_host::sci_relay::document_is_notifying;
 use codepp_plugin_host::{is_plugin_cmd_id, PLUGIN_ALLOC_CMD_BASE, PLUGIN_ALLOC_CMD_LIMIT};
-use codepp_shell::{host_command, CommandUnderWay, HostCommand, TabTarget, ViewToggle};
+use codepp_shell::{
+    host_command, CommandUnderWay, FoldTarget, HostCommand, TabTarget, ViewToggle, FOLD_MENU,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SendMessageW, WM_COMMAND};
 
@@ -119,6 +121,20 @@ fn local(command: &HostCommand) -> Option<Local> {
         H::ToggleView(ViewToggle::Eol) => ID_VIEW_SHOWEOL,
         H::ToggleView(ViewToggle::AllCharacters) => ID_VIEW_SHOW_ALL_CHARS,
         H::ToggleView(ViewToggle::IndentGuides) => ID_VIEW_SHOW_INDENT_GUIDE,
+        H::Fold { target, contract } => match (target, contract) {
+            (FoldTarget::Level(level), contract) => {
+                let i = usize::from(*level).checked_sub(1)?;
+                if *contract {
+                    nth(ID_VIEW_FOLD_LEVEL_BASE, ID_VIEW_FOLD_LEVEL_END, i)?
+                } else {
+                    nth(ID_VIEW_UNFOLD_LEVEL_BASE, ID_VIEW_UNFOLD_LEVEL_END, i)?
+                }
+            }
+            row => {
+                let i = FOLD_MENU.iter().position(|(_, t, c)| (t, c) == row)?;
+                nth(ID_VIEW_FOLD_BASE, ID_VIEW_FOLD_END, i)?
+            }
+        },
         H::ZoomIn => ID_VIEW_ZOOMIN,
         H::ZoomOut => ID_VIEW_ZOOMOUT,
         H::ZoomReset => ID_VIEW_ZOOMRESET,
@@ -428,6 +444,14 @@ pub(crate) mod tests {
             (44_019, ID_VIEW_SHOW_ALL_CHARS),
             (44_020, ID_VIEW_SHOW_INDENT_GUIDE),
             (44_022, ID_VIEW_WORDWRAP),
+            (44_010, ID_VIEW_FOLD_BASE),
+            (44_029, ID_VIEW_FOLD_BASE + 1),
+            (44_030, ID_VIEW_FOLD_BASE + 2),
+            (44_031, ID_VIEW_FOLD_END),
+            (44_051, ID_VIEW_FOLD_LEVEL_BASE),
+            (44_058, ID_VIEW_FOLD_LEVEL_END),
+            (44_061, ID_VIEW_UNFOLD_LEVEL_BASE),
+            (44_068, ID_VIEW_UNFOLD_LEVEL_END),
             (44_023, ID_VIEW_ZOOMIN),
             (44_024, ID_VIEW_ZOOMOUT),
             (44_025, ID_VIEW_SHOWWS),

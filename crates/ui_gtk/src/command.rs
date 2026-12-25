@@ -204,6 +204,7 @@ pub(crate) fn carry_out(command: &HostCommand) {
                 ViewToggle::IndentGuides => v.indent_guide = !v.indent_guide,
             });
         }
+        H::Fold { target, contract } => menu::fold(*target, *contract),
         H::ZoomIn => menu::on_zoom_in(),
         H::ZoomOut => menu::on_zoom_out(),
         H::ZoomReset => menu::on_zoom_reset(),

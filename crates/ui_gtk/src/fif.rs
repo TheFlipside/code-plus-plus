@@ -599,6 +599,8 @@ fn apply_pending_jump() {
         let sel_start = line_start + jump.col_start as usize;
         let sel_end = line_start + jump.col_end as usize;
         st.editor().send(SCI_SETSEL, sel_start, sel_end as isize);
+        // Out of any fold that hides it, and into the middle of the view.
+        st.editor().center_caret(false);
         st.fif_dock.pending_jump = None;
     });
 }

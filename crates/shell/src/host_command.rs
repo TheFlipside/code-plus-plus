@@ -25,6 +25,8 @@ use codepp_core::{Encoding, Ending};
 use codepp_plugin_host::idm::*;
 use codepp_plugin_host::PluginMessageProc;
 
+pub use codepp_editor::folding::FoldTarget;
+
 use crate::{CloseMultiKind, Shell, TabColor, TabCommand};
 
 /// A command of the editor's own, as a plugin names it by one of
@@ -100,6 +102,14 @@ pub enum HostCommand {
     ClearTokenStyle(Option<usize>),
     /// Flip one of the View menu's toggles.
     ToggleView(ViewToggle),
+    /// View → Fold All, Fold Current Level and Fold Level, or the same with
+    /// Unfold.
+    Fold {
+        /// What is folded.
+        target: FoldTarget,
+        /// Fold it, not unfold it.
+        contract: bool,
+    },
     /// View → Zoom In.
     ZoomIn,
     /// View → Zoom Out.
@@ -288,6 +298,22 @@ const LANGUAGE_COMMANDS: &[(i32, LangType)] = &[
     (IDM_LANG_STTXT, lang::L_STTXT),
 ];
 
+/// View → a folding command.
+fn fold_command(id: i32) -> Option<HostCommand> {
+    // The level whose id is `id`, where the first one's is `first`.
+    let level = |first: i32| u8::try_from(id - first + 1).ok().map(FoldTarget::Level);
+    let (target, contract) = match id {
+        IDM_VIEW_FOLDALL => (FoldTarget::All, true),
+        IDM_VIEW_UNFOLDALL => (FoldTarget::All, false),
+        IDM_VIEW_FOLD_CURRENT => (FoldTarget::Current, true),
+        IDM_VIEW_UNFOLD_CURRENT => (FoldTarget::Current, false),
+        IDM_VIEW_FOLD_1..=IDM_VIEW_FOLD_8 => (level(IDM_VIEW_FOLD_1)?, true),
+        IDM_VIEW_UNFOLD_1..=IDM_VIEW_UNFOLD_8 => (level(IDM_VIEW_UNFOLD_1)?, false),
+        _ => return None,
+    };
+    Some(HostCommand::Fold { target, contract })
+}
+
 /// Search → Style One Token for one style.
 fn one_token_style(id: i32) -> Option<HostCommand> {
     let nth = usize::try_from(id - IDM_SEARCH_MARKONEEXT1).ok()?;
@@ -424,7 +450,7 @@ pub fn host_command(id: i32) -> Option<HostCommand> {
         IDM_FORUM => H::Community,
         IDM_UPDATE_NPP => H::Update,
 
-        _ => return ranged_command(id),
+        _ => return fold_command(id).or_else(|| ranged_command(id)),
     })
 }
 
@@ -621,6 +647,7 @@ mod tests {
     fn each_id_is_the_command_notepad_plus_plus_gives_it() {
         use HostCommand as H;
         use TabCommand as T;
+        let fold = |target, contract| H::Fold { target, contract };
         for (id, command) in [
             (41_001, H::New),
             (41_002, H::Open),
@@ -687,6 +714,14 @@ mod tests {
             (43_032, H::ClearTokenStyle(None)),
             (43_062, H::StyleOneToken(0)),
             (43_066, H::StyleOneToken(4)),
+            (44_010, fold(FoldTarget::All, true)),
+            (44_029, fold(FoldTarget::All, false)),
+            (44_030, fold(FoldTarget::Current, true)),
+            (44_031, fold(FoldTarget::Current, false)),
+            (44_051, fold(FoldTarget::Level(1), true)),
+            (44_058, fold(FoldTarget::Level(8), true)),
+            (44_061, fold(FoldTarget::Level(1), false)),
+            (44_068, fold(FoldTarget::Level(8), false)),
             (44_019, H::ToggleView(ViewToggle::AllCharacters)),
             (44_020, H::ToggleView(ViewToggle::IndentGuides)),
             (44_022, H::ToggleView(ViewToggle::WordWrap)),

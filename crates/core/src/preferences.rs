@@ -9,9 +9,10 @@
 //! the schema can never lock the user out of the app.
 //!
 //! **Scope note.** Only the sections that back live UI are
-//! populated: [`EditingConfig`], [`EdgeConfig`],
-//! [`RecentFilesHistoryConfig`], [`HighlightingConfig`],
-//! [`SecurityConfig`], [`MiscConfig`] and [`DarkModeConfig`].
+//! populated: [`EditingConfig`], [`MarginsConfig`],
+//! [`EdgeConfig`], [`RecentFilesHistoryConfig`],
+//! [`HighlightingConfig`], [`SecurityConfig`], [`MiscConfig`] and
+//! [`DarkModeConfig`].
 //! Other Preferences panes land one by one and each adds a new
 //! field with a `#[serde(default)]` attribute so downgrading a
 //! config from a future version keeps working.
@@ -37,6 +38,9 @@
 //!     <disable-advanced-scrolling>false</disable-advanced-scrolling>
 //!     <disable-selection-drag>false</disable-selection-drag>
 //!   </editing>
+//!   <margins>
+//!     <fold-margin-style>box-tree</fold-margin-style>
+//!   </margins>
 //!   <edge>
 //!     <columns>80 100</columns>
 //!     <background-mode>false</background-mode>
@@ -90,6 +94,11 @@ pub struct Preferences {
     /// existed gets the default: follow the system.
     #[serde(rename = "dark-mode", default)]
     pub dark_mode: DarkModeConfig,
+    /// The margins' half of the Preferences → Margins/Border/Edge panel. A
+    /// `config.xml` written before it existed gets the default: folds as a
+    /// tree of boxes.
+    #[serde(default)]
+    pub margins: MarginsConfig,
     /// Preferences → Margins/Border/Edge panel. A `config.xml` written
     /// before it existed gets the default: no vertical edge.
     #[serde(default)]
@@ -142,8 +151,9 @@ pub struct EditingConfig {
     /// the gap with spaces.
     #[serde(rename = "virtual-space", deserialize_with = "off_unless_true")]
     pub virtual_space: bool,
-    /// Let the commands that fold and unfold the current level undo each
-    /// other. Kept, but without effect until Code++ has those commands.
+    /// Have View → Fold Current Level and Unfold Current Level each do
+    /// whichever of the two the level needs, so that one key folds it and
+    /// unfolds it again.
     #[serde(
         rename = "toggleable-fold-commands",
         deserialize_with = "off_unless_true"
@@ -228,10 +238,9 @@ pub const EDITING_CHECKS: [EditingCheck; EDITING_CHECK_COUNT] = {
             &mut c.smooth_font
         }),
         check("Enable virtual space", ALL, |c| &mut c.virtual_space),
-        // There are no such commands yet.
         check(
             "Make current level folding/unfolding commands toggleable",
-            &[],
+            ALL,
             |c| &mut c.toggleable_fold_commands,
         ),
         check(
@@ -749,6 +758,69 @@ impl HighlightingConfig {
         let (tags, smart) = (self.tags.enabled, self.smart.enabled);
         let own = smart && !self.smart.find_settings;
         [true, true, true, tags, tags, true, smart, own, own, smart]
+    }
+}
+
+/// The Preferences → Margins/Border/Edge panel's settings of the margins
+/// beside the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarginsConfig {
+    /// What the fold margin draws beside a part of the text that can be
+    /// hidden.
+    #[serde(rename = "fold-margin-style")]
+    pub fold_style: FoldMarginStyle,
+}
+
+/// How the fold margin marks where a part of the text that can be hidden
+/// starts and ends, as [`FOLD_MARGIN_CHOICES`] offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FoldMarginStyle {
+    /// A minus where it starts, a plus while it is hidden.
+    Simple,
+    /// A triangle pointing down, or right while it is hidden.
+    Arrow,
+    /// As [`Self::BoxTree`], with circles and rounded corners.
+    CircleTree,
+    /// There is no fold margin. The commands in the View menu still fold.
+    None,
+    /// A box with the minus or plus, and a line down to where it ends. Also
+    /// what a value no choice has reads as.
+    #[default]
+    #[serde(other)]
+    BoxTree,
+}
+
+/// The caption of the panel's frame at its left.
+pub const FOLD_MARGIN_FRAME_TITLE: &str = "Fold Margin Style";
+
+/// The panel's radio buttons, top-down, with the style each stands for:
+/// Notepad++'s, in its order.
+pub const FOLD_MARGIN_CHOICES: [(&str, FoldMarginStyle); 5] = [
+    ("Simple", FoldMarginStyle::Simple),
+    ("Arrow", FoldMarginStyle::Arrow),
+    ("Circle tree", FoldMarginStyle::CircleTree),
+    ("Box tree", FoldMarginStyle::BoxTree),
+    ("None", FoldMarginStyle::None),
+];
+
+impl MarginsConfig {
+    /// The row of [`FOLD_MARGIN_CHOICES`] that stands for these settings.
+    #[must_use]
+    pub fn fold_style_row(self) -> usize {
+        FOLD_MARGIN_CHOICES
+            .iter()
+            .position(|&(_, choice)| choice == self.fold_style)
+            .unwrap_or(0)
+    }
+
+    /// Take the choice of row `row` of [`FOLD_MARGIN_CHOICES`]. A row the
+    /// table does not have changes nothing.
+    pub fn set_fold_style_row(&mut self, row: usize) {
+        if let Some(&(_, choice)) = FOLD_MARGIN_CHOICES.get(row) {
+            self.fold_style = choice;
+        }
     }
 }
 
@@ -1744,6 +1816,62 @@ mod tests {
         }
     }
 
+    /// The fold margin is a box tree by default, also with a `config.xml` from
+    /// before the setting existed or with a value no choice has; each radio
+    /// button stands for its choice; and each choice round-trips.
+    #[test]
+    fn the_fold_margin_style_is_kept_in_config_xml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.xml");
+        let load = |inside: &str| {
+            let xml = format!("<?xml version=\"1.0\"?><preferences>{inside}</preferences>");
+            std::fs::write(&path, xml).expect("write");
+            Preferences::load(&path).expect("load")
+        };
+        // A file from before the setting, an empty element, and one that was
+        // edited into nonsense, which costs no other setting.
+        for inside in [
+            "<edge><columns>72</columns></edge>",
+            "<margins/><edge><columns>72</columns></edge>",
+            "<margins><fold-margin-style>stars</fold-margin-style></margins>\
+             <edge><columns>72</columns></edge>",
+        ] {
+            let read = load(inside);
+            assert_eq!(
+                read.margins.fold_style,
+                FoldMarginStyle::BoxTree,
+                "{inside}"
+            );
+            assert_eq!(read.edge.columns, [72], "{inside}");
+        }
+        for (row, (label, word)) in [
+            ("Simple", "simple"),
+            ("Arrow", "arrow"),
+            ("Circle tree", "circle-tree"),
+            ("Box tree", "box-tree"),
+            ("None", "none"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(FOLD_MARGIN_CHOICES[row].0, label);
+            let mut p = Preferences::default();
+            p.margins.set_fold_style_row(row);
+            p.margins.set_fold_style_row(FOLD_MARGIN_CHOICES.len());
+            assert_eq!(p.margins.fold_style_row(), row);
+            p.save(&path).expect("save");
+            let xml = std::fs::read_to_string(&path).expect("read");
+            let element = format!("<fold-margin-style>{word}</fold-margin-style>");
+            assert!(xml.contains(&element), "{xml}");
+            assert_eq!(Preferences::load(&path).expect("load"), p);
+        }
+        assert_eq!(
+            Preferences::default().margins.fold_style_row(),
+            3,
+            "the default is Box tree"
+        );
+    }
+
     /// Wrapped lines are aligned by default, also with a `config.xml` from
     /// before the setting existed or with a value no choice has; each radio
     /// button stands for its choice; and each choice round-trips.
@@ -2014,6 +2142,9 @@ mod tests {
                 caret_blink_ms: 0,
                 line_wrap: LineWrap::Indent,
                 ..EditingConfig::default()
+            },
+            margins: MarginsConfig {
+                fold_style: FoldMarginStyle::Arrow,
             },
             edge: EdgeConfig {
                 columns: vec![72, 80],

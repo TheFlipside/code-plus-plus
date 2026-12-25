@@ -259,6 +259,7 @@ pub(crate) fn carry_out(command: &HostCommand) {
             }
         }
         H::FocusOtherView => crate::panes::focus_other_view(),
+        H::Fold { target, contract } => menu::fold(*target, *contract),
         H::Tab(command) => tab_command(*command),
         // This backend has no such command, or a greyed menu item for it.
         H::LoadSession

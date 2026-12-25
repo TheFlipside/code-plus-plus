@@ -507,8 +507,7 @@ pub(crate) fn show_goto() {
         return;
     };
     with_state(|st| {
-        st.editor()
-            .send(codepp_scintilla_sys::SCI_GOTOLINE, zero_based, 0);
+        st.editor().go_to_line(zero_based);
     });
 }
 

@@ -9,7 +9,8 @@
 //! (`codepp_core::preferences::EditingConfig`), which holds the "Current
 //! Line Indicator", the "Caret Settings", the "Line Wrap" and nine
 //! checkboxes;
-//! **Margins/Border/Edge**, which holds the
+//! **Margins/Border/Edge**, which holds the "Fold Margin Style"
+//! (`codepp_core::preferences::MarginsConfig`) and the
 //! "Vertical Edge Settings" (`codepp_core::preferences::EdgeConfig`): the
 //! columns the editor marks with a line, and "Background mode", which
 //! colours the text past a single column instead; **Recent Files
@@ -70,16 +71,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
-    HighlightingFrame, Platform, Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES,
-    APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE,
-    CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL,
-    CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES,
-    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
-    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
-    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, EDITING_CHECKS, EDITING_CHECK_COUNT,
-    FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT,
-    LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS,
-    MAX_ENTRIES_LIMIT, MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
+    HighlightingFrame, MarginsConfig, Platform, Preferences, RecentFileDisplayMode,
+    APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
+    AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS,
+    CARET_BLINK_SLOW_LABEL, CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL,
+    CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL,
+    CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB,
+    EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, EDITING_CHECKS,
+    EDITING_CHECK_COUNT, FASTEST_CARET_BLINK_MS, FOLD_MARGIN_CHOICES, FOLD_MARGIN_FRAME_TITLE,
+    HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES,
+    LINE_WRAP_FRAME_TITLE, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
 };
 
 use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
@@ -124,6 +126,10 @@ const IDC_PREFS_CURRENT_LINE_LAST: u16 =
 const IDC_PREFS_LINE_WRAP_FIRST: u16 = 960;
 const IDC_PREFS_LINE_WRAP_LAST: u16 =
     IDC_PREFS_LINE_WRAP_FIRST + LINE_WRAP_CHOICES.len() as u16 - 1;
+/// The "Fold Margin Style" radio buttons, in [`FOLD_MARGIN_CHOICES`]' order.
+const IDC_PREFS_FOLD_STYLE_FIRST: u16 = 980;
+const IDC_PREFS_FOLD_STYLE_LAST: u16 =
+    IDC_PREFS_FOLD_STYLE_FIRST + FOLD_MARGIN_CHOICES.len() as u16 - 1;
 /// The Editing 1 page's checkboxes, in [`EDITING_CHECKS`]' order.
 const IDC_PREFS_EDITING_CHECK_FIRST: u16 = 970;
 const IDC_PREFS_EDITING_CHECK_LAST: u16 =
@@ -562,6 +568,16 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
             {
                 editing_changed(hwnd);
             }
+            IDC_PREFS_FOLD_STYLE_FIRST..=IDC_PREFS_FOLD_STYLE_LAST
+                if u32::from(notify) == BN_CLICKED =>
+            {
+                sync_state_from_controls(hwnd);
+                if let Some(state_ptr) = state_from(hwnd) {
+                    // Copied out, as in `editing_changed`.
+                    let (owner, margins) = ((*state_ptr).owner_hwnd, (*state_ptr).prefs.margins);
+                    crate::preview_margins(owner, margins);
+                }
+            }
             // Past the dialog procedure's filter as the auto-updater's is.
             IDC_PREFS_CARET_WIDTH if notify == CBN_SELCHANGE => {
                 editing_changed(hwnd);
@@ -665,23 +681,32 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
             state.prefs.edge.set_columns_text(&text);
             state.prefs.edge.background_mode = is_checked(state.hwnd_edge_background);
         }
+        if let Some(row) = checked_row(hwnd, IDC_PREFS_FOLD_STYLE_FIRST..=IDC_PREFS_FOLD_STYLE_LAST)
+        {
+            state.prefs.margins.set_fold_style_row(row);
+        }
         read_editing(hwnd, &mut state.prefs.editing);
     }
+}
+
+/// Which of the radio buttons `ids` is checked, counted from the first.
+unsafe fn checked_row(hwnd: HWND, mut ids: std::ops::RangeInclusive<u16>) -> Option<usize> {
+    ids.position(|id| unsafe {
+        GetDlgItem(Some(hwnd), i32::from(id)).is_ok_and(|radio| is_checked(radio))
+    })
 }
 
 /// Take what the Editing 1 page's controls show into `editing`. A control
 /// that is not there changes nothing.
 unsafe fn read_editing(hwnd: HWND, editing: &mut EditingConfig) {
     unsafe {
-        let checked = |mut ids: std::ops::RangeInclusive<u16>| {
-            ids.position(|id| {
-                GetDlgItem(Some(hwnd), i32::from(id)).is_ok_and(|radio| is_checked(radio))
-            })
-        };
-        if let Some(row) = checked(IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST) {
+        if let Some(row) = checked_row(
+            hwnd,
+            IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST,
+        ) {
             editing.set_current_line_row(row);
         }
-        if let Some(row) = checked(IDC_PREFS_LINE_WRAP_FIRST..=IDC_PREFS_LINE_WRAP_LAST) {
+        if let Some(row) = checked_row(hwnd, IDC_PREFS_LINE_WRAP_FIRST..=IDC_PREFS_LINE_WRAP_LAST) {
             editing.set_line_wrap_row(row);
         }
         if let Ok(slider) = GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_FRAME_WIDTH)) {
@@ -1429,7 +1454,8 @@ unsafe fn populate_controls(hwnd: HWND) {
         // the page while it is built. The field takes its first text as
         // it is created, which raises no `EN_CHANGE`.
         let edge = state.prefs.edge.clone();
-        state.pages[1] = build_edge_page(hwnd, &edge, font, PANEL_X, PANEL_Y);
+        state.pages[1] =
+            build_margins_page(hwnd, state.prefs.margins, &edge, font, PANEL_X, PANEL_Y);
         state.hwnd_edge_columns =
             GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_COLUMNS)).unwrap_or_default();
         state.hwnd_edge_background =
@@ -1550,10 +1576,10 @@ unsafe fn build_editing_checks(
     })
 }
 
-/// The width of the Editing 1 page's frames.
+/// The width of the Editing 1 page's frames, and of the fold margin's.
 const EDITING_FRAME_W: i32 = 225;
 
-/// A frame of the Editing 1 page, `height` tall, with `title` centred in its
+/// A frame of [`EDITING_FRAME_W`], `height` tall, with `title` centred in its
 /// top line.
 unsafe fn editing_frame(
     hwnd: HWND,
@@ -1595,7 +1621,7 @@ unsafe fn editing_frame(
     }
 }
 
-/// The radio buttons of a frame of the Editing 1 page whose corner is at
+/// The radio buttons of an [`editing_frame`] whose corner is at
 /// `(x, y)`, one below the other, the one in row `chosen` checked. Their ids
 /// count up from `first`. Whatever is created after them has to have
 /// `WS_GROUP`, which ends the group the arrow keys move in.
@@ -1878,13 +1904,42 @@ unsafe fn build_highlighting_page(
     }
 }
 
-/// The Margins/Border/Edge page: a frame captioned "Vertical Edge
-/// Settings" holding a "?" whose tooltip is [`EDGE_HELP`], the column
-/// field, and the "Background mode" checkbox, in that order down the
-/// frame. Created hidden; returns its controls for
+/// The Margins/Border/Edge page: the "Fold Margin Style" and, right of it,
+/// the vertical edge's frame. Created hidden, like every page.
+unsafe fn build_margins_page(
+    hwnd: HWND,
+    margins: MarginsConfig,
+    edge: &EdgeConfig,
+    font: HFONT,
+    x: i32,
+    y: i32,
+) -> Vec<HWND> {
+    const FRAME_H: i32 = 149;
+    unsafe {
+        let mut page = editing_frame(hwnd, FOLD_MARGIN_FRAME_TITLE, font, x, y, FRAME_H).to_vec();
+        page.extend(editing_radios(
+            hwnd,
+            FOLD_MARGIN_CHOICES.map(|(label, _)| label),
+            IDC_PREFS_FOLD_STYLE_FIRST,
+            margins.fold_style_row(),
+            (x, y),
+        ));
+        for &control in &page {
+            set_font(control, font);
+        }
+        let beside = x + EDITING_FRAME_W + 12;
+        page.extend(build_edge_frame(hwnd, edge, font, beside, y));
+        page
+    }
+}
+
+/// The vertical edge's part of that page, up to the dialog's right edge: a
+/// frame captioned "Vertical Edge Settings" holding a "?" whose tooltip is
+/// [`EDGE_HELP`], the column field, and the "Background mode" checkbox, in
+/// that order down the frame. Created hidden; returns its controls for
 /// [`PrefsState::pages`]. The field and the checkbox are found again by
 /// their ids.
-unsafe fn build_edge_page(
+unsafe fn build_edge_frame(
     hwnd: HWND,
     edge: &EdgeConfig,
     font: HFONT,
@@ -1892,11 +1947,11 @@ unsafe fn build_edge_page(
     panel_y: i32,
 ) -> Vec<HWND> {
     unsafe {
-        const FRAME_W: i32 = 420;
         const CAPTION_TEXT_H: i32 = 18;
         const HELP_SIZE: i32 = 18;
         const FIELD_Y: i32 = 50;
         const FIELD_X: i32 = 16;
+        let frame_w = PREFS_CLIENT_W - 12 - panel_x;
         let caption = format!(" {EDGE_FRAME_TITLE} ");
         let (caption_w, line_h) = text_metrics(hwnd, font, &caption);
         // `EDGE_FIELD_LINES` lines of the dialog font, plus the edit's own
@@ -1911,7 +1966,7 @@ unsafe fn build_edge_page(
             WS_CHILD | WINDOW_STYLE(SS_ETCHEDFRAME),
             panel_x,
             panel_y,
-            FRAME_W,
+            frame_w,
             frame_h,
             0,
         );
@@ -1924,7 +1979,7 @@ unsafe fn build_edge_page(
             windows::core::w!("STATIC"),
             Some(&caption),
             WS_CHILD | WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE),
-            panel_x + (FRAME_W - title_w) / 2,
+            panel_x + (frame_w - title_w) / 2,
             panel_y - CAPTION_TEXT_H / 2,
             title_w,
             CAPTION_TEXT_H,
@@ -1938,7 +1993,7 @@ unsafe fn build_edge_page(
             windows::core::w!("STATIC"),
             Some("?"),
             WS_CHILD | WS_BORDER | WINDOW_STYLE(SS_NOTIFY | SS_CENTER | SS_CENTERIMAGE),
-            panel_x + (FRAME_W - HELP_SIZE) / 2,
+            panel_x + (frame_w - HELP_SIZE) / 2,
             panel_y + 22,
             HELP_SIZE,
             HELP_SIZE,
@@ -1958,10 +2013,12 @@ unsafe fn build_edge_page(
             WS_CHILD
                 | WS_BORDER
                 | WS_TABSTOP
+                // Ends the radio buttons' group before it.
+                | WS_GROUP
                 | WINDOW_STYLE(ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN),
             panel_x + FIELD_X,
             panel_y + FIELD_Y,
-            FRAME_W - 2 * FIELD_X,
+            frame_w - 2 * FIELD_X,
             field_h,
             IDC_PREFS_EDGE_COLUMNS,
         );
@@ -1991,7 +2048,7 @@ unsafe fn build_edge_page(
             WS_CHILD,
             panel_x + FIELD_X,
             panel_y + FIELD_Y + field_h,
-            FRAME_W - 2 * FIELD_X,
+            frame_w - 2 * FIELD_X,
             2,
             IDC_PREFS_EDGE_UNDERLINE,
         );

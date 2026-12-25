@@ -79,6 +79,7 @@
     clippy::similar_names
 )]
 
+use crate::folding::FoldColours;
 use crate::EditorHandle;
 pub use codepp_core::colour::ColourScheme;
 use codepp_core::lang::{
@@ -471,6 +472,8 @@ pub struct Palette {
     pub current_line: u32,
     /// Behind what [`crate::occurrences`] marks.
     pub highlights: Highlights,
+    /// The fold margin's.
+    pub fold: FoldColours,
 }
 
 /// The backgrounds of what [`crate::occurrences`] marks. Text in the default
@@ -510,6 +513,14 @@ pub const LIGHT: Palette = Palette {
     edge: EDGE_LIGHT,
     current_line: 0x00_FA_E8_D6, // #D6E8FA pale blue
     highlights: HIGHLIGHTS_LIGHT,
+    // Notepad++'s.
+    fold: FoldColours {
+        marker_fg: 0x00_F3_F3_F3,
+        marker_bg: 0x00_80_80_80,
+        marker_active: 0x00_00_00_FF, // red
+        margin_bg: 0x00_E9_E9_E9,
+        margin_hi: 0x00_FF_FF_FF,
+    },
 };
 
 /// The dark scheme. Code++'s own choice, in the manner of VS Code's
@@ -553,6 +564,14 @@ pub const DARK: Palette = Palette {
             0x00_80_3A_5A, // #5A3A80 dark violet
             0x00_24_5E_24, // #245E24 dark green
         ],
+    },
+    // Grey on the line numbers' background.
+    fold: FoldColours {
+        marker_fg: 0x00_26_25_25,
+        marker_bg: 0x00_85_85_85,
+        marker_active: 0x00_47_47_F4, // #F44747
+        margin_bg: 0x00_26_25_25,
+        margin_hi: 0x00_2D_2D_2D,
     },
 };
 
@@ -769,7 +788,7 @@ pub fn apply_line_wrap(editor: &EditorHandle, editing: codepp_core::preferences:
 /// Margin index for line numbers. Scintilla exposes 5 margins;
 /// margin 0 is the conventional line-number slot, with margin 1
 /// reserved for symbols/bookmarks and margin 2 for fold markers
-/// when those land in a later phase.
+/// ([`crate::folding::FOLD_MARGIN`]).
 const LINE_NUMBER_MARGIN: u32 = 0;
 /// Initialise `STYLE_DEFAULT` then reset every other style to it. This is
 /// Scintilla's idiomatic "blank slate before lexer-specific styling"
@@ -9148,6 +9167,30 @@ pub fn extra_fold_properties(lang: LangType) -> &'static [(&'static str, &'stati
         // Fold triple-quoted string literals per N++'s
         // `setPythonLexer`.
         &[("fold.quotes.python", "1")]
+    } else if lang == L_XML || lang == L_HTML || lang == L_PHP || lang == L_ASP || lang == L_JSP {
+        // Lexilla folds markup only where it is told to.
+        &[("fold.html", "1"), ("fold.hypertext.comment", "1")]
+    } else if lang == L_PASCAL || lang == L_AU3 || lang == L_VERILOG {
+        &[("fold.preprocessor", "1")]
+    } else if lang == L_ASM {
+        &[
+            ("fold.asm.syntax.based", "1"),
+            ("fold.asm.comment.multiline", "1"),
+            ("fold.asm.comment.explicit", "1"),
+        ]
+    } else if lang == L_BAANC {
+        &[
+            ("fold.preprocessor", "1"),
+            ("fold.baan.syntax.based", "1"),
+            ("fold.baan.keywords.based", "1"),
+            ("fold.baan.sections", "1"),
+            ("fold.baan.inner.level", "1"),
+        ]
+    } else if lang == L_RAKU {
+        &[
+            ("fold.raku.comment.multiline", "1"),
+            ("fold.raku.comment.pod", "1"),
+        ]
     } else if lang == L_JSON || lang == L_JSON5 {
         // Note: name of this helper is a historical
         // misnomer — it emits arbitrary Lexilla properties
@@ -9405,7 +9448,15 @@ pub fn lang_theme(lang: LangType) -> Option<&'static LangTheme> {
 /// Callers handling User Defined Languages must route those to their
 /// own container-lexer path *before* calling this; a UDL id has no
 /// Lexilla lexer and would land in the plain-text fallback.
+///
+/// Ends by showing or hiding the fold margin ([`crate::folding::refresh`]).
 pub fn apply_lang_theme(editor: &EditorHandle, lang: LangType, palette: &Palette) {
+    give_language(editor, lang, palette);
+    crate::folding::refresh(editor);
+}
+
+/// [`apply_lang_theme`], but for the fold margin.
+fn give_language(editor: &EditorHandle, lang: LangType, palette: &Palette) {
     // A plugin's lexer, numbered from `L_EXTERNAL`.
     if crate::external::apply(editor, lang, palette) {
         return;
@@ -31960,6 +32011,7 @@ mod palette_tests {
                 edge: super::EDGE_LIGHT,
                 current_line: 0x00_FA_E8_D6,
                 highlights: super::HIGHLIGHTS_LIGHT,
+                fold: LIGHT.fold,
             }
         );
         // The values themselves, so moving a constant fails here too.

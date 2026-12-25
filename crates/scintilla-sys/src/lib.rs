@@ -919,13 +919,40 @@ pub const SC_FOLDLEVELHEADERFLAG: isize = 0x2000;
 /// headed by `line`.
 pub const SCI_FOLDLINE: u32 = 2237;
 
+/// The bits of a fold level that count how deep it is.
+pub const SC_FOLDLEVELNUMBERMASK: isize = 0x0FFF;
+
+/// The bit of a fold level that marks a blank line.
+pub const SC_FOLDLEVELWHITEFLAG: isize = 0x1000;
+
+/// `SCI_GETFOLDPARENT(line)` — the header of the innermost fold `line` is
+/// in, or -1.
+pub const SCI_GETFOLDPARENT: u32 = 2225;
+
+/// `SCI_GETFOLDEXPANDED(line)` — whether the fold headed by `line` is
+/// expanded in the view.
+pub const SCI_GETFOLDEXPANDED: u32 = 2230;
+
+/// `SCI_FOLDALL(action)` — contract or expand every fold.
+pub const SCI_FOLDALL: u32 = 2662;
+
 /// The `action` for [`SCI_FOLDLINE`] that contracts the fold.
 pub const SC_FOLDACTION_CONTRACT: usize = 0;
+
+/// The `action` for [`SCI_FOLDLINE`] that expands the fold.
+pub const SC_FOLDACTION_EXPAND: usize = 1;
+
+/// Added to [`SC_FOLDACTION_CONTRACT`] for [`SCI_FOLDALL`]: the folds inside
+/// others too.
+pub const SC_FOLDACTION_CONTRACT_EVERY_LEVEL: usize = 4;
 
 /// `SCI_CONTRACTEDFOLDNEXT(lineStart)` — the first fold header line at or
 /// after `lineStart` whose fold is contracted, or -1 if there is none. Walks
 /// the view's contraction state rather than every line.
 pub const SCI_CONTRACTEDFOLDNEXT: u32 = 2618;
+/// `SCI_SETFOLDEXPANDED(line, expanded)` — mark the fold that starts in
+/// `line` as expanded or contracted, without showing or hiding a line.
+pub const SCI_SETFOLDEXPANDED: u32 = 2229;
 
 /// `SCI_POSITIONFROMPOINTCLOSE(x, y)` — return the closest byte
 /// position to the given client-coord point, or `-1` if the
@@ -1041,6 +1068,10 @@ pub const SCI_GETSCROLLWIDTHTRACKING: u32 = 2517;
 /// Width in pixels of margin `n` (`wparam`), summed across all left
 /// margins to derive the text-area width for the `xOffset` clamp above.
 pub const SCI_GETMARGINWIDTHN: u32 = 2243;
+/// The markers a margin shows, as a mask. Read in tests.
+pub const SCI_GETMARGINMASKN: u32 = 2245;
+/// The shape a marker has. Read in tests.
+pub const SCI_MARKERSYMBOLDEFINED: u32 = 2529;
 /// `SCI_GETMARGINS` — how many margins the view has.
 pub const SCI_GETMARGINS: u32 = 2253;
 
@@ -1734,10 +1765,16 @@ pub const SC_MARKNUM_FOLDER: u32 = 30;
 /// `SC_MARK_BOXMINUS`.
 pub const SC_MARKNUM_FOLDEROPEN: u32 = 31;
 
-// Fold-marker shape constants (subset — used by the fold-margin
-// wiring; the full set includes ARROW / CIRCLEPLUS / DOTDOTDOT
-// etc. per `vendor/scintilla/include/Scintilla.h:132-150`). The
-// BOX family is what N++ ships by default.
+// Fold-marker shapes, one family for each style in Preferences →
+// Margins/Border/Edge (`codepp_editor::folding`).
+/// A triangle pointing right.
+pub const SC_MARK_ARROW: u32 = 2;
+/// A triangle pointing down.
+pub const SC_MARK_ARROWDOWN: u32 = 6;
+/// A minus sign.
+pub const SC_MARK_MINUS: u32 = 7;
+/// A plus sign.
+pub const SC_MARK_PLUS: u32 = 8;
 /// Vertical line — the `│` continuation stroke between fold
 /// header and tail. Paired with `SC_MARKNUM_FOLDERSUB`.
 pub const SC_MARK_VLINE: u32 = 9;
@@ -1760,23 +1797,28 @@ pub const SC_MARK_BOXMINUS: u32 = 14;
 /// Same as `SC_MARK_BOXMINUS` but with a continuation line — the
 /// mid-region expanded-fold header. Paired with `SC_MARKNUM_FOLDEROPENMID`.
 pub const SC_MARK_BOXMINUSCONNECTED: u32 = 15;
+/// [`SC_MARK_LCORNER`], rounded.
+pub const SC_MARK_LCORNERCURVE: u32 = 16;
+/// [`SC_MARK_TCORNER`], rounded.
+pub const SC_MARK_TCORNERCURVE: u32 = 17;
+/// [`SC_MARK_BOXPLUS`] as a circle, and so the three below.
+pub const SC_MARK_CIRCLEPLUS: u32 = 18;
+pub const SC_MARK_CIRCLEPLUSCONNECTED: u32 = 19;
+pub const SC_MARK_CIRCLEMINUS: u32 = 20;
+pub const SC_MARK_CIRCLEMINUSCONNECTED: u32 = 21;
 
 /// Toggle a single line's fold state (`wparam` = line number).
-/// Only needed if `SC_AUTOMATICFOLD_CLICK` is not enabled and the
-/// host handles `SCN_MARGINCLICK` manually — Code++ uses automatic
-/// fold today so this is exported for a future Shift/Ctrl-click
-/// extension (fold-all-children semantics N++ layers on top).
+/// Unused: `SC_AUTOMATICFOLD_CLICK` has Scintilla toggle folds itself.
 pub const SCI_TOGGLEFOLD: u32 = 2231;
 /// Enable Scintilla's built-in fold-margin behaviour. `wparam` is
-/// a bitmask of `SC_AUTOMATICFOLD_*` flags. Avoids writing a manual
-/// `SCN_MARGINCLICK` handler; Shift/Ctrl-click semantics require
-/// the manual path.
+/// a bitmask of `SC_AUTOMATICFOLD_*` flags.
 pub const SCI_SETAUTOMATICFOLD: u32 = 2663;
 /// `SC_AUTOMATICFOLD_SHOW = 1` — automatically show markers when a
 /// fold header line is encountered by the lexer.
 pub const SC_AUTOMATICFOLD_SHOW: u32 = 1;
 /// `SC_AUTOMATICFOLD_CLICK = 2` — turn a click in the fold margin
-/// into a toggle without host involvement.
+/// into a toggle without host involvement: with Shift the folds inside
+/// are expanded too, with Ctrl toggled too, and with both every fold is.
 pub const SC_AUTOMATICFOLD_CLICK: u32 = 2;
 /// `SC_AUTOMATICFOLD_CHANGE = 4` — auto-expand collapsed folds when
 /// an edit lands inside them.
@@ -1792,9 +1834,8 @@ pub const SCI_SETFOLDFLAGS: u32 = 2233;
 pub const SC_FOLDFLAG_LINEAFTER_CONTRACTED: u32 = 0x10;
 
 /// Fired when the user clicks in a margin whose
-/// `SCI_SETMARGINSENSITIVEN` is enabled. Used when the host
-/// implements manual fold-toggle (Shift/Ctrl-click extensions) —
-/// vanilla click-to-toggle is covered by `SC_AUTOMATICFOLD_CLICK`.
+/// `SCI_SETMARGINSENSITIVEN` is enabled, but for the fold margin while
+/// `SC_AUTOMATICFOLD_CLICK` is on.
 pub const SCN_MARGINCLICK: u32 = 2010;
 
 // LexCPP style indices used by the Phase 4 m1 default theme. The
@@ -10592,6 +10633,74 @@ mod tests {
         }
     }
 
+    /// What the fold margin and the fold commands use.
+    #[test]
+    fn the_fold_constants_match_the_vendored_header() {
+        let small = |value: usize| i64::try_from(value).expect("a small value");
+        for (name, value) in [
+            ("SC_FOLDLEVELNUMBERMASK", SC_FOLDLEVELNUMBERMASK as i64),
+            ("SC_FOLDLEVELWHITEFLAG", SC_FOLDLEVELWHITEFLAG as i64),
+            ("SCI_GETFOLDPARENT", i64::from(SCI_GETFOLDPARENT)),
+            ("SCI_GETFOLDEXPANDED", i64::from(SCI_GETFOLDEXPANDED)),
+            ("SCI_FOLDALL", i64::from(SCI_FOLDALL)),
+            ("SCI_GETMARGINMASKN", i64::from(SCI_GETMARGINMASKN)),
+            (
+                "SCI_MARKERSYMBOLDEFINED",
+                i64::from(SCI_MARKERSYMBOLDEFINED),
+            ),
+            ("SC_FOLDACTION_EXPAND", small(SC_FOLDACTION_EXPAND)),
+            (
+                "SC_FOLDACTION_CONTRACT_EVERY_LEVEL",
+                small(SC_FOLDACTION_CONTRACT_EVERY_LEVEL),
+            ),
+            ("SC_MARK_ARROW", i64::from(SC_MARK_ARROW)),
+            ("SC_MARK_EMPTY", i64::from(SC_MARK_EMPTY)),
+            ("SC_MARK_ARROWDOWN", i64::from(SC_MARK_ARROWDOWN)),
+            ("SC_MARK_MINUS", i64::from(SC_MARK_MINUS)),
+            ("SC_MARK_PLUS", i64::from(SC_MARK_PLUS)),
+            ("SC_MARK_VLINE", i64::from(SC_MARK_VLINE)),
+            ("SC_MARK_LCORNER", i64::from(SC_MARK_LCORNER)),
+            ("SC_MARK_TCORNER", i64::from(SC_MARK_TCORNER)),
+            ("SC_MARK_BOXPLUS", i64::from(SC_MARK_BOXPLUS)),
+            (
+                "SC_MARK_BOXPLUSCONNECTED",
+                i64::from(SC_MARK_BOXPLUSCONNECTED),
+            ),
+            ("SC_MARK_BOXMINUS", i64::from(SC_MARK_BOXMINUS)),
+            (
+                "SC_MARK_BOXMINUSCONNECTED",
+                i64::from(SC_MARK_BOXMINUSCONNECTED),
+            ),
+            ("SC_MARK_LCORNERCURVE", i64::from(SC_MARK_LCORNERCURVE)),
+            ("SC_MARK_TCORNERCURVE", i64::from(SC_MARK_TCORNERCURVE)),
+            ("SC_MARK_CIRCLEPLUS", i64::from(SC_MARK_CIRCLEPLUS)),
+            (
+                "SC_MARK_CIRCLEPLUSCONNECTED",
+                i64::from(SC_MARK_CIRCLEPLUSCONNECTED),
+            ),
+            ("SC_MARK_CIRCLEMINUS", i64::from(SC_MARK_CIRCLEMINUS)),
+            (
+                "SC_MARK_CIRCLEMINUSCONNECTED",
+                i64::from(SC_MARK_CIRCLEMINUSCONNECTED),
+            ),
+            ("SC_MARKNUM_FOLDEREND", i64::from(SC_MARKNUM_FOLDEREND)),
+            (
+                "SC_MARKNUM_FOLDEROPENMID",
+                i64::from(SC_MARKNUM_FOLDEROPENMID),
+            ),
+            (
+                "SC_MARKNUM_FOLDERMIDTAIL",
+                i64::from(SC_MARKNUM_FOLDERMIDTAIL),
+            ),
+            ("SC_MARKNUM_FOLDERTAIL", i64::from(SC_MARKNUM_FOLDERTAIL)),
+            ("SC_MARKNUM_FOLDERSUB", i64::from(SC_MARKNUM_FOLDERSUB)),
+            ("SC_MARKNUM_FOLDER", i64::from(SC_MARKNUM_FOLDER)),
+            ("SC_MARKNUM_FOLDEROPEN", i64::from(SC_MARKNUM_FOLDEROPEN)),
+        ] {
+            assert_eq!(defined(name), value, "{name}");
+        }
+    }
+
     /// The messages the plugin harness makes a multiple or rectangular
     /// selection with carry the numbers the vendored header gives them.
     #[test]
@@ -10634,6 +10743,7 @@ mod tests {
                 i64::try_from(SC_FOLDACTION_CONTRACT).expect("a small value"),
             ),
             ("SCI_CONTRACTEDFOLDNEXT", i64::from(SCI_CONTRACTEDFOLDNEXT)),
+            ("SCI_SETFOLDEXPANDED", i64::from(SCI_SETFOLDEXPANDED)),
             ("SCI_DOCLINEFROMVISIBLE", i64::from(SCI_DOCLINEFROMVISIBLE)),
             ("SCI_VISIBLEFROMDOCLINE", i64::from(SCI_VISIBLEFROMDOCLINE)),
             (

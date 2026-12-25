@@ -241,6 +241,7 @@ pub fn connect() {
     build_edit_menu(&bar, &accel);
     build_search_menu(&bar, &accel);
     build_view_menu(&bar, &accel);
+    connect_unfold_keys(&window);
     build_encoding_menu(&bar);
     build_language_menu(&bar, &window);
     build_settings_menu(&bar, &window);
@@ -1640,6 +1641,36 @@ pub(crate) fn refresh_edit_menu() {
 }
 
 #[cfg(test)]
+mod unfold_key_tests {
+    use super::{unfold_key, unfold_modifiers};
+    use codepp_shell::FoldTarget::{All, Level};
+    use gtk::gdk::ModifierType as Mods;
+
+    #[test]
+    fn alt_shift_and_a_digit_unfold() {
+        assert_eq!(unfold_key(u32::from(b'0')), Some(All));
+        for level in 1..=8 {
+            assert_eq!(unfold_key(u32::from(b'0' + level)), Some(Level(level)));
+        }
+        for other in [b'9', b'/', b'a']
+            .map(u32::from)
+            .into_iter()
+            .chain([0xFF09])
+        {
+            assert_eq!(unfold_key(other), None, "{other:#x}");
+        }
+        let both = Mods::MOD1_MASK | Mods::SHIFT_MASK;
+        assert!(unfold_modifiers(both));
+        assert!(unfold_modifiers(
+            both | Mods::LOCK_MASK | Mods::MOD2_MASK | Mods::META_MASK
+        ));
+        for state in [Mods::MOD1_MASK, Mods::SHIFT_MASK, both | Mods::CONTROL_MASK] {
+            assert!(!unfold_modifiers(state), "{state:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod begin_end_select_step_tests {
     //! Exhaustive coverage of [`resolve_begin_end_step`]. Needs no GTK
     //! display, no editor widget and no `with_state`, so a regression in
@@ -1994,12 +2025,13 @@ fn build_search_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
 }
 
 /// Append an item labelled `label`, taken literally, that runs `run`.
-fn append_plain(menu: &gtk::Menu, label: &str, run: impl Fn() + 'static) {
+fn append_plain(menu: &gtk::Menu, label: &str, run: impl Fn() + 'static) -> gtk::MenuItem {
     let item = gtk::MenuItem::with_label(label);
     item.connect_activate(move |_| {
         crate::at_callback_boundary("menu:plain:activate", (), &run);
     });
     menu.append(&item);
+    item
 }
 
 /// View → Focus on Another View, to the other view and back. The key goes to
@@ -2024,6 +2056,95 @@ fn add_focus_other(menu: &gtk::Menu, accel: &gtk::AccelGroup) {
     focus_other.set_sensitive(false);
     menu.append(&focus_other);
     VIEW_INDICATORS.with(|reg| reg.borrow_mut().menu_focus_other = Some(focus_other));
+}
+
+/// Have Alt+Shift and a digit unfold, as the menu says. GTK does not tell
+/// them from Alt and the digit: to its accelerators Shift is what turns the
+/// key into another character, and so no longer part of the chord. So this
+/// goes by the character the key has without Shift, before they are asked.
+fn connect_unfold_keys(window: &gtk::Window) {
+    window.connect_key_press_event(|window, ev| {
+        crate::at_callback_boundary("menu:unfold_keys", glib::Propagation::Proceed, || {
+            let target = unfold_modifiers(ev.state()).then(|| {
+                let keymap = gtk::gdk::Keymap::for_display(&window.display())?;
+                let (keyval, ..) = keymap.translate_keyboard_state(
+                    u32::from(ev.hardware_keycode()),
+                    ev.state() - gtk::gdk::ModifierType::SHIFT_MASK,
+                    i32::from(ev.group()),
+                )?;
+                unfold_key(keyval)
+            });
+            match target.flatten() {
+                Some(target) => {
+                    fold(target, false);
+                    glib::Propagation::Stop
+                }
+                None => glib::Propagation::Proceed,
+            }
+        })
+    });
+}
+
+/// Whether Alt and Shift are held without Ctrl or Super. Alt can come with
+/// Meta too, and Caps Lock and Num Lock say nothing about the chord.
+fn unfold_modifiers(state: gtk::gdk::ModifierType) -> bool {
+    use gtk::gdk::ModifierType as Mods;
+    let wanted = Mods::MOD1_MASK | Mods::SHIFT_MASK;
+    state & (wanted | Mods::CONTROL_MASK | Mods::SUPER_MASK) == wanted
+}
+
+/// What Alt+Shift and the key with that character unfold.
+fn unfold_key(keyval: u32) -> Option<codepp_shell::FoldTarget> {
+    use codepp_editor::folding::{FoldTarget, FOLD_LEVELS};
+    match u8::try_from(keyval.checked_sub(u32::from(b'0'))?).ok()? {
+        0 => Some(FoldTarget::All),
+        level if level <= FOLD_LEVELS => Some(FoldTarget::Level(level)),
+        _ => None,
+    }
+}
+
+/// View → the folding commands, on Notepad++'s keys.
+fn add_fold_commands(menu: &gtk::Menu, accel: &gtk::AccelGroup) {
+    use codepp_editor::folding::{FoldTarget, FOLD_LEVELS};
+    use gtk::gdk::ModifierType as Mods;
+    let (ctrl, alt, shift) = (Mods::CONTROL_MASK, Mods::MOD1_MASK, Mods::SHIFT_MASK);
+    let add = |menu: &gtk::Menu, label: &str, (key, mods), (target, contract)| {
+        let item = append_plain(menu, label, move || fold(target, contract));
+        item.add_accelerator("activate", accel, key, mods, gtk::AccelFlags::VISIBLE);
+    };
+    // A digit's key has the digit's own number.
+    let digit = |n: u8| u32::from(b'0' + n);
+    menu.append(&gtk::SeparatorMenuItem::new());
+    let keys = [
+        (digit(0), alt),
+        (digit(0), alt | shift),
+        (*key::f, ctrl | alt),
+        (*key::f, ctrl | alt | shift),
+    ];
+    for ((label, target, contract), keys) in codepp_shell::FOLD_MENU.into_iter().zip(keys) {
+        add(menu, label, keys, (target, contract));
+    }
+    for (title, contract) in codepp_shell::FOLD_LEVEL_MENUS {
+        let sub = gtk::Menu::new();
+        // Its keys show in it only with the group they are in.
+        sub.set_accel_group(Some(accel));
+        let mods = if contract { alt } else { alt | shift };
+        for level in 1..=FOLD_LEVELS {
+            let command = (FoldTarget::Level(level), contract);
+            add(&sub, &level.to_string(), (digit(level), mods), command);
+        }
+        let parent = gtk::MenuItem::with_label(title);
+        parent.set_submenu(Some(&sub));
+        menu.append(&parent);
+    }
+}
+
+/// Fold `target` in the view in front, or unfold it. On a copy of the handle,
+/// with no borrow held: the view notifies as it folds.
+pub(crate) fn fold(target: codepp_shell::FoldTarget, contract: bool) {
+    if let Some(editor) = with_state(|st| st.editor()) {
+        editor.fold(target, contract);
+    }
 }
 
 fn build_view_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
@@ -2122,6 +2243,7 @@ fn build_view_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
     crate::docmap::register_menu_check(docmap);
 
     add_focus_other(&menu, accel);
+    add_fold_commands(&menu, accel);
 
     // Recovery action: reset the window to its default size, centred and
     // un-maximized. A plain action item (not a toggle) for when the

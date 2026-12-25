@@ -186,6 +186,22 @@ pub const IDM_SEARCH_MARKONEEXT5: i32 = IDM_SEARCH + 66;
 pub const IDM_VIEW: i32 = IDM + 4000;
 /// View → Word wrap, a toggle.
 pub const IDM_VIEW_WRAP: i32 = IDM_VIEW + 22;
+/// View → Fold All.
+pub const IDM_VIEW_FOLDALL: i32 = IDM_VIEW + 10;
+/// View → Unfold All.
+pub const IDM_VIEW_UNFOLDALL: i32 = IDM_VIEW + 29;
+/// View → Fold Current Level.
+pub const IDM_VIEW_FOLD_CURRENT: i32 = IDM_VIEW + 30;
+/// View → Unfold Current Level.
+pub const IDM_VIEW_UNFOLD_CURRENT: i32 = IDM_VIEW + 31;
+/// View → Fold Level, the first of eight. The other levels' follow.
+pub const IDM_VIEW_FOLD_1: i32 = IDM_VIEW + 51;
+/// The last level's.
+pub const IDM_VIEW_FOLD_8: i32 = IDM_VIEW + 58;
+/// View → Unfold Level, the first of eight. The other levels' follow.
+pub const IDM_VIEW_UNFOLD_1: i32 = IDM_VIEW + 61;
+/// The last level's.
+pub const IDM_VIEW_UNFOLD_8: i32 = IDM_VIEW + 68;
 /// View → Zoom → Zoom In.
 pub const IDM_VIEW_ZOOMIN: i32 = IDM_VIEW + 23;
 /// View → Zoom → Zoom Out.
@@ -617,6 +633,14 @@ mod tests {
         ("IDM_SEARCH_MARKONEEXT5", IDM_SEARCH_MARKONEEXT5, 43_066),
         ("IDM_VIEW", IDM_VIEW, 44_000),
         ("IDM_VIEW_WRAP", IDM_VIEW_WRAP, 44_022),
+        ("IDM_VIEW_FOLDALL", IDM_VIEW_FOLDALL, 44_010),
+        ("IDM_VIEW_UNFOLDALL", IDM_VIEW_UNFOLDALL, 44_029),
+        ("IDM_VIEW_FOLD_CURRENT", IDM_VIEW_FOLD_CURRENT, 44_030),
+        ("IDM_VIEW_UNFOLD_CURRENT", IDM_VIEW_UNFOLD_CURRENT, 44_031),
+        ("IDM_VIEW_FOLD_1", IDM_VIEW_FOLD_1, 44_051),
+        ("IDM_VIEW_FOLD_8", IDM_VIEW_FOLD_8, 44_058),
+        ("IDM_VIEW_UNFOLD_1", IDM_VIEW_UNFOLD_1, 44_061),
+        ("IDM_VIEW_UNFOLD_8", IDM_VIEW_UNFOLD_8, 44_068),
         ("IDM_VIEW_ZOOMIN", IDM_VIEW_ZOOMIN, 44_023),
         ("IDM_VIEW_ZOOMOUT", IDM_VIEW_ZOOMOUT, 44_024),
         ("IDM_VIEW_ZOOMRESTORE", IDM_VIEW_ZOOMRESTORE, 44_033),

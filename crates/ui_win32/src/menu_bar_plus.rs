@@ -174,6 +174,17 @@ fn dpi_functions() -> Option<(GetDpiForWindowFn, SystemParametersInfoForDpiFn)> 
     }
 }
 
+/// The DPI of the screen `hwnd` is on, or 96 where Windows cannot tell.
+pub(crate) fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: the function takes any handle, and answers 0 for a bad one.
+    let dpi = dpi_functions().map_or(0, |(get_dpi, _)| unsafe { get_dpi(hwnd) });
+    if dpi == 0 {
+        96
+    } else {
+        dpi
+    }
+}
+
 /// The menu font's `LOGFONTW` at `hwnd`'s DPI.
 fn menu_logfont(hwnd: HWND) -> Option<LOGFONTW> {
     let mut ncm = NONCLIENTMETRICSW {

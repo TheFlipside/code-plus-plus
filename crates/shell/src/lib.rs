@@ -106,7 +106,8 @@ pub use codepp_editor::CursorText;
 pub use editor_menu::{editor_menu, EditorMenuItem};
 pub use fif::{FifError, FifEvent, FifJobId, FifRequest, FifStats, OpenBufferOutcome};
 pub use host_command::{
-    host_command, CommandUnderWay, HostCommand, TabTarget, ViewToggle, MAX_NESTED_COMMANDS,
+    host_command, CommandUnderWay, FoldTarget, HostCommand, TabTarget, ViewToggle,
+    MAX_NESTED_COMMANDS,
 };
 pub use panes::{Pane, Twin};
 pub use tab_menu::{
@@ -342,6 +343,20 @@ pub const STYLE_TOKEN_MENU: (&str, [&str; codepp_editor::occurrences::TOKEN_STYL
 /// The title of Search → Style One Token, whose rows are
 /// [`STYLE_TOKEN_MENU`]'s. Each runs `EditorHandle::style_one_token`.
 pub const STYLE_ONE_TOKEN_TITLE: &str = "Style One Token";
+
+/// The folding commands of the View menu, in Notepad++'s words and order:
+/// what each folds, and whether it folds or unfolds it. The two submenus of
+/// [`FOLD_LEVEL_MENUS`] follow. Each runs `EditorHandle::fold`.
+pub const FOLD_MENU: [(&str, FoldTarget, bool); 4] = [
+    ("Fold All", FoldTarget::All, true),
+    ("Unfold All", FoldTarget::All, false),
+    ("Fold Current Level", FoldTarget::Current, true),
+    ("Unfold Current Level", FoldTarget::Current, false),
+];
+
+/// The submenus with a row for each level, "1" to
+/// `codepp_editor::folding::FOLD_LEVELS`, and whether they fold or unfold it.
+pub const FOLD_LEVEL_MENUS: [(&str, bool); 2] = [("Fold Level", true), ("Unfold Level", false)];
 
 /// The same for Search → Clear Style. The row for every style,
 /// [`CLEAR_STYLES_ROW`], follows these. Each runs
@@ -802,6 +817,12 @@ pub trait UiPlatform {
     /// startup, through [`Shell::apply_editor_preferences`]. Required: a
     /// no-op default would leave the setting saved and never drawn.
     fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig);
+
+    /// Draw the fold margin of both editor views as `margins` asks for
+    /// (Preferences → Margins/Border/Edge), through
+    /// `codepp_editor::folding::apply`. Called and required as
+    /// [`Self::apply_vertical_edge`] is.
+    fn apply_margins(&mut self, margins: codepp_core::preferences::MarginsConfig);
 
     /// Give both editor views what `editing` asks for (Preferences →
     /// Editing 1): the caret's line marked in the current scheme's colour,
@@ -7566,6 +7587,8 @@ impl Shell {
         self.show_kept_view(ui, idx);
         if let Some(other) = other {
             self.bind_and_fill(ui, other, idx);
+            // Its colours and its fold margin are that view's own.
+            ui.apply_lang(self.tabs[idx].lang);
             self.show_kept_view(ui, idx);
         }
         ui.use_pane(self.front_pane());
@@ -9591,6 +9614,17 @@ impl Shell {
         self.preferences.edge = edge;
     }
 
+    /// Draw the margins of `ui`'s editor as `margins` asks for, as
+    /// [`Self::preview_vertical_edge`] does the edge.
+    pub fn preview_margins<U: UiPlatform>(
+        &mut self,
+        ui: &mut U,
+        margins: codepp_core::preferences::MarginsConfig,
+    ) {
+        ui.apply_margins(margins);
+        self.preferences.margins = margins;
+    }
+
     /// Give `ui`'s editor what `editing` asks for, as
     /// [`Self::preview_vertical_edge`] does for the edge.
     pub fn preview_editing<U: UiPlatform>(
@@ -9604,12 +9638,13 @@ impl Shell {
     }
 
     /// Give `ui`'s editor what the preferences ask of it: the vertical edge,
-    /// and what is set on the Editing 1 page. A backend
+    /// the margins, and what is set on the Editing 1 page. A backend
     /// calls this at startup, after the colour scheme is recorded, for a
     /// second view as it is made, and as the Preferences dialog closes, to
     /// end its previews; [`Self::set_colour_scheme`] calls it itself.
     pub fn apply_editor_preferences<U: UiPlatform>(&self, ui: &mut U) {
         ui.apply_vertical_edge(&self.preferences.edge);
+        ui.apply_margins(self.preferences.margins);
         ui.apply_editing(self.preferences.editing, false);
     }
 
@@ -15279,6 +15314,8 @@ mod tests {
         vertical_edge_calls: Vec<codepp_core::preferences::EdgeConfig>,
         /// Each `apply_editing`, with whether it was a preview.
         editing_calls: Vec<(codepp_core::preferences::EditingConfig, bool)>,
+        /// Every fold margin style given to `apply_margins`, in order.
+        fold_style_calls: Vec<codepp_core::preferences::FoldMarginStyle>,
         /// What `dark_mode_colors` writes, or `None` for a backend that
         /// does not supply its colours.
         dark_mode_colors: Option<codepp_plugin_host::NppDarkModeColors>,
@@ -15988,6 +16025,9 @@ mod tests {
         fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
             self.vertical_edge_calls.push(edge.clone());
         }
+        fn apply_margins(&mut self, margins: codepp_core::preferences::MarginsConfig) {
+            self.fold_style_calls.push(margins.fold_style);
+        }
         fn apply_editing(
             &mut self,
             editing: codepp_core::preferences::EditingConfig,
@@ -16467,6 +16507,28 @@ mod tests {
         assert!(shell.set_colour_scheme(&mut ui, ColourScheme::Light));
         assert_eq!(ui.vertical_edge_calls.len(), 5);
         assert_eq!(ui.vertical_edge_calls.last(), Some(&shown));
+    }
+
+    /// So does the fold margin's style, and a preview of it lasts through a
+    /// change of scheme.
+    #[test]
+    fn the_fold_margin_style_is_applied_and_previewed() {
+        use codepp_core::preferences::{FoldMarginStyle, MarginsConfig};
+        let mut shell = shell_with_synthetic_tabs(1, Some(0));
+        let mut ui = FakeUi::default();
+        let margins = |fold_style| MarginsConfig { fold_style };
+        shell.preferences.margins = margins(FoldMarginStyle::Arrow);
+        shell.apply_editor_preferences(&mut ui);
+        shell.preview_margins(&mut ui, margins(FoldMarginStyle::Simple));
+        assert!(shell.set_colour_scheme(&mut ui, ColourScheme::Dark));
+        assert_eq!(
+            ui.fold_style_calls,
+            [
+                FoldMarginStyle::Arrow,
+                FoldMarginStyle::Simple,
+                FoldMarginStyle::Simple
+            ]
+        );
     }
 
     /// The Editing 1 page's settings reach the editor at startup and with

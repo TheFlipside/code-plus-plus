@@ -137,6 +137,13 @@
 #define IDM_VIEW_ZOOMIN           (IDM_VIEW + 23)
 #define IDM_VIEW_ZOOMOUT          (IDM_VIEW + 24)
 #define IDM_VIEW_UNFOLDALL        (IDM_VIEW + 29)
+#define IDM_VIEW_FOLD_CURRENT     (IDM_VIEW + 30)
+#define IDM_VIEW_UNFOLD_CURRENT   (IDM_VIEW + 31)
+/* The other levels' ids lie between the first's and the eighth's. */
+#define IDM_VIEW_FOLD_1           (IDM_VIEW + 51)
+#define IDM_VIEW_FOLD_8           (IDM_VIEW + 58)
+#define IDM_VIEW_UNFOLD_1         (IDM_VIEW + 61)
+#define IDM_VIEW_UNFOLD_8         (IDM_VIEW + 68)
 #define IDM_VIEW_FULLSCREENTOGGLE (IDM_VIEW + 32)
 #define IDM_VIEW_ZOOMRESTORE      (IDM_VIEW + 33)
 #define IDM_VIEW_ALL_CHARACTERS   (IDM_VIEW + 19)

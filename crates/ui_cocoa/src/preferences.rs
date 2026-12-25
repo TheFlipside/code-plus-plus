@@ -4,9 +4,10 @@
 //! edits the same categories: **Editing 1**
 //! ([`codepp_core::preferences::EditingConfig`]), the "Current Line
 //! Indicator", the "Caret Settings" and the "Line Wrap" so far;
-//! **Margins/Border/Edge**
-//! ([`codepp_core::preferences::EdgeConfig`]), the "Vertical Edge
-//! Settings": the columns the editor marks, and "Background mode";
+//! **Margins/Border/Edge**, the "Fold Margin Style"
+//! ([`codepp_core::preferences::MarginsConfig`]) and the "Vertical Edge
+//! Settings" ([`codepp_core::preferences::EdgeConfig`]): the columns the
+//! editor marks, and "Background mode";
 //! **Recent Files History**
 //! ([`codepp_core::preferences::RecentFilesHistoryConfig`]), which shapes
 //! the File menu's recent-files region; **Highlighting**
@@ -26,7 +27,7 @@
 //!
 //! **It stays open beside the editor**, as Notepad++'s does, so a change
 //! can be tried there: a floating panel, like the Find panel. The Editing 1
-//! page's settings and the edge are shown at once; everything is stored as
+//! page's settings, the fold margin and the edge are shown at once; everything is stored as
 //! the panel closes ([`should_close`]), or as Code++ quits with it open
 //! ([`store_open`]). The categories are a list beside the page it picks
 //! ([`CategoryList`]), as on Win32 and GTK.
@@ -39,7 +40,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSBorderType, NSBox, NSButton, NSButtonType, NSColor, NSControl,
@@ -55,16 +56,17 @@ use objc2_foundation::{
 
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
-    HighlightingFrame, Platform, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
-    APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
-    AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL, CARET_BLINK_SLOW_LABEL,
-    CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES,
-    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
-    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP,
-    EDITING_CATEGORY, EDITING_CHECKS, EDITING_CHECK_COUNT, FASTEST_CARET_BLINK_MS,
-    HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES,
-    LINE_WRAP_FRAME_TITLE, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT,
-    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
+    HighlightingFrame, MarginsConfig, Platform, Preferences, RecentFileDisplayMode,
+    RecentFilesHistoryConfig, APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES,
+    AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL,
+    CARET_BLINK_SLOW_LABEL, CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL,
+    CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL,
+    CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_LINES,
+    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, EDITING_CHECKS, EDITING_CHECK_COUNT,
+    FASTEST_CARET_BLINK_MS, FOLD_MARGIN_CHOICES, FOLD_MARGIN_FRAME_TITLE, HIGHLIGHTING_CATEGORY,
+    HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE,
+    MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT, MIN_CURRENT_LINE_FRAME_WIDTH,
+    SLOWEST_CARET_BLINK_MS,
 };
 
 use crate::menu::Actions;
@@ -121,6 +123,8 @@ const BUTTON_WIDTH: f64 = 90.0;
 /// The controls the read-back needs, every page's.
 pub(crate) struct Controls {
     editing: EditingControls,
+    /// The Margins/Border/Edge page's "Fold Margin Style" radio buttons.
+    fold_style: [Retained<NSButton>; FOLD_MARGIN_CHOICES.len()],
     /// The Margins/Border/Edge page's column field.
     edge_columns: Retained<NSTextField>,
     /// The Margins/Border/Edge page's "Background mode" checkbox.
@@ -295,6 +299,9 @@ fn store(controls: &Controls, current: &Preferences) -> bool {
         .edge
         .set_columns_text(&controls.edge_columns.stringValue().to_string());
     updated.edge.background_mode = controls.edge_background.state() != 0;
+    if let Some(row) = controls.fold_style.iter().position(|r| r.state() != 0) {
+        updated.margins.set_fold_style_row(row);
+    }
     let changed = updated != *current;
     let appearance = updated.dark_mode.appearance;
     let stored = with_state(|st| {
@@ -371,8 +378,8 @@ pub(crate) fn build_dialog(
     let editing = build_editing_page(&editing_page, editing_height, prefs.editing, actions, mtm);
 
     let (edge_page, edge_height) = crate::search::tab_page(EDGE_CATEGORY, &tabs, mtm);
-    let (edge_columns, edge_background) =
-        build_edge_page(&edge_page, edge_height, &prefs.edge, actions, mtm);
+    let (fold_style, edge_columns, edge_background) =
+        build_margins_page(&edge_page, edge_height, prefs, actions, mtm);
 
     let (history_page, history_height) =
         crate::search::tab_page("Recent Files History", &tabs, mtm);
@@ -436,6 +443,7 @@ pub(crate) fn build_dialog(
         panel,
         Controls {
             editing,
+            fold_style,
             edge_columns,
             edge_background,
             history,
@@ -688,7 +696,7 @@ fn build_editing_page(
         config.current_line_row(),
         CURRENT_LINE_TAG,
         &inside,
-        actions,
+        (actions, sel!(codeppPrefsEditing:)),
         mtm,
     );
 
@@ -729,7 +737,7 @@ fn build_editing_page(
         config.line_wrap_row(),
         LINE_WRAP_TAG,
         &inside,
-        actions,
+        (actions, sel!(codeppPrefsEditing:)),
         mtm,
     );
     let checks = build_editing_checks(page, height, config, actions, mtm);
@@ -785,26 +793,26 @@ fn editing_row_y(inside: &NSView, row: usize) -> f64 {
     inside.frame().size.height - GAP - ROW * (row + 1) as f64
 }
 
-/// The radio buttons of a box of the Editing 1 page, one for each of
-/// `titles`, from the top of `inside`, the one in row `chosen` on. Their tags
-/// count up from `first_tag`.
+/// The radio buttons of a box, one for each of `titles`, from the top of
+/// `inside`, the one in row `chosen` on. Their tags count up from
+/// `first_tag`. `action`, which `Actions` implements, makes them a group.
 fn editing_radios<const N: usize>(
     titles: [&str; N],
     chosen: usize,
     first_tag: isize,
     inside: &NSView,
-    actions: &Actions,
+    (actions, action): (&Actions, Sel),
     mtm: MainThreadMarker,
 ) -> [Retained<NSButton>; N] {
     std::array::from_fn(|row| {
         let radio = radio(titles[row], GAP, editing_row_y(inside, row), mtm);
         radio.setState(isize::from(row == chosen));
         radio.setTag(first_tag + isize::try_from(row).unwrap_or(0));
-        // SAFETY: a compile-time `sel!` literal that `Actions` implements,
-        // on a target the state holds for the process's life.
+        // SAFETY: a selector that `Actions` implements, on a target the
+        // state holds for the process's life.
         unsafe {
             radio.setTarget(Some(actions));
-            radio.setAction(Some(sel!(codeppPrefsEditing:)));
+            radio.setAction(Some(action));
         }
         inside.addSubview(&radio);
         radio
@@ -1128,7 +1136,8 @@ fn titled_box(
     let frame = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
     frame.setTitle(&NSString::from_str(title));
     let cell = frame.titleCell();
-    // SAFETY: as in `build_edge_page`.
+    // SAFETY: `NSBox`'s title cell is an `NSCell`, which responds to
+    // `setAlignment:` taking an `NSTextAlignment`.
     unsafe {
         let _: () = objc2::msg_send![&*cell, setAlignment: NSTextAlignment::Center];
     }
@@ -1173,10 +1182,17 @@ pub(crate) fn highlighting_clicked(checkbox: &NSButton) {
 #[allow(clippy::cast_precision_loss)] // a small constant
 const EDGE_FIELD_HEIGHT: f64 = 16.0 * EDGE_FIELD_LINES as f64 + 8.0;
 
-/// The Margins/Border/Edge page's height: a box holding, top-down, the
-/// "?", the column field and the checkbox.
+/// The height of the "Vertical Edge Settings" box, which holds, top-down, the
+/// "?", the column field and the checkbox. The Margins/Border/Edge page is as
+/// tall: the "Fold Margin Style" beside it is shorter, which a test checks.
 const EDGE_PAGE_HEIGHT: f64 =
     BOX_CHROME + 2.0 * BOX_PAD + 2.0 * ROW + EDGE_FIELD_HEIGHT + 2.0 * GAP;
+
+/// The height of the "Fold Margin Style" box: a row for each radio button.
+const FOLD_STYLE_BOX_HEIGHT: f64 = checks_box_height(FOLD_MARGIN_CHOICES.len() as u8);
+
+/// The first "Fold Margin Style" radio button's tag. The others' follow.
+const FOLD_STYLE_TAG: isize = 0x0E_D6F0;
 
 /// The "?"'s width on the Margins/Border/Edge page, centred in the box:
 /// wider than the glyph, so that the pointer finds its tooltip.
@@ -1188,8 +1204,70 @@ const HELP_WIDTH: f64 = 48.0;
 const EDGE_COLUMNS_TAG: isize = 0x0E_D6E1;
 const EDGE_BACKGROUND_TAG: isize = 0x0E_D6E2;
 
-/// The Margins/Border/Edge page: a box with "Vertical Edge Settings"
-/// centred in its title, holding, top-down, a centred "?" whose tooltip is
+/// The Margins/Border/Edge page: the "Fold Margin Style" and, right of it,
+/// the "Vertical Edge Settings". Returns the style's radio buttons, the
+/// column field and the checkbox.
+fn build_margins_page(
+    page: &NSView,
+    height: f64,
+    prefs: &Preferences,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> (
+    [Retained<NSButton>; FOLD_MARGIN_CHOICES.len()],
+    Retained<NSTextField>,
+    Retained<NSButton>,
+) {
+    let fold_style = build_fold_style_box(page, height, prefs.margins, actions, mtm);
+    let (columns, background) = build_edge_box(page, height, &prefs.edge, actions, mtm);
+    (fold_style, columns, background)
+}
+
+/// The Margins/Border/Edge page's "Fold Margin Style" box, at its left edge,
+/// `height` being the page's: a radio button for each of
+/// [`FOLD_MARGIN_CHOICES`]. Returns them.
+fn build_fold_style_box(
+    page: &NSView,
+    height: f64,
+    margins: MarginsConfig,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> [Retained<NSButton>; FOLD_MARGIN_CHOICES.len()] {
+    let inside = titled_box(
+        FOLD_MARGIN_FRAME_TITLE,
+        page,
+        NSRect::new(
+            NSPoint::new(0.0, height - FOLD_STYLE_BOX_HEIGHT),
+            NSSize::new(EDITING_BOX_WIDTH, FOLD_STYLE_BOX_HEIGHT),
+        ),
+        mtm,
+    );
+    editing_radios(
+        FOLD_MARGIN_CHOICES.map(|(title, _)| title),
+        margins.fold_style_row(),
+        FOLD_STYLE_TAG,
+        &inside,
+        (actions, sel!(codeppPrefsFoldStyle:)),
+        mtm,
+    )
+}
+
+/// A "Fold Margin Style" was chosen: draw the editor's margin in it, without
+/// storing it.
+pub(crate) fn fold_style_clicked(radio: &NSButton) {
+    let Ok(row) = usize::try_from(radio.tag() - FOLD_STYLE_TAG) else {
+        return;
+    };
+    let mut margins = MarginsConfig::default();
+    margins.set_fold_style_row(row);
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        shell.preview_margins(&mut ui, margins);
+    });
+}
+
+/// The rest of the Margins/Border/Edge page, right of the "Fold Margin
+/// Style": a box with "Vertical Edge Settings" in its title, holding, top-down, a centred "?" whose tooltip is
 /// [`EDGE_HELP`], the column field, [`EDGE_FIELD_LINES`] lines tall and
 /// wrapping, and the "Background mode" checkbox, seeded from `cfg`. The
 /// field's delegate is `actions`, whose `controlTextDidChange:` runs
@@ -1197,32 +1275,23 @@ const EDGE_BACKGROUND_TAG: isize = 0x0E_D6E2;
 /// line; the checkbox's target is `actions` too, which runs
 /// [`edge_background_clicked`]. The field shows AppKit's own blue focus
 /// ring while it has the focus. Returns the field and the checkbox.
-fn build_edge_page(
+fn build_edge_box(
     page: &NSView,
     height: f64,
     cfg: &EdgeConfig,
     actions: &Actions,
     mtm: MainThreadMarker,
 ) -> (Retained<NSTextField>, Retained<NSButton>) {
-    let width = page.frame().size.width;
-    let frame = NSBox::initWithFrame(
-        NSBox::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
+    let x = EDITING_BOX_WIDTH + 2.0 * GAP;
+    let inside = titled_box(
+        EDGE_FRAME_TITLE,
+        page,
+        NSRect::new(
+            NSPoint::new(x, 0.0),
+            NSSize::new(page.frame().size.width - x, height),
+        ),
+        mtm,
     );
-    frame.setTitle(&NSString::from_str(EDGE_FRAME_TITLE));
-    // Centre the title, as the Rename dialog's box does (`tab_menu`).
-    let cell = frame.titleCell();
-    // SAFETY: `NSBox`'s title cell is an `NSCell`, which responds to
-    // `setAlignment:` taking an `NSTextAlignment`.
-    unsafe {
-        let _: () = objc2::msg_send![&*cell, setAlignment: NSTextAlignment::Center];
-    }
-    page.addSubview(&frame);
-    // As in `build_security_page`: the box is the fallback only so that
-    // there is no panic path in a dialog.
-    let inside: Retained<NSView> = frame
-        .contentView()
-        .unwrap_or_else(|| Retained::into_super(frame.clone()));
     let inner = inside.frame().size;
     let row_width = inner.width - 2.0 * BOX_PAD;
     let (help_y, field_y, check_y) = edge_rows(inner.height);
@@ -1847,6 +1916,7 @@ mod tests {
             "the checkbox into the field"
         );
         assert!(check_y >= BOX_PAD - 1e-9, "into the bottom padding");
+        const { assert!(FOLD_STYLE_BOX_HEIGHT <= EDGE_PAGE_HEIGHT) };
     }
 
     #[test]

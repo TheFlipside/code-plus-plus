@@ -18,10 +18,9 @@ use codepp_core::{Encoding, Eol, LangType};
 use codepp_editor::{sc_eol_mode, EditorHandle};
 use codepp_scintilla_sys::{
     SCI_ADDUNDOACTION, SCI_BEGINUNDOACTION, SCI_COLOURISE, SCI_CONVERTEOLS, SCI_CREATEDOCUMENT,
-    SCI_ENDUNDOACTION, SCI_GETCOLUMN, SCI_GETCURRENTPOS, SCI_GETDOCPOINTER,
-    SCI_GETFIRSTVISIBLELINE, SCI_GETLENGTH, SCI_GETLINECOUNT, SCI_GETMODIFY, SCI_GETOVERTYPE,
-    SCI_GETSELECTIONEND, SCI_GETSELECTIONSTART, SCI_GETTEXT, SCI_GETZOOM, SCI_GOTOPOS,
-    SCI_LINEFROMPOSITION, SCI_LINESCROLL, SCI_LINESONSCREEN, SCI_POSITIONAFTER,
+    SCI_ENDUNDOACTION, SCI_GETCOLUMN, SCI_GETCURRENTPOS, SCI_GETDOCPOINTER, SCI_GETLENGTH,
+    SCI_GETLINECOUNT, SCI_GETMODIFY, SCI_GETOVERTYPE, SCI_GETSELECTIONEND, SCI_GETSELECTIONSTART,
+    SCI_GETTEXT, SCI_GETZOOM, SCI_GOTOPOS, SCI_LINEFROMPOSITION, SCI_POSITIONAFTER,
     SCI_RELEASEDOCUMENT, SCI_SETDOCPOINTER, SCI_SETEMPTYSELECTION, SCI_SETEOLMODE,
     SCI_SETSAVEPOINT, SCI_SETSELECTIONEND, SCI_SETSELECTIONSTART, SCI_SETTABWIDTH, SCI_SETTEXT,
     SCI_STYLEGETBACK, SCI_STYLEGETFORE, STYLE_DEFAULT,
@@ -229,21 +228,6 @@ impl CocoaUi {
         out
     }
 
-    /// Scroll the caret into view only if it has gone off-screen, so a
-    /// find that lands on an already-visible match does not jolt the
-    /// viewport. Port of `ui_win32::center_caret_if_offscreen`.
-    fn center_caret_if_offscreen(&self) {
-        let pos = self.editor.send(SCI_GETCURRENTPOS, 0, 0).max(0) as usize;
-        let line = self.editor.send(SCI_LINEFROMPOSITION, pos, 0).max(0);
-        let first = self.editor.send(SCI_GETFIRSTVISIBLELINE, 0, 0).max(0);
-        let lines = self.editor.send(SCI_LINESONSCREEN, 0, 0).max(1);
-        if line >= first && line < first + lines {
-            return;
-        }
-        let target = (line - lines / 2).max(0);
-        self.editor.send(SCI_LINESCROLL, 0, target - first);
-    }
-
     /// Refresh the status bar's caret/length parts from live editor
     /// state. Called by `update_status` and by the editor's own
     /// notification handler.
@@ -288,6 +272,8 @@ pub(crate) fn apply_predefined_styles(
     editor.configure_change_history_margin(CHANGE_HISTORY_MARGIN, CHANGE_HISTORY_MARGIN_PX);
     editor.enable_multiple_carets();
     editor.keep_selections_with_undo();
+    // After the change history, which clears the margins up to its own.
+    codepp_editor::folding::configure(editor, &palette.fold);
     // Both were likewise missing here while present on the other two
     // backends, so brace matching and indent guides rendered with
     // Scintilla's defaults instead of Code++'s palette.
@@ -441,6 +427,14 @@ impl UiPlatform for CocoaUi {
         }
     }
 
+    fn apply_margins(&mut self, margins: codepp_core::preferences::MarginsConfig) {
+        use codepp_editor::folding::{self, FOLD_MARGIN_PX};
+        // The same views as the edge.
+        for view in self.editor_views() {
+            folding::apply(&view, margins, FOLD_MARGIN_PX);
+        }
+    }
+
     fn apply_editing(&mut self, editing: codepp_core::preferences::EditingConfig, preview: bool) {
         // The same views as the edge.
         let palette = codepp_editor::theme::palette(self.colour_scheme);
@@ -581,7 +575,7 @@ impl UiPlatform for CocoaUi {
         match self.editor.search_next(query, flags.bits()) {
             -1 => None,
             pos => {
-                self.center_caret_if_offscreen();
+                self.editor.center_caret(true);
                 Some(pos as u64)
             }
         }
@@ -594,7 +588,7 @@ impl UiPlatform for CocoaUi {
         match self.editor.search_prev(query, flags.bits()) {
             -1 => None,
             pos => {
-                self.center_caret_if_offscreen();
+                self.editor.center_caret(true);
                 Some(pos as u64)
             }
         }
@@ -714,7 +708,7 @@ impl UiPlatform for CocoaUi {
         let match_end = self.editor.target_end();
         self.editor.send(SCI_SETSELECTIONSTART, pos as usize, 0);
         self.editor.send(SCI_SETSELECTIONEND, match_end as usize, 0);
-        self.center_caret_if_offscreen();
+        self.editor.center_caret(true);
         Some(pos)
     }
 
@@ -756,7 +750,7 @@ impl UiPlatform for CocoaUi {
         let (pos, match_end) = last?;
         self.editor.send(SCI_SETSELECTIONSTART, pos as usize, 0);
         self.editor.send(SCI_SETSELECTIONEND, match_end as usize, 0);
-        self.center_caret_if_offscreen();
+        self.editor.center_caret(true);
         Some(pos)
     }
 

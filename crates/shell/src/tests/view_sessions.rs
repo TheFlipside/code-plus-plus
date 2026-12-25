@@ -811,6 +811,33 @@ fn a_session_files_place_is_put_back() {
     assert_eq!(at("at 4.txt"), (4, 4, None));
 }
 
+/// A file that lands in a tab of both views gives each its language: the
+/// colours and the fold margin are the view's own, and both were bound before
+/// the file was there, in plain text.
+#[test]
+fn a_landing_gives_both_views_of_a_clone_its_language() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.rs");
+    std::fs::write(&path, "fn main() {}").unwrap();
+    let mut session = Session::new();
+    session.tabs.push(codepp_core::Tab {
+        path: Some(path),
+        cloned: Some(ClonedTab::new(0, ViewPosition::at(0), &[])),
+        ..codepp_core::Tab::default()
+    });
+    session.active = Some(0);
+    let xml = dir.path().join("session.xml");
+    session.save_to_xml(&xml).unwrap();
+    let (mut shell, mut ui) = started(&xml, dir.path(), FakeUi::with_second_view());
+    let last = |ui: &FakeUi, pane| ui.view_of(pane).apply_lang_calls.last().copied();
+    assert_eq!(last(&ui, Pane::Main), Some(codepp_core::lang::L_TEXT));
+    drain_until_loads_settle(&mut shell, &mut ui);
+    assert_at_rest(&shell, &ui);
+    for pane in Pane::BOTH {
+        assert_eq!(last(&ui, pane), Some(codepp_core::lang::L_RUST), "{pane:?}");
+    }
+}
+
 /// Text typed into a tab of both views while its file still loads stays in
 /// both, saved or landed, with the file beside it in the main view alone and
 /// nothing of the file's place in the second.
