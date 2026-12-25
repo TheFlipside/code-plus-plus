@@ -1386,10 +1386,12 @@ pub(crate) mod dialog_tests {
         window.show_all();
         // On its own page, since a page not showing is not laid out.
         select(&body.list, 1);
-        while gtk::events_pending() {
-            gtk::main_iteration();
-        }
         let edge = &body.controls.edge;
+        // A window manager maps the window in its own time, and nothing is
+        // laid out before.
+        crate::dock::notice_tests::spin_until("the page was never laid out", || {
+            edge.columns.is_mapped() && edge.columns.allocated_height() > 1
+        });
         let buffer = edge.columns.buffer().expect("a buffer");
         assert_eq!(super::field_text(&edge.columns), "80 90");
         assert!(edge.background.is_active(), "the stored choice is shown");

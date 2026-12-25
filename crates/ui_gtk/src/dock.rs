@@ -4298,7 +4298,7 @@ pub(crate) mod notice_tests {
     }
 
     /// Run the main loop until `done`, for at most three seconds.
-    fn spin_until(what: &str, done: impl Fn() -> bool) {
+    pub(crate) fn spin_until(what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while !done() {
             assert!(Instant::now() < deadline, "{what}");
