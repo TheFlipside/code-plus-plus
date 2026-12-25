@@ -725,14 +725,12 @@ impl HostServices for Bridge<'_> {
         .unwrap_or(0x00FF_FFFF)
     }
 
-    fn set_smooth_font(&mut self, smooth: bool) -> bool {
+    fn set_smooth_font(&mut self, smooth: bool) {
         self.0.rec.request(format!("smooth font {smooth}"));
-        true
     }
 
-    fn set_editor_border_edge(&mut self, enable: bool) -> bool {
+    fn set_editor_border_edge(&mut self, enable: bool) {
         self.0.rec.request(format!("border edge {enable}"));
-        true
     }
 
     fn save_file(&mut self, path: PathBuf) -> bool {

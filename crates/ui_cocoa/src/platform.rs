@@ -893,19 +893,16 @@ impl UiPlatform for CocoaUi {
         self.editor.send(SCI_STYLEGETBACK, STYLE_DEFAULT, 0) as i32
     }
 
-    fn set_smooth_font(&mut self, _smooth: bool) -> bool {
-        // No-op outside Win32, same as GTK. Cocoa's text rendering is
-        // always antialiased and the choice is a system preference, not
-        // an application one; accepting is more truthful than failing,
-        // because the plugin's intent (smooth text) is already the case.
-        true
+    fn set_smooth_font(&mut self, smooth: bool) {
+        for view in self.editor_views() {
+            codepp_editor::editing::set_smooth_font(&view, smooth);
+        }
     }
 
-    fn set_editor_border_edge(&mut self, enable: bool) -> bool {
+    fn set_editor_border_edge(&mut self, enable: bool) {
         // No Cocoa equivalent: `WS_EX_CLIENTEDGE` is a Win32 window
-        // style. Declined rather than silently ignored, matching GTK.
+        // style. Nothing to do, as on GTK.
         tracing::trace!(enable, "NPPM_SETEDITORBORDEREDGE: no Cocoa equivalent");
-        false
     }
 
     fn set_line_number_width_mode(&mut self, mode: i32) -> bool {

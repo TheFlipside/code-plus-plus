@@ -972,13 +972,14 @@ typedef struct CommunicationInfo_ {
 /* v3: returns the editor's default background colour. Same
  *     `COLORREF` layout as the foreground peer. */
 #define NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR (NPPMSG + 91)
-/* v3: toggle Scintilla's font-rendering quality.
- *     wParam: BOOL (TRUE = LCD-optimised / ClearType,
- *             FALSE = non-antialiased).
- *     Returns: previous state. */
+/* v3: toggle the font-rendering quality of both editor views.
+ *     wParam: unused (0).
+ *     lParam: BOOL (TRUE = LCD-optimised / ClearType,
+ *             FALSE = the system's default). No effect on Linux.
+ *     Returns: TRUE. */
 #define NPPM_SETSMOOTHFONT                (NPPMSG + 92)
-/* v3: toggle the Scintilla view's `WS_EX_CLIENTEDGE` border.
- *     wParam: BOOL. Returns previous state. */
+/* v3: toggle the `WS_EX_CLIENTEDGE` border of both editor views.
+ *     Windows only. wParam: unused (0). lParam: BOOL. Returns TRUE. */
 #define NPPM_SETEDITORBORDEREDGE          (NPPMSG + 93)
 /* v3: save the open buffer whose file `lParam` (TCHAR* path) names,
  *     wherever it is in the tab order. Returns 1 on success, 0 on bad

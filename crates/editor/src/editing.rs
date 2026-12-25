@@ -37,12 +37,7 @@ pub fn options() -> EditingConfig {
 /// View state, so it outlasts a change of document and of styles.
 pub fn apply(editor: &EditorHandle, editing: EditingConfig, selected_text: u32) {
     OPTIONS.set(Some(editing));
-    let quality = if editing.smooth_font {
-        SC_EFF_QUALITY_LCD_OPTIMIZED
-    } else {
-        SC_EFF_QUALITY_DEFAULT
-    };
-    editor.send(SCI_SETFONTQUALITY, quality as uptr_t, 0);
+    set_smooth_font(editor, editing.smooth_font);
 
     // A rectangle reaches past the ends of short lines whatever is set, as
     // in Notepad++.
@@ -83,6 +78,17 @@ pub fn apply(editor: &EditorHandle, editing: EditingConfig, selected_text: u32) 
     ] {
         editor.send(SCI_ASSIGNCMDKEY, key | (modifier << 16), message as sptr_t);
     }
+}
+
+/// Draw `editor`'s text smoothed for an LCD screen, or as the system does by
+/// default. GTK draws it as the desktop is set to either way.
+pub fn set_smooth_font(editor: &EditorHandle, smooth: bool) {
+    let quality = if smooth {
+        SC_EFF_QUALITY_LCD_OPTIMIZED
+    } else {
+        SC_EFF_QUALITY_DEFAULT
+    };
+    editor.send(SCI_SETFONTQUALITY, quality as uptr_t, 0);
 }
 
 /// The messages that copy and cut.

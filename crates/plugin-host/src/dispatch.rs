@@ -1731,17 +1731,14 @@ pub trait HostServices {
     /// layout as [`Self::editor_default_fg_color`].
     fn editor_default_bg_color(&self) -> i32;
 
-    /// Toggle Scintilla's font-rendering quality between
-    /// LCD-optimised (`smooth == true`, the modern Win32
-    /// default) and non-antialiased (`smooth == false`). Drives
-    /// [`NPPM_SETSMOOTHFONT`]. Returns the *previous* state — same
-    /// "did I change anything?" contract as the chrome toggles.
-    fn set_smooth_font(&mut self, smooth: bool) -> bool;
+    /// Draw text in both editor views smoothed for an LCD screen
+    /// (`smooth`), or as the system does by default. Drives
+    /// [`NPPM_SETSMOOTHFONT`].
+    fn set_smooth_font(&mut self, smooth: bool);
 
-    /// Toggle the `WS_EX_CLIENTEDGE` extended style on the
-    /// Scintilla view's HWND. Drives [`NPPM_SETEDITORBORDEREDGE`].
-    /// Returns the previous state.
-    fn set_editor_border_edge(&mut self, enable: bool) -> bool;
+    /// Give both editor views a sunken border, or take it away. Drives
+    /// [`NPPM_SETEDITORBORDEREDGE`].
+    fn set_editor_border_edge(&mut self, enable: bool);
 
     /// Save the buffer matching `path` to disk. Drives
     /// [`NPPM_SAVEFILE`]. Returns `true` on a successful write,
@@ -3610,15 +3607,17 @@ pub unsafe fn dispatch_nppm<S: HostServices>(
         NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR => services.editor_default_bg_color() as isize,
 
         NPPM_SETSMOOTHFONT => {
-            // wparam: BOOL — TRUE picks LCD-optimised, FALSE picks
-            // non-antialiased. Returns previous state.
-            isize::from(services.set_smooth_font(wparam != 0))
+            // lparam: BOOL, wparam unused. TRUE whatever it was before, as
+            // in Notepad++.
+            services.set_smooth_font(lparam != 0);
+            1
         }
 
         NPPM_SETEDITORBORDEREDGE => {
-            // wparam: BOOL — TRUE adds `WS_EX_CLIENTEDGE`, FALSE
-            // removes. Returns previous state.
-            isize::from(services.set_editor_border_edge(wparam != 0))
+            // As above, but for a lparam that is neither TRUE nor FALSE:
+            // Notepad++ takes that for FALSE here.
+            services.set_editor_border_edge(lparam == 1);
+            1
         }
 
         NPPM_SAVEFILE => {
@@ -5475,17 +5474,13 @@ mod tests {
         fn editor_default_bg_color(&self) -> i32 {
             self.editor_default_bg_color
         }
-        fn set_smooth_font(&mut self, smooth: bool) -> bool {
-            let prev = self.smooth_font;
+        fn set_smooth_font(&mut self, smooth: bool) {
             self.smooth_font = smooth;
             self.record(format!("set_smooth_font({smooth})"));
-            prev
         }
-        fn set_editor_border_edge(&mut self, enable: bool) -> bool {
-            let prev = self.editor_border_edge;
+        fn set_editor_border_edge(&mut self, enable: bool) {
             self.editor_border_edge = enable;
             self.record(format!("set_editor_border_edge({enable})"));
-            prev
         }
         fn save_file(&mut self, path: PathBuf) -> bool {
             // Mock: a path equal to one of `buffer_paths` saves
@@ -11455,41 +11450,26 @@ mod tests {
 
     // --- SETSMOOTHFONT / SETEDITORBORDEREDGE ---
 
+    /// Both take their BOOL from lParam, whatever is in wParam, and answer
+    /// TRUE whatever was set before.
     #[test]
-    fn set_smooth_font_returns_previous_and_flips() {
+    fn smooth_font_and_border_edge_read_lparam_and_answer_true() {
         let mut s = MockServices::default();
-        // First SET TRUE: previous was FALSE (default).
-        assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_SETSMOOTHFONT, 1, 0) },
-            Some(0)
-        );
-        assert!(s.smooth_font);
-        // Second SET TRUE: previous was TRUE.
-        assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_SETSMOOTHFONT, 1, 0) },
-            Some(1)
-        );
-        // SET FALSE: previous was TRUE, flips off.
-        assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_SETSMOOTHFONT, 0, 0) },
-            Some(1)
-        );
-        assert!(!s.smooth_font);
-    }
-
-    #[test]
-    fn set_editor_border_edge_returns_previous_and_flips() {
-        let mut s = MockServices::default();
-        assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_SETEDITORBORDEREDGE, 1, 0) },
-            Some(0)
-        );
-        assert!(s.editor_border_edge);
-        assert_eq!(
-            unsafe { dispatch_nppm(&mut s, NPPM_SETEDITORBORDEREDGE, 0, 0) },
-            Some(1)
-        );
-        assert!(!s.editor_border_edge);
+        for (lparam, smooth, edge) in [
+            (1, true, true),
+            (1, true, true),
+            (0, false, false),
+            (0, false, false),
+            (2, true, false),
+        ] {
+            for wparam in [0, 1] {
+                // SAFETY: neither message carries a pointer.
+                let answers = [NPPM_SETSMOOTHFONT, NPPM_SETEDITORBORDEREDGE]
+                    .map(|msg| unsafe { dispatch_nppm(&mut s, msg, wparam, lparam) });
+                assert_eq!(answers, [Some(1); 2]);
+                assert_eq!((s.smooth_font, s.editor_border_edge), (smooth, edge));
+            }
+        }
     }
 
     // --- SAVEFILE ---

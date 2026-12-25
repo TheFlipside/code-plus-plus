@@ -674,21 +674,17 @@ impl UiPlatform for GtkUi {
         self.editor.send(SCI_STYLEGETBACK, STYLE_DEFAULT, 0) as i32
     }
 
-    fn set_smooth_font(&mut self, _smooth: bool) -> bool {
-        // `SCI_SETFONTQUALITY` is a no-op outside the Win32 backend —
-        // GTK renders through cairo/pango, whose antialiasing comes
-        // from the desktop's font settings, not from Scintilla. Report
-        // "was already smooth" rather than claiming a change we did not
-        // make.
-        true
+    fn set_smooth_font(&mut self, smooth: bool) {
+        for view in self.editor_views() {
+            codepp_editor::editing::set_smooth_font(&view, smooth);
+        }
     }
 
-    fn set_editor_border_edge(&mut self, enable: bool) -> bool {
+    fn set_editor_border_edge(&mut self, enable: bool) {
         // Win32 toggles WS_EX_CLIENTEDGE. The GTK analogue is a frame
         // shadow on the scrolled container; m2 packs the view directly
         // into the layout box, so there is nothing to toggle yet.
         tracing::trace!(enable, "NPPM_SETEDITORBORDEREDGE: no GTK equivalent in m2");
-        false
     }
 
     fn set_line_number_width_mode(&mut self, mode: i32) -> bool {

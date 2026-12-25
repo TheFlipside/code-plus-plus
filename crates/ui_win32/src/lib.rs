@@ -154,23 +154,22 @@ use codepp_scintilla_sys::{
     SCI_BEGINUNDOACTION, SCI_CANREDO, SCI_CANUNDO, SCI_CLEAR, SCI_COLOURISE, SCI_CONVERTEOLS,
     SCI_CREATEDOCUMENT, SCI_DOCLINEFROMVISIBLE, SCI_ENDUNDOACTION, SCI_GETCOLUMN,
     SCI_GETCURRENTPOS, SCI_GETDIRECTFUNCTION, SCI_GETDIRECTPOINTER, SCI_GETDOCPOINTER,
-    SCI_GETFIRSTVISIBLELINE, SCI_GETFONTQUALITY, SCI_GETINDENTATIONGUIDES, SCI_GETLENGTH,
-    SCI_GETLINECOUNT, SCI_GETMODIFY, SCI_GETOVERTYPE, SCI_GETSELECTIONEND, SCI_GETSELECTIONS,
-    SCI_GETSELECTIONSTART, SCI_GETSELTEXT, SCI_GETTEXT, SCI_GETVIEWEOL, SCI_GETVIEWWS,
-    SCI_GETWRAPMODE, SCI_GETZOOM, SCI_GOTOLINE, SCI_GOTOPOS, SCI_LINEFROMPOSITION, SCI_LINESCROLL,
-    SCI_LINESONSCREEN, SCI_PASTE, SCI_POINTYFROMPOSITION, SCI_POSITIONAFTER, SCI_POSITIONFROMLINE,
-    SCI_POSITIONFROMPOINTCLOSE, SCI_REDO, SCI_RELEASEDOCUMENT, SCI_REPLACETARGET, SCI_SELECTALL,
-    SCI_SETCARETSTYLE, SCI_SETCODEPAGE, SCI_SETDOCPOINTER, SCI_SETEMPTYSELECTION, SCI_SETEOLMODE,
-    SCI_SETFONTQUALITY, SCI_SETHSCROLLBAR, SCI_SETINDENTATIONGUIDES, SCI_SETMARGINWIDTHN,
-    SCI_SETREADONLY, SCI_SETSAVEPOINT, SCI_SETSCROLLWIDTH, SCI_SETSCROLLWIDTHTRACKING, SCI_SETSEL,
-    SCI_SETSELECTIONEND, SCI_SETSELECTIONMODE, SCI_SETSELECTIONSTART, SCI_SETTABWIDTH,
-    SCI_SETTARGETEND, SCI_SETTARGETSTART, SCI_SETTEXT, SCI_SETVIEWEOL, SCI_SETVIEWWS,
-    SCI_SETVSCROLLBAR, SCI_SETWRAPMODE, SCI_SETZOOM, SCI_STYLEGETBACK, SCI_STYLEGETFORE,
-    SCI_TEXTHEIGHT, SCI_UNDO, SCI_USEPOPUP, SCI_VISIBLEFROMDOCLINE, SCI_ZOOMIN, SCI_ZOOMOUT,
-    SCN_FOCUSIN, SCN_MODIFIED, SCN_PAINTED, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED,
-    SCN_STYLENEEDED, SCN_UPDATEUI, SC_AUTOMATICFOLD_CHANGE, SC_AUTOMATICFOLD_CLICK,
-    SC_AUTOMATICFOLD_SHOW, SC_CP_UTF8, SC_DOCUMENTOPTION_DEFAULT, SC_EFF_QUALITY_LCD_OPTIMIZED,
-    SC_EFF_QUALITY_NON_ANTIALIASED, SC_FOLDFLAG_LINEAFTER_CONTRACTED, SC_IV_LOOKBOTH, SC_IV_NONE,
+    SCI_GETFIRSTVISIBLELINE, SCI_GETINDENTATIONGUIDES, SCI_GETLENGTH, SCI_GETLINECOUNT,
+    SCI_GETMODIFY, SCI_GETOVERTYPE, SCI_GETSELECTIONEND, SCI_GETSELECTIONS, SCI_GETSELECTIONSTART,
+    SCI_GETSELTEXT, SCI_GETTEXT, SCI_GETVIEWEOL, SCI_GETVIEWWS, SCI_GETWRAPMODE, SCI_GETZOOM,
+    SCI_GOTOLINE, SCI_GOTOPOS, SCI_LINEFROMPOSITION, SCI_LINESCROLL, SCI_LINESONSCREEN, SCI_PASTE,
+    SCI_POINTYFROMPOSITION, SCI_POSITIONAFTER, SCI_POSITIONFROMLINE, SCI_POSITIONFROMPOINTCLOSE,
+    SCI_REDO, SCI_RELEASEDOCUMENT, SCI_REPLACETARGET, SCI_SELECTALL, SCI_SETCARETSTYLE,
+    SCI_SETCODEPAGE, SCI_SETDOCPOINTER, SCI_SETEMPTYSELECTION, SCI_SETEOLMODE, SCI_SETHSCROLLBAR,
+    SCI_SETINDENTATIONGUIDES, SCI_SETMARGINWIDTHN, SCI_SETREADONLY, SCI_SETSAVEPOINT,
+    SCI_SETSCROLLWIDTH, SCI_SETSCROLLWIDTHTRACKING, SCI_SETSEL, SCI_SETSELECTIONEND,
+    SCI_SETSELECTIONMODE, SCI_SETSELECTIONSTART, SCI_SETTABWIDTH, SCI_SETTARGETEND,
+    SCI_SETTARGETSTART, SCI_SETTEXT, SCI_SETVIEWEOL, SCI_SETVIEWWS, SCI_SETVSCROLLBAR,
+    SCI_SETWRAPMODE, SCI_SETZOOM, SCI_STYLEGETBACK, SCI_STYLEGETFORE, SCI_TEXTHEIGHT, SCI_UNDO,
+    SCI_USEPOPUP, SCI_VISIBLEFROMDOCLINE, SCI_ZOOMIN, SCI_ZOOMOUT, SCN_FOCUSIN, SCN_MODIFIED,
+    SCN_PAINTED, SCN_SAVEPOINTLEFT, SCN_SAVEPOINTREACHED, SCN_STYLENEEDED, SCN_UPDATEUI,
+    SC_AUTOMATICFOLD_CHANGE, SC_AUTOMATICFOLD_CLICK, SC_AUTOMATICFOLD_SHOW, SC_CP_UTF8,
+    SC_DOCUMENTOPTION_DEFAULT, SC_FOLDFLAG_LINEAFTER_CONTRACTED, SC_IV_LOOKBOTH, SC_IV_NONE,
     SC_MARGIN_SYMBOL, SC_MARKNUM_FOLDER, SC_MARKNUM_FOLDEREND, SC_MARKNUM_FOLDERMIDTAIL,
     SC_MARKNUM_FOLDEROPEN, SC_MARKNUM_FOLDEROPENMID, SC_MARKNUM_FOLDERSUB, SC_MARKNUM_FOLDERTAIL,
     SC_MARK_BOXMINUS, SC_MARK_BOXMINUSCONNECTED, SC_MARK_BOXPLUS, SC_MARK_BOXPLUSCONNECTED,
@@ -969,8 +968,8 @@ fn make_plugin_scintilla(
 }
 
 /// Give `scintilla`, an editor view, the sunken border `NPPM_SETEDITORBORDEREDGE`
-/// asks for, or take it away. Returns whether it had it.
-fn set_client_edge(scintilla: HWND, enable: bool) -> bool {
+/// asks for, or take it away.
+fn set_client_edge(scintilla: HWND, enable: bool) {
     // Read the current `WS_EX_CLIENTEDGE` flag, mutate, then
     // tell the window the non-client area changed via
     // `SetWindowPos(SWP_FRAMECHANGED)` so the chrome repaints.
@@ -1008,7 +1007,6 @@ fn set_client_edge(scintilla: HWND, enable: bool) -> bool {
             );
         }
     }
-    prev_has_edge
 }
 
 /// The direct-call pair of a Scintilla control, as the handle the host
@@ -3488,34 +3486,21 @@ impl UiPlatform for Win32Ui {
         self.editor.send(SCI_STYLEGETBACK, STYLE_DEFAULT, 0) as i32
     }
 
-    fn set_smooth_font(&mut self, smooth: bool) -> bool {
-        // `SCI_SETFONTQUALITY` accepts one of the
-        // `SC_EFF_QUALITY_*` enum values; LCD-optimised matches
-        // the modern Win32 ClearType default for `smooth == true`,
-        // and non-antialiased gives "smoothing off" an
-        // observable on-screen effect.
-        //
-        // Any other quality counts as smooth before, the system's own
-        // among them, which Preferences → Editing 1 gives the views too.
-        let was = self.editor.send(SCI_GETFONTQUALITY, 0, 0);
-        let prev = was != SC_EFF_QUALITY_NON_ANTIALIASED as isize;
-        let quality = if smooth {
-            SC_EFF_QUALITY_LCD_OPTIMIZED
-        } else {
-            SC_EFF_QUALITY_NON_ANTIALIASED
-        };
+    fn set_smooth_font(&mut self, smooth: bool) {
         for view in self.editor_views() {
-            view.send(SCI_SETFONTQUALITY, quality as usize, 0);
+            codepp_editor::editing::set_smooth_font(&view, smooth);
         }
-        prev
     }
 
-    fn set_editor_border_edge(&mut self, enable: bool) -> bool {
-        let had_it = set_client_edge(HWND(self.editor.hwnd()), enable);
-        if let Some(second) = self.second_view {
-            set_client_edge(HWND(second.hwnd()), enable);
+    fn set_editor_border_edge(&mut self, enable: bool) {
+        // The new frame sends the views messages while the caller holds the
+        // state this was split from. A plugin that has subclassed a view
+        // hears them, and what it then asks the host is declined.
+        let _call_guard =
+            (!PLUGIN_CALL_ACTIVE.load(Ordering::Acquire)).then(PluginCallGuard::enter);
+        for view in self.editor_views() {
+            set_client_edge(HWND(view.hwnd()), enable);
         }
-        had_it
     }
 
     fn set_line_number_width_mode(&mut self, mode: i32) -> bool {

@@ -1485,21 +1485,13 @@ pub const SCI_STYLEGETFORE: u32 = 2481;
 /// `SCI_STYLEGETFORE`. Drives `NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR`.
 pub const SCI_STYLEGETBACK: u32 = 2482;
 /// Set the editor's font-rendering quality. Accepts one of the
-/// `SC_EFF_QUALITY_*` constants below. Drives the host-side
-/// `NPPM_SETSMOOTHFONT` toggle (Code++'s impl flips between
-/// `LCD_OPTIMIZED` and `NON_ANTIALIASED` based on the BOOL the
-/// plugin supplied).
+/// `SC_EFF_QUALITY_*` constants below.
 pub const SCI_SETFONTQUALITY: u32 = 2611;
-/// Non-antialiased rendering. Code++'s `NPPM_SETSMOOTHFONT(FALSE)`
-/// path uses this so a plugin that "turns smoothing off" gets an
-/// observable on-screen change.
-pub const SC_EFF_QUALITY_NON_ANTIALIASED: u32 = 1;
 /// Rendering as the system is set up.
 pub const SC_EFF_QUALITY_DEFAULT: u32 = 0;
 /// The quality `SCI_SETFONTQUALITY` set.
 pub const SCI_GETFONTQUALITY: u32 = 2612;
-/// `ClearType` / LCD-optimised rendering — the modern Windows
-/// default and Code++'s `NPPM_SETSMOOTHFONT(TRUE)` choice.
+/// `ClearType` / LCD-optimised rendering.
 pub const SC_EFF_QUALITY_LCD_OPTIMIZED: u32 = 3;
 /// Apply `STYLE_DEFAULT` to all other styles. Useful as the first call
 /// after switching lexers so the previous lexer's per-style colours

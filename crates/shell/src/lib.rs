@@ -695,17 +695,14 @@ pub trait UiPlatform {
     /// `NPPM_GETEDITORDEFAULTBACKGROUNDCOLOR`.
     fn editor_default_bg_color(&self) -> i32;
 
-    /// Toggle Scintilla's font-rendering quality.
-    /// `smooth == true` → `SC_EFF_QUALITY_LCD_OPTIMIZED`;
-    /// `smooth == false` → `SC_EFF_QUALITY_NON_ANTIALIASED`.
-    /// Drives `NPPM_SETSMOOTHFONT`. Returns the *previous* state
-    /// (true = was-smooth, false = was-not).
-    fn set_smooth_font(&mut self, smooth: bool) -> bool;
+    /// Draw text in both editor views smoothed for an LCD screen
+    /// (`codepp_editor::editing::set_smooth_font`). Drives
+    /// `NPPM_SETSMOOTHFONT`.
+    fn set_smooth_font(&mut self, smooth: bool);
 
-    /// Toggle the `WS_EX_CLIENTEDGE` extended style on the
-    /// Scintilla view's HWND. Drives `NPPM_SETEDITORBORDEREDGE`.
-    /// Returns the previous state.
-    fn set_editor_border_edge(&mut self, enable: bool) -> bool;
+    /// Give both editor views a sunken border, or take it away, where the
+    /// platform has one. Drives `NPPM_SETEDITORBORDEREDGE`.
+    fn set_editor_border_edge(&mut self, enable: bool);
 
     /// Set the line-number margin width mode. Drives
     /// `NPPM_SETLINENUMBERWIDTHMODE`. Returns `true` on accepted
@@ -13666,12 +13663,12 @@ impl<U: UiPlatform> HostServices for HostBridge<'_, U> {
         self.ui.editor_default_bg_color()
     }
 
-    fn set_smooth_font(&mut self, smooth: bool) -> bool {
-        self.ui.set_smooth_font(smooth)
+    fn set_smooth_font(&mut self, smooth: bool) {
+        self.ui.set_smooth_font(smooth);
     }
 
-    fn set_editor_border_edge(&mut self, enable: bool) -> bool {
-        self.ui.set_editor_border_edge(enable)
+    fn set_editor_border_edge(&mut self, enable: bool) {
+        self.ui.set_editor_border_edge(enable);
     }
 
     fn save_file(&mut self, path: PathBuf) -> bool {
@@ -15947,12 +15944,8 @@ mod tests {
             // Default Win32 white background: 0xFFFFFF.
             0x00FF_FFFF
         }
-        fn set_smooth_font(&mut self, _smooth: bool) -> bool {
-            false
-        }
-        fn set_editor_border_edge(&mut self, _enable: bool) -> bool {
-            false
-        }
+        fn set_smooth_font(&mut self, _smooth: bool) {}
+        fn set_editor_border_edge(&mut self, _enable: bool) {}
         fn set_line_number_width_mode(&mut self, _mode: i32) -> bool {
             // FakeUi accepts every supported mode; the dispatcher
             // already filtered by `matches!` before calling.
