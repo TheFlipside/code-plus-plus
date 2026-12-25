@@ -25,7 +25,8 @@ use std::ptr::NonNull;
 
 use codepp_shell::{ClipboardPart, CloseMultiKind, Pane, TabColor, TabCommand, TabMenuItem};
 use objc2::rc::Retained;
-use objc2::{sel, AnyThread, MainThreadOnly};
+use objc2::runtime::NSObjectProtocol as _;
+use objc2::{msg_send, sel, AnyThread, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSBitmapImageRep, NSBox, NSEvent, NSImage, NSImageRep, NSMenu,
     NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSTextAlignment, NSTextField,
@@ -243,9 +244,7 @@ fn build_menu(items: &[TabMenuItem], actions: &Actions, mtm: MainThreadMarker) -
                 }
                 entry.setEnabled(*enabled);
                 if let Some(color) = swatch {
-                    if let Some(image) = swatch_image(color.bar_rgb()) {
-                        entry.setImage(Some(&image));
-                    }
+                    set_swatch(&entry, color.bar_rgb());
                 }
                 menu.addItem(&entry);
             }
@@ -274,6 +273,19 @@ const SWATCH_PT: u32 = 12;
 /// scaled down where a display has one pixel per point.
 const SWATCH_SCALE: u32 = 2;
 
+/// Put a square of `rgb` (`0xRRGGBB`) in front of a menu entry.
+pub(crate) fn set_swatch(entry: &NSMenuItem, rgb: u32) {
+    entry.setImage(swatch_image(rgb).as_deref());
+    // From macOS 27 on, AppKit usually hides the images of menu entries that
+    // do not ask for them. Older ones lack the property, and so does objc2-app-kit.
+    if entry.respondsToSelector(sel!(setPreferredImageVisibility:)) {
+        /// `NSMenuItemImageVisibilityVisible`.
+        const VISIBLE: isize = 1;
+        // SAFETY: the entry has the setter, which takes an `NSInteger`.
+        let () = unsafe { msg_send![entry, setPreferredImageVisibility: VISIBLE] };
+    }
+}
+
 /// A [`SWATCH_PT`]-square image of `rgb` (`0xRRGGBB`) with a grey border,
 /// or `None` when it will not decode.
 ///
@@ -281,7 +293,7 @@ const SWATCH_SCALE: u32 = 2;
 /// decodes the tab icons' PNGs, so no drawing context is needed. The
 /// bitmap has [`SWATCH_SCALE`] pixels per point, and the representation
 /// is given its size in points, so it is sharp on a Retina display.
-pub(crate) fn swatch_image(rgb: u32) -> Option<Retained<NSImage>> {
+fn swatch_image(rgb: u32) -> Option<Retained<NSImage>> {
     let bytes = swatch_bmp(rgb, SWATCH_PT * SWATCH_SCALE, SWATCH_SCALE);
     let data = NSData::with_bytes(&bytes);
     let rep = NSBitmapImageRep::imageRepWithData(&data)?;

@@ -82,7 +82,7 @@ mod smoke {
             return;
         }
 
-        println!("\nrunning 7 tests");
+        println!("\nrunning 8 tests");
 
         // Hard failure rather than a skip: with `harness = false` this *is*
         // the main thread, so `None` here would mean cargo changed how it
@@ -99,7 +99,7 @@ mod smoke {
         notifications_are_delivered();
         println!("test cocoa_smoke::notifications_are_delivered ... ok");
 
-        // The last five scenarios need `codepp_ui_cocoa::smoke_support`,
+        // The last six scenarios need `codepp_ui_cocoa::smoke_support`,
         // which is compiled out of release builds because it can rewrite
         // the plugin dispatcher's trust anchor. A `--release` test build
         // therefore reports them ignored rather than silently dropping
@@ -123,7 +123,13 @@ mod smoke {
             println!("test cocoa_smoke::what_plugins_ask_the_host_to_make ... ok");
             codepp_ui_cocoa::smoke_support::the_scheme_follows_the_appearance();
             println!("test cocoa_smoke::the_scheme_follows_the_appearance ... ok");
-            println!("\ntest result: ok. 7 passed; 0 failed; 0 ignored\n");
+            // SAFETY: as for `host_sci`.
+            let clicked = unsafe { scintilla_cocoa_new() };
+            assert!(!clicked.is_null(), "scintilla_cocoa_new() returned null");
+            // SAFETY: as for `host_sci`.
+            unsafe { codepp_ui_cocoa::smoke_support::a_right_click_finds_its_word(clicked) };
+            println!("test cocoa_smoke::a_right_click_finds_its_word ... ok");
+            println!("\ntest result: ok. 8 passed; 0 failed; 0 ignored\n");
         }
         #[cfg(not(debug_assertions))]
         {
@@ -134,8 +140,9 @@ mod smoke {
             println!("test cocoa_smoke::plugin_panels_hear_how_they_are_shown ... ignored");
             println!("test cocoa_smoke::what_plugins_ask_the_host_to_make ... ignored");
             println!("test cocoa_smoke::the_scheme_follows_the_appearance ... ignored");
+            println!("test cocoa_smoke::a_right_click_finds_its_word ... ignored");
             println!(
-                "\ntest result: ok. 2 passed; 0 failed; 5 ignored\n\n\
+                "\ntest result: ok. 2 passed; 0 failed; 6 ignored\n\n\
                  note: the marshal and plugin scenarios need a debug build \
                  (`smoke_support` is compiled out of release).\n"
             );

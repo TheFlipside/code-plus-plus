@@ -1734,6 +1734,20 @@ pub mod smoke_support {
         crate::scheme::smoke::the_scheme_follows_the_appearance();
     }
 
+    /// A right click in a view with a margin puts the caret into the word
+    /// under it, which is what the context menu's styles go to, and the
+    /// menu's color squares ask to be shown. Panics on the first failed
+    /// check.
+    ///
+    /// # Safety
+    ///
+    /// On the main thread. `sci` must be a live `ScintillaView*` from
+    /// `scintilla_cocoa_new` that is never released.
+    pub unsafe fn a_right_click_finds_its_word(sci: *mut c_void) {
+        // SAFETY: the caller's promise.
+        unsafe { crate::editor_menu::smoke::a_right_click_finds_its_word(sci) };
+    }
+
     /// Plugin dock panels, driven for real: a dock installed around a
     /// window that is never shown, and real `NSView`s registered through
     /// `NPPM_DMMREGASDCKDLG`'s handler. Panics on the first failed check.

@@ -981,6 +981,8 @@ pub const SCI_GETSCROLLWIDTHTRACKING: u32 = 2517;
 /// Width in pixels of margin `n` (`wparam`), summed across all left
 /// margins to derive the text-area width for the `xOffset` clamp above.
 pub const SCI_GETMARGINWIDTHN: u32 = 2243;
+/// `SCI_GETMARGINS` — how many margins the view has.
+pub const SCI_GETMARGINS: u32 = 2253;
 
 // Search & replace — Phase 4 m3. Two parallel APIs:
 //   1. Anchor-based: SCI_SEARCHANCHOR + SCI_SEARCHNEXT/PREV walks
@@ -10619,6 +10621,7 @@ mod tests {
             ("SCI_POINTXFROMPOSITION", i64::from(SCI_POINTXFROMPOSITION)),
             ("SCI_POINTYFROMPOSITION", i64::from(SCI_POINTYFROMPOSITION)),
             ("SCI_GETMARGINLEFT", i64::from(SCI_GETMARGINLEFT)),
+            ("SCI_GETMARGINS", i64::from(SCI_GETMARGINS)),
             ("SCI_GETXOFFSET", i64::from(SCI_GETXOFFSET)),
             ("SCI_GETDIRECTPOINTER", i64::from(SCI_GETDIRECTPOINTER)),
             ("SCI_GETBIDIRECTIONAL", i64::from(SCI_GETBIDIRECTIONAL)),

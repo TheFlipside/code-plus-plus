@@ -578,9 +578,9 @@ impl EditorHandle {
         self.give_style(style, &self.selected_ranges());
     }
 
-    /// Put the caret at a right click at (`x`, `y`), in the view's own
-    /// pixels, unless that is in what is selected. Scintilla does it itself on
-    /// Windows and Linux.
+    /// Put the caret at a right click at (`x`, `y`), as
+    /// `SCI_POSITIONFROMPOINT` takes them, unless that is in what is selected.
+    /// Scintilla does it itself on Windows and Linux.
     pub fn caret_to_right_click(&self, x: i32, y: i32) {
         let at = self.send(SCI_POSITIONFROMPOINT, x.max(0) as uptr_t, y as sptr_t);
         let selected = self.send(SCI_GETSELECTIONS, 0, 0) as uptr_t;

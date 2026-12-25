@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEventType, NSMenu, NSMenuItem, NSView};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSString};
 
 use crate::menu::Actions;
 use crate::state::with_state;
@@ -116,11 +116,10 @@ pub(crate) fn rebuild(menu: &NSMenu, pane: Pane, actions: &Actions) {
     }));
 }
 
-/// The click that opens the menu, in the pixels of `pane`'s editor, or `None`
-/// where none did or it is outside the text, on the line numbers say.
-/// Scintilla leaves the caret where it is for such a click here, and the
-/// commands are for the text that was clicked.
-#[allow(clippy::cast_possible_truncation)] // saturates, and is on the screen
+/// The click that opens the menu, where `caret_to_right_click` takes it for
+/// `pane`'s editor, or `None` where none did or it is outside the text, on the
+/// line numbers say. Scintilla leaves the caret where it is for such a click
+/// here, and the commands are for the text that was clicked.
 fn click(st: &crate::state::CocoaUiState, pane: Pane) -> Option<(EditorHandle, (i32, i32))> {
     let mtm = MainThreadMarker::new()?;
     let event = NSApplication::sharedApplication(mtm).currentEvent()?;
@@ -132,14 +131,26 @@ fn click(st: &crate::state::CocoaUiState, pane: Pane) -> Option<(EditorHandle, (
     // SAFETY: a `ScintillaView`, whose `-content` returns its content view.
     let content: Option<Retained<NSView>> = unsafe { msg_send![view, content] };
     let content = content?;
+    let at = text_point(&content, editor, event.locationInWindow())?;
+    Some((editor, at))
+}
+
+/// `at`, in its window, as `SCI_POSITIONFROMPOINT` takes it for the view
+/// around `content`, or `None` outside the text it shows.
+#[allow(clippy::cast_possible_truncation)] // saturates, and is on the screen
+fn text_point(content: &NSView, editor: EditorHandle, at: NSPoint) -> Option<(i32, i32)> {
     // As Scintilla's own `ConvertPoint`.
-    let at = content.convertPoint_fromView(event.locationInWindow(), None);
+    let at = content.convertPoint_fromView(at, None);
     // SAFETY: a plain getter; the clip view around the content.
     let clip = unsafe { content.superview() }?;
     let shown = clip.bounds();
     let (x, y) = (at.x - shown.origin.x, at.y - shown.origin.y);
     let inside = (0.0..shown.size.width).contains(&x) && (0.0..shown.size.height).contains(&y);
-    inside.then_some((editor, (x as i32, y as i32)))
+    // The margins are a view of their own here, but the message counts them.
+    let count = editor.send(codepp_scintilla_sys::SCI_GETMARGINS, 0, 0);
+    let width = |margin| editor.send(codepp_scintilla_sys::SCI_GETMARGINWIDTHN, margin, 0);
+    let margins: isize = (0..count as usize).map(width).sum();
+    inside.then_some(((x as i32).saturating_add(margins as i32), y as i32))
 }
 
 /// Append `items` to `menu`, and their commands to `commands`.
@@ -168,8 +179,9 @@ fn fill(
                     entry.setAction(Some(sel!(codeppEditorMenuCommand:)));
                     entry.setTarget(Some(actions));
                 }
-                let image = swatch.and_then(crate::tab_menu::swatch_image);
-                entry.setImage(image.as_deref());
+                if let Some(rgb) = swatch {
+                    crate::tab_menu::set_swatch(&entry, *rgb);
+                }
                 menu.addItem(&entry);
             }
             EditorMenuItem::Submenu {
@@ -219,4 +231,55 @@ fn run_chosen() {
         return;
     }
     crate::command::carry_out(&command);
+}
+
+/// The part of the smoke binary's run that is about this menu.
+#[cfg(debug_assertions)]
+pub(crate) mod smoke {
+    use codepp_editor::EditorHandle;
+    use codepp_scintilla_sys as sci;
+    use objc2::rc::Retained;
+    use objc2::runtime::NSObjectProtocol as _;
+    use objc2::{msg_send, sel};
+    use objc2_app_kit::{NSMenuItem, NSView};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+
+    /// See `smoke_support::a_right_click_finds_its_word`.
+    ///
+    /// # Safety
+    ///
+    /// On the main thread, with `ptr` a live `ScintillaView*` that is never
+    /// released.
+    pub(crate) unsafe fn a_right_click_finds_its_word(ptr: *mut std::ffi::c_void) {
+        let mtm = MainThreadMarker::new().expect("the smoke binary owns the main thread");
+        // SAFETY: the caller's promise.
+        let editor = unsafe { EditorHandle::from_cocoa_view(ptr) }.expect("a direct-call pair");
+        // SAFETY: as above; a `ScintillaView` is an `NSView`.
+        let view = unsafe { Retained::retain(ptr.cast::<NSView>()) }.expect("a view");
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 200.0));
+        view.setFrame(frame);
+        editor.send(sci::SCI_SETMARGINWIDTHN, 0, 40);
+        editor.send(sci::SCI_SETMARGINWIDTHN, 1, 10);
+        editor.send(sci::SCI_SETTEXT, 0, c"alpha beta gamma".as_ptr() as isize);
+        // SAFETY: as in `click`.
+        let content: Retained<NSView> = unsafe { msg_send![&*view, content] };
+
+        // The middle of "gamma", as `drawRect:` has it.
+        let x = editor.send(sci::SCI_POINTXFROMPOSITION, 0, 13) - 50;
+        let x = f64::from(i32::try_from(x).expect("a point in the view"));
+        let at = content.convertPoint_toView(NSPoint::new(x + 1.0, 3.0), None);
+        let (x, y) = super::text_point(&content, editor, at).expect("a click in the text");
+        editor.caret_to_right_click(x, y);
+        assert_eq!(editor.send(sci::SCI_GETCURRENTPOS, 0, 0), 13);
+
+        // macOS 27 usually hides an entry's image unless asked to show it.
+        let entry = NSMenuItem::new(mtm);
+        crate::tab_menu::set_swatch(&entry, 0x0080_FFFF);
+        assert!(entry.image().is_some());
+        if entry.respondsToSelector(sel!(preferredImageVisibility)) {
+            // SAFETY: a getter of an `NSInteger`, which the entry has.
+            let shown: isize = unsafe { msg_send![&*entry, preferredImageVisibility] };
+            assert_eq!(shown, 1, "the color square is hidden");
+        }
+    }
 }
