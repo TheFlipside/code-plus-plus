@@ -876,6 +876,7 @@ impl UiPlatform for GtkUi {
         for view in self.editor_views() {
             codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
             codepp_editor::theme::apply_caret(&view, editing);
+            codepp_editor::theme::apply_line_wrap(&view, editing);
         }
     }
 
@@ -1144,16 +1145,16 @@ pub(crate) mod doc_binding_tests {
         the_second_view_is_styled_with_the_main_one_and_used_in_its_place();
     }
 
-    /// Styles, the vertical edge, the current line's indicator and the caret
-    /// reach both views, whichever is in front; `use_pane` makes the other
-    /// methods act on the one it names, and
-    /// answers that there is no second view before it is made; and a view
-    /// given an empty document shows none of the other's.
+    /// Styles, the vertical edge, the current line's indicator, the caret and
+    /// the line wrap reach both views, whichever is in front; `use_pane` makes
+    /// the other methods act on the one it names, and answers that there is no
+    /// second view before it is made; and a view given an empty document shows
+    /// none of the other's.
     fn the_second_view_is_styled_with_the_main_one_and_used_in_its_place() {
         use codepp_core::styles::{StyleEntry, Styles};
         use codepp_scintilla_sys::{
-            SCI_GETCARETLINEFRAME, SCI_GETCARETPERIOD, SCI_GETEDGECOLUMN, SCI_STYLEGETSIZE,
-            STYLE_LINENUMBER,
+            SCI_GETCARETLINEFRAME, SCI_GETCARETPERIOD, SCI_GETEDGECOLUMN, SCI_GETWRAPINDENTMODE,
+            SCI_STYLEGETSIZE, SC_WRAPINDENT_INDENT, STYLE_LINENUMBER,
         };
         let mut ui = fixture();
         assert!(!ui.use_pane(Pane::Second), "no second view yet");
@@ -1179,6 +1180,7 @@ pub(crate) mod doc_binding_tests {
                 current_line: codepp_core::preferences::CurrentLineIndicator::Frame,
                 frame_width: 3,
                 caret_blink_ms: 700,
+                line_wrap: codepp_core::preferences::LineWrap::Indent,
                 ..codepp_core::preferences::EditingConfig::default()
             },
             false,
@@ -1186,6 +1188,11 @@ pub(crate) mod doc_binding_tests {
         for (what, view) in [("main", ui.main_editor), ("second", second)] {
             assert_eq!(view.send(SCI_GETCARETLINEFRAME, 0, 0), 3, "{what}");
             assert_eq!(view.send(SCI_GETCARETPERIOD, 0, 0), 700, "{what}");
+            assert_eq!(
+                view.send(SCI_GETWRAPINDENTMODE, 0, 0),
+                SC_WRAPINDENT_INDENT as isize,
+                "{what}"
+            );
             assert_eq!(
                 view.send(SCI_STYLEGETSIZE, STYLE_LINENUMBER, 0),
                 17,

@@ -7,7 +7,7 @@
 //!
 //! Seven categories today: **Editing 1**
 //! (`codepp_core::preferences::EditingConfig`), which holds the "Current
-//! Line Indicator" and the "Caret Settings" so far;
+//! Line Indicator", the "Caret Settings" and the "Line Wrap" so far;
 //! **Margins/Border/Edge**, which holds the
 //! "Vertical Edge Settings" (`codepp_core::preferences::EdgeConfig`): the
 //! columns the editor marks with a line, and "Background mode", which
@@ -77,8 +77,8 @@ use codepp_core::preferences::{
     CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
     EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY,
     FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT,
-    MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
-    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
+    LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS,
+    MAX_ENTRIES_LIMIT, MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
 };
 
 use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
@@ -118,6 +118,10 @@ const IDC_PREFS_CARET_BLINK: u16 = 951;
 const IDC_PREFS_CURRENT_LINE_FIRST: u16 = 940;
 const IDC_PREFS_CURRENT_LINE_LAST: u16 =
     IDC_PREFS_CURRENT_LINE_FIRST + CURRENT_LINE_CHOICES.len() as u16 - 1;
+/// The "Line Wrap" radio buttons, in [`LINE_WRAP_CHOICES`]' order.
+const IDC_PREFS_LINE_WRAP_FIRST: u16 = 960;
+const IDC_PREFS_LINE_WRAP_LAST: u16 =
+    IDC_PREFS_LINE_WRAP_FIRST + LINE_WRAP_CHOICES.len() as u16 - 1;
 /// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
 const IDC_PREFS_HIGHLIGHTING_FIRST: u16 = 920;
 const IDC_PREFS_HIGHLIGHTING_LAST: u16 =
@@ -546,6 +550,7 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
                 preview_edge(hwnd);
             }
             IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST
+            | IDC_PREFS_LINE_WRAP_FIRST..=IDC_PREFS_LINE_WRAP_LAST
                 if u32::from(notify) == BN_CLICKED =>
             {
                 editing_changed(hwnd);
@@ -661,10 +666,16 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
 /// that is not there changes nothing.
 unsafe fn read_editing(hwnd: HWND, editing: &mut EditingConfig) {
     unsafe {
-        for (row, id) in (IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST).enumerate() {
-            if GetDlgItem(Some(hwnd), i32::from(id)).is_ok_and(|radio| is_checked(radio)) {
-                editing.set_current_line_row(row);
-            }
+        let checked = |mut ids: std::ops::RangeInclusive<u16>| {
+            ids.position(|id| {
+                GetDlgItem(Some(hwnd), i32::from(id)).is_ok_and(|radio| is_checked(radio))
+            })
+        };
+        if let Some(row) = checked(IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST) {
+            editing.set_current_line_row(row);
+        }
+        if let Some(row) = checked(IDC_PREFS_LINE_WRAP_FIRST..=IDC_PREFS_LINE_WRAP_LAST) {
+            editing.set_line_wrap_row(row);
         }
         if let Ok(slider) = GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_FRAME_WIDTH)) {
             let width = SendMessageW(slider, crate::TBM_GETPOS, None, None).0;
@@ -1425,7 +1436,9 @@ unsafe fn populate_controls(hwnd: HWND) {
             hwnd,
             windows::core::w!("BUTTON"),
             Some("Close"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            // `WS_GROUP` ends the "Line Wrap" radio buttons' group, or the
+            // arrow keys would go on to this button.
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
             (PAD + LIST_W + PAD + 420 - CLOSE_W) / 2 + PAD + LIST_W / 2,
             PANEL_Y + GROUP_TOP_H + 12 + DISPLAY_H + 20,
             CLOSE_W,
@@ -1440,8 +1453,8 @@ unsafe fn populate_controls(hwnd: HWND) {
     }
 }
 
-/// The Editing 1 page: the "Current Line Indicator" and the "Caret Settings",
-/// one below the other: laid out as Notepad++'s, but for a drop-down wide
+/// The Editing 1 page: the "Current Line Indicator", the "Caret Settings" and
+/// the "Line Wrap", one below the other: laid out as Notepad++'s, but for a drop-down wide
 /// enough for "Block After". Created hidden; returns its controls for
 /// [`PrefsState::pages`], which are found again by their ids.
 unsafe fn build_editing_page(
@@ -1452,6 +1465,8 @@ unsafe fn build_editing_page(
     panel_y: i32,
 ) -> Vec<HWND> {
     const CARET_FRAME_Y: i32 = 130;
+    const LINE_WRAP_FRAME_Y: i32 = 216;
+    const LINE_WRAP_FRAME_H: i32 = 95;
     unsafe {
         let mut page = build_current_line_frame(hwnd, editing, font, panel_x, panel_y);
         page.extend(build_caret_frame(
@@ -1460,6 +1475,23 @@ unsafe fn build_editing_page(
             font,
             panel_x,
             panel_y + CARET_FRAME_Y,
+        ));
+        let y = panel_y + LINE_WRAP_FRAME_Y;
+        let title = LINE_WRAP_FRAME_TITLE;
+        page.extend(editing_frame(
+            hwnd,
+            title,
+            font,
+            panel_x,
+            y,
+            LINE_WRAP_FRAME_H,
+        ));
+        page.extend(editing_radios(
+            hwnd,
+            LINE_WRAP_CHOICES.map(|(label, _)| label),
+            IDC_PREFS_LINE_WRAP_FIRST,
+            editing.line_wrap_row(),
+            (panel_x, y),
         ));
         for &control in &page {
             set_font(control, font);
@@ -1512,6 +1544,41 @@ unsafe fn editing_frame(
             ),
         ]
     }
+}
+
+/// The radio buttons of a frame of the Editing 1 page whose corner is at
+/// `(x, y)`, one below the other, the one in row `chosen` checked. Their ids
+/// count up from `first`. Whatever is created after them has to have
+/// `WS_GROUP`, which ends the group the arrow keys move in.
+unsafe fn editing_radios<const N: usize>(
+    hwnd: HWND,
+    labels: [&str; N],
+    first: u16,
+    chosen: usize,
+    (x, y): (i32, i32),
+) -> [HWND; N] {
+    const RADIO_Y: i32 = 16;
+    const RADIO_H: i32 = 22;
+    const ROW_H: i32 = 25;
+    std::array::from_fn(|row| {
+        // The first starts the group.
+        let group = if row == 0 { WS_GROUP } else { WINDOW_STYLE(0) };
+        unsafe {
+            let radio = create_child(
+                hwnd,
+                windows::core::w!("BUTTON"),
+                Some(labels[row]),
+                WS_CHILD | WS_TABSTOP | group | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+                x + 9,
+                y + RADIO_Y + ROW_H * row as i32,
+                EDITING_FRAME_W - 18,
+                RADIO_H,
+                first + row as u16,
+            );
+            set_checked(radio, row == chosen);
+            radio
+        }
+    })
 }
 
 /// A slider of the Editing 1 page from `min` to `max`, at `position`. A click
@@ -1623,30 +1690,17 @@ unsafe fn build_current_line_frame(
     panel_y: i32,
 ) -> Vec<HWND> {
     const FRAME_H: i32 = 120;
-    const RADIO_Y: i32 = 16;
-    const RADIO_H: i32 = 22;
-    const ROW_H: i32 = 25;
     const WIDTH_Y: i32 = 92;
     unsafe {
         let title = CURRENT_LINE_FRAME_TITLE;
         let mut page = editing_frame(hwnd, title, font, panel_x, panel_y, FRAME_H).to_vec();
-        for (row, (label, _)) in CURRENT_LINE_CHOICES.iter().enumerate() {
-            // The first starts the group the arrow keys move in.
-            let group = if row == 0 { WS_GROUP } else { WINDOW_STYLE(0) };
-            let radio = create_child(
-                hwnd,
-                windows::core::w!("BUTTON"),
-                Some(label),
-                WS_CHILD | WS_TABSTOP | group | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-                panel_x + 9,
-                panel_y + RADIO_Y + ROW_H * row as i32,
-                EDITING_FRAME_W - 18,
-                RADIO_H,
-                IDC_PREFS_CURRENT_LINE_FIRST + row as u16,
-            );
-            set_checked(radio, row == editing.current_line_row());
-            page.push(radio);
-        }
+        page.extend(editing_radios(
+            hwnd,
+            CURRENT_LINE_CHOICES.map(|(label, _)| label),
+            IDC_PREFS_CURRENT_LINE_FIRST,
+            editing.current_line_row(),
+            (panel_x, panel_y),
+        ));
         // `WS_GROUP` ends the radio buttons' group before the label: as a
         // member of it, the label would keep the arrow keys from wrapping.
         page.push(create_child(

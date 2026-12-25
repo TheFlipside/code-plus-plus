@@ -447,6 +447,7 @@ impl UiPlatform for CocoaUi {
         for view in self.editor_views() {
             codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
             crate::caret::apply(&view, editing);
+            codepp_editor::theme::apply_line_wrap(&view, editing);
         }
     }
 

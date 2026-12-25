@@ -26,6 +26,7 @@
 //!     <current-line-frame-width>1</current-line-frame-width>
 //!     <caret-width>1</caret-width>
 //!     <caret-blink-rate>600</caret-blink-rate>
+//!     <line-wrap>aligned</line-wrap>
 //!   </editing>
 //!   <edge>
 //!     <columns>80 100</columns>
@@ -86,13 +87,15 @@ pub struct Preferences {
     pub edge: EdgeConfig,
     /// Preferences → Editing 1 panel. A `config.xml` written before it
     /// existed gets the defaults: the current line's background
-    /// highlighted, and a blinking line caret one pixel wide.
+    /// highlighted, a blinking line caret one pixel wide, and wrapped
+    /// lines aligned.
     #[serde(default)]
     pub editing: EditingConfig,
 }
 
 /// The Preferences → Editing 1 panel. So far its "Current Line Indicator",
-/// how the line the caret is in is marked, and its "Caret Settings".
+/// how the line the caret is in is marked, its "Caret Settings", and its
+/// "Line Wrap".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditingConfig {
@@ -118,6 +121,28 @@ pub struct EditingConfig {
     /// Read as [`Self::frame_width`] is, a number from the slowest up as 0.
     #[serde(rename = "caret-blink-rate", deserialize_with = "blink_from_text")]
     pub caret_blink_ms: u32,
+    /// Where the further rows of a wrapped line start.
+    #[serde(rename = "line-wrap")]
+    pub line_wrap: LineWrap,
+}
+
+/// Where the rows after the first of a wrapped line start, as
+/// [`LINE_WRAP_CHOICES`] offers it. The space ahead of them is only drawn:
+/// nothing of it is in the text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LineWrap {
+    /// At the left edge, however far the line is indented.
+    #[serde(rename = "default")]
+    LeftEdge,
+    /// One indentation further in than the line.
+    Indent,
+    /// Under the line's own indentation, so that on a line without one this
+    /// looks like [`Self::LeftEdge`]. Also what a value no choice has reads
+    /// as.
+    #[default]
+    #[serde(other)]
+    Aligned,
 }
 
 /// The caret in the editor, as [`CARET_CHOICES`] offers it.
@@ -219,6 +244,18 @@ pub const CARET_BLINK_FAST_LABEL: &str = "F";
 /// The label at the slider's slow end.
 pub const CARET_BLINK_SLOW_LABEL: &str = "S";
 
+/// The caption of the frame the line wrap's choices sit in.
+pub const LINE_WRAP_FRAME_TITLE: &str = "Line Wrap";
+
+/// The radio buttons of the "Line Wrap" frame, from its top. "Default" is
+/// Notepad++'s name for the first, though a new installation of it, as of
+/// Code++, has the second.
+pub const LINE_WRAP_CHOICES: [(&str, LineWrap); 3] = [
+    ("Default", LineWrap::LeftEdge),
+    ("Aligned", LineWrap::Aligned),
+    ("Indent", LineWrap::Indent),
+];
+
 /// The label ahead of the frame width's slider.
 pub const CURRENT_LINE_WIDTH_LABEL: &str = "Width:";
 
@@ -230,6 +267,7 @@ impl Default for EditingConfig {
             caret: CaretShape::default(),
             // Notepad++'s.
             caret_blink_ms: 600,
+            line_wrap: LineWrap::default(),
         }
     }
 }
@@ -292,6 +330,23 @@ impl EditingConfig {
         } else {
             position.max(FASTEST_CARET_BLINK_MS)
         };
+    }
+
+    /// The row of [`LINE_WRAP_CHOICES`] that stands for these settings.
+    #[must_use]
+    pub fn line_wrap_row(self) -> usize {
+        LINE_WRAP_CHOICES
+            .iter()
+            .position(|&(_, choice)| choice == self.line_wrap)
+            .unwrap_or(0)
+    }
+
+    /// Take the choice of row `row` of [`LINE_WRAP_CHOICES`]. A row the
+    /// table does not have changes nothing.
+    pub fn set_line_wrap_row(&mut self, row: usize) {
+        if let Some(&(_, choice)) = LINE_WRAP_CHOICES.get(row) {
+            self.line_wrap = choice;
+        }
     }
 
     /// Hold the frame's width and the blink rate to their bounds.
@@ -1475,6 +1530,52 @@ mod tests {
         assert_eq!(config.caret_blink_ms, 50);
     }
 
+    /// Wrapped lines are aligned by default, also with a `config.xml` from
+    /// before the setting existed or with a value no choice has; each radio
+    /// button stands for its choice; and each choice round-trips.
+    #[test]
+    fn the_line_wrap_is_kept_in_config_xml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.xml");
+        let load = |inside: &str| {
+            let xml = format!(
+                "<?xml version=\"1.0\"?><preferences><editing>{inside}</editing></preferences>"
+            );
+            std::fs::write(&path, xml).expect("write");
+            Preferences::load(&path).expect("load").editing
+        };
+        assert_eq!(
+            load("<caret-width>2</caret-width>").line_wrap,
+            LineWrap::Aligned
+        );
+        let edited = load("<line-wrap>sparkles</line-wrap><caret-width>2</caret-width>");
+        assert_eq!(
+            (edited.line_wrap, edited.caret),
+            (LineWrap::Aligned, CaretShape::Two)
+        );
+
+        for (row, (word, choice)) in [
+            ("default", LineWrap::LeftEdge),
+            ("aligned", LineWrap::Aligned),
+            ("indent", LineWrap::Indent),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut p = Preferences::default();
+            p.editing.set_line_wrap_row(row);
+            assert_eq!(p.editing.line_wrap, choice);
+            assert_eq!(p.editing.line_wrap_row(), row);
+            assert_eq!(LINE_WRAP_CHOICES[row].0.to_ascii_lowercase(), word);
+            p.editing.set_line_wrap_row(LINE_WRAP_CHOICES.len());
+            assert_eq!(p.editing.line_wrap, choice, "no such row");
+            p.save(&path).expect("save");
+            let xml = std::fs::read_to_string(&path).expect("read");
+            assert!(xml.contains(&format!("<line-wrap>{word}</line-wrap>")));
+            assert_eq!(Preferences::load(&path).expect("load"), p);
+        }
+    }
+
     /// No vertical edge by default, and a `config.xml` from before the
     /// pane existed reads the same.
     #[test]
@@ -1697,6 +1798,7 @@ mod tests {
                 frame_width: 6,
                 caret: CaretShape::BlockAfter,
                 caret_blink_ms: 0,
+                line_wrap: LineWrap::Indent,
             },
             edge: EdgeConfig {
                 columns: vec![72, 80],

@@ -745,6 +745,22 @@ pub fn apply_caret(editor: &EditorHandle, editing: codepp_core::preferences::Edi
     }
 }
 
+/// Start the further rows of a wrapped line in `editor` where `editing` asks
+/// for (Preferences → Editing 1). It shows while lines wrap. View state, like
+/// the edge.
+pub fn apply_line_wrap(editor: &EditorHandle, editing: codepp_core::preferences::EditingConfig) {
+    use codepp_core::preferences::LineWrap;
+    use codepp_scintilla_sys::{
+        SCI_SETWRAPINDENTMODE, SC_WRAPINDENT_FIXED, SC_WRAPINDENT_INDENT, SC_WRAPINDENT_SAME,
+    };
+    let mode = match editing.line_wrap {
+        LineWrap::LeftEdge => SC_WRAPINDENT_FIXED,
+        LineWrap::Aligned => SC_WRAPINDENT_SAME,
+        LineWrap::Indent => SC_WRAPINDENT_INDENT,
+    };
+    editor.send(SCI_SETWRAPINDENTMODE, mode, 0);
+}
+
 /// Margin index for line numbers. Scintilla exposes 5 margins;
 /// margin 0 is the conventional line-number slot, with margin 1
 /// reserved for symbols/bookmarks and margin 2 for fold markers

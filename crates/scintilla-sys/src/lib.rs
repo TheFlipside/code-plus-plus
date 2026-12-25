@@ -510,6 +510,17 @@ pub const SCI_DOCUMENTEND: u32 = 2318;
 // View toggles + zoom — driven by the View menu.
 pub const SCI_SETWRAPMODE: u32 = 2268;
 pub const SCI_GETWRAPMODE: u32 = 2269;
+/// `SCI_SETWRAPINDENTMODE(mode)` — where the rows after the first of a
+/// wrapped line start: one of the `SC_WRAPINDENT_*`.
+pub const SCI_SETWRAPINDENTMODE: u32 = 2472;
+/// `SCI_GETWRAPINDENTMODE` — the mode [`SCI_SETWRAPINDENTMODE`] set.
+pub const SCI_GETWRAPINDENTMODE: u32 = 2473;
+/// At the left edge, Scintilla's default.
+pub const SC_WRAPINDENT_FIXED: usize = 0;
+/// Under the line's own indentation.
+pub const SC_WRAPINDENT_SAME: usize = 1;
+/// One indentation further in than the line.
+pub const SC_WRAPINDENT_INDENT: usize = 2;
 /// `SC_WRAP_NONE = 0` — no line wrapping (the default).
 pub const SC_WRAP_NONE: usize = 0;
 /// `SC_WRAP_WORD = 1` — wrap long lines at word boundaries, which is
@@ -10635,6 +10646,21 @@ mod tests {
             ("SCI_POSITIONFROMPOINT", i64::from(SCI_POSITIONFROMPOINT)),
             ("SC_MOD_CHANGEINDICATOR", i64::from(SC_MOD_CHANGEINDICATOR)),
             ("SC_UPDATE_TEXT", i64::from(SC_UPDATE_TEXT)),
+            // Where the rows of a wrapped line start.
+            ("SCI_SETWRAPINDENTMODE", i64::from(SCI_SETWRAPINDENTMODE)),
+            ("SCI_GETWRAPINDENTMODE", i64::from(SCI_GETWRAPINDENTMODE)),
+            (
+                "SC_WRAPINDENT_FIXED",
+                i64::try_from(SC_WRAPINDENT_FIXED).expect("a small value"),
+            ),
+            (
+                "SC_WRAPINDENT_SAME",
+                i64::try_from(SC_WRAPINDENT_SAME).expect("a small value"),
+            ),
+            (
+                "SC_WRAPINDENT_INDENT",
+                i64::try_from(SC_WRAPINDENT_INDENT).expect("a small value"),
+            ),
             // The caret messages.
             (
                 "CARETSTYLE_BLOCK",

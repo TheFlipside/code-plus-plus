@@ -2874,6 +2874,7 @@ impl UiPlatform for Win32Ui {
         for view in self.editor_views() {
             codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
             codepp_editor::theme::apply_caret(&view, editing);
+            codepp_editor::theme::apply_line_wrap(&view, editing);
         }
     }
 
@@ -37340,7 +37341,7 @@ mod view_position_tests {
     /// Wrap every line the view has yet to, as its next paint would wrap the
     /// ones it shows. Expanding a fold that hides nothing wraps first
     /// (`Editor::EnsureLineVisible`), and moves nothing else.
-    fn wrap_now(editor: &EditorHandle) {
+    pub(super) fn wrap_now(editor: &EditorHandle) {
         editor.send(SCI_ENSUREVISIBLE, 0, 0);
     }
 
@@ -38173,6 +38174,88 @@ mod caret_settings_tests {
         assert_eq!(set(CaretShape::Three, 2499), (CARETSTYLE_LINE, 3, 2499));
         assert_eq!(set(CaretShape::Two, 2499), (CARETSTYLE_LINE, 2, 2499));
         assert_eq!(set(CaretShape::One, 600), (CARETSTYLE_LINE, 1, 600));
+    }
+}
+
+#[cfg(test)]
+mod line_wrap_tests {
+    //! Where the rows of a wrapped line start (Preferences → Editing 1),
+    //! against a real Scintilla control: `codepp_editor::theme::apply_line_wrap`,
+    //! which every backend calls.
+
+    use codepp_core::preferences::{EditingConfig, LineWrap};
+    use codepp_editor::theme::apply_line_wrap;
+    use codepp_scintilla_sys::{
+        SCI_GETLENGTH, SCI_GETMODIFY, SCI_GETWRAPINDENTMODE, SCI_POINTXFROMPOSITION,
+        SCI_POINTYFROMPOSITION, SCI_SETDOCPOINTER, SCI_SETSAVEPOINT, SCI_SETTABWIDTH,
+        SCI_SETWRAPMODE, SCI_STYLECLEARALL, SCI_WRAPCOUNT, SC_WRAP_WORD,
+    };
+
+    use super::view_position_tests::{scintilla, wrap_now};
+
+    /// The second row of an indented line starts at the left edge, under the
+    /// line's text, or one indentation past it; of a line that is not
+    /// indented, the first two are the same. Nothing is put into the text.
+    #[test]
+    fn the_rows_of_a_wrapped_line_start_where_the_settings_ask() {
+        let words = "word ".repeat(40);
+        let text = format!("{words}\n        {words}");
+        let control = scintilla(400, 300, text.as_bytes());
+        let editor = &control.editor;
+        editor.send(SCI_SETTABWIDTH, 4, 0);
+        editor.send(SCI_SETWRAPMODE, SC_WRAP_WORD, 0);
+        editor.send(SCI_SETSAVEPOINT, 0, 0);
+        let length = editor.send(SCI_GETLENGTH, 0, 0);
+        let point = |pos: usize| {
+            (
+                editor.send(SCI_POINTXFROMPOSITION, 0, pos as isize),
+                editor.send(SCI_POINTYFROMPOSITION, 0, pos as isize),
+            )
+        };
+        // The first position of the row below `start`'s.
+        let second_row = |start: usize| {
+            let (_, y) = point(start);
+            (start..text.len())
+                .map(point)
+                .find(|&(_, below)| below > y)
+                .expect("the line wraps")
+                .0
+        };
+        let plain = 0;
+        let indented = words.len() + 1;
+        let set = |line_wrap| {
+            let editing = EditingConfig {
+                line_wrap,
+                ..EditingConfig::default()
+            };
+            apply_line_wrap(editor, editing);
+            wrap_now(editor);
+            assert!(editor.send(SCI_WRAPCOUNT, 0, 0) > 1);
+            (second_row(plain), second_row(indented))
+        };
+        let left = point(plain).0;
+        // Eight spaces, two indentations.
+        let inner = point(indented + 8).0;
+        let step = (inner - left) / 2;
+        assert!(step > 0);
+        // Scintilla measures the indentation and the text separately.
+        let near = |got: isize, want: isize| (got - want).abs() <= 1;
+
+        assert_eq!(set(LineWrap::LeftEdge), (left, left));
+        let (of_plain, of_indented) = set(LineWrap::Aligned);
+        assert_eq!(of_plain, left);
+        assert!(near(of_indented, inner), "{of_indented} and not {inner}");
+        let (of_plain, of_indented) = set(LineWrap::Indent);
+        assert!(near(of_plain, left + step), "{of_plain}");
+        assert!(near(of_indented, inner + step), "{of_indented}");
+
+        assert_eq!(editor.send(SCI_GETLENGTH, 0, 0), length);
+        assert_eq!(editor.send(SCI_GETMODIFY, 0, 0), 0);
+        // View state: a style reset and a document swap leave it.
+        let mode = editor.send(SCI_GETWRAPINDENTMODE, 0, 0);
+        editor.send(SCI_STYLECLEARALL, 0, 0);
+        editor.send(SCI_SETDOCPOINTER, 0, 0);
+        assert_eq!(editor.send(SCI_GETWRAPINDENTMODE, 0, 0), mode);
     }
 }
 
@@ -40621,9 +40704,10 @@ mod plugin_scintilla_tests {
         assert_eq!(second.send(codepp_scintilla_sys::SCI_GETZOOM, 0, 0), 0);
     }
 
-    /// Styles, the vertical edge, the current line's indicator and the caret
-    /// reach both views; `use_pane` makes the other methods act on the view asked for,
-    /// and answers that there is no second one before it is made.
+    /// Styles, the vertical edge, the current line's indicator, the caret and
+    /// the line wrap reach both views; `use_pane` makes the other methods act
+    /// on the view asked for, and answers that there is no second one before
+    /// it is made.
     #[test]
     fn the_second_view_is_styled_with_the_main_one_and_used_in_its_place() {
         register_scintilla();
@@ -40647,6 +40731,7 @@ mod plugin_scintilla_tests {
                 current_line: codepp_core::preferences::CurrentLineIndicator::Frame,
                 frame_width: 3,
                 caret_blink_ms: 700,
+                line_wrap: codepp_core::preferences::LineWrap::Indent,
                 ..codepp_core::preferences::EditingConfig::default()
             },
             false,
@@ -40660,6 +40745,11 @@ mod plugin_scintilla_tests {
             assert_eq!(
                 view.send(codepp_scintilla_sys::SCI_GETCARETPERIOD, 0, 0),
                 700,
+                "{what}"
+            );
+            assert_eq!(
+                view.send(codepp_scintilla_sys::SCI_GETWRAPINDENTMODE, 0, 0),
+                codepp_scintilla_sys::SC_WRAPINDENT_INDENT as isize,
                 "{what}"
             );
             assert_eq!(

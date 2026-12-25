@@ -809,7 +809,8 @@ pub trait UiPlatform {
     /// Give both editor views what `editing` asks for (Preferences →
     /// Editing 1): the caret's line marked in the current scheme's colour,
     /// through `codepp_editor::theme::apply_current_line`, which explains
-    /// `preview`, and the caret, through `codepp_editor::theme::apply_caret`.
+    /// `preview`, the caret, through `codepp_editor::theme::apply_caret`, and
+    /// the line wrap, through `codepp_editor::theme::apply_line_wrap`.
     /// Called through [`Shell::apply_editor_preferences`] and
     /// [`Shell::preview_editing`], and required for
     /// [`Self::apply_vertical_edge`]'s reason.
@@ -9605,10 +9606,10 @@ impl Shell {
     }
 
     /// Give `ui`'s editor what the preferences ask of it: the vertical edge,
-    /// the current line's indicator and the caret. A backend calls this at
-    /// startup, after the colour scheme is recorded, for a second view as it
-    /// is made, and as the Preferences dialog closes, to end its previews;
-    /// [`Self::set_colour_scheme`] calls it itself.
+    /// the current line's indicator, the caret and the line wrap. A backend
+    /// calls this at startup, after the colour scheme is recorded, for a
+    /// second view as it is made, and as the Preferences dialog closes, to
+    /// end its previews; [`Self::set_colour_scheme`] calls it itself.
     pub fn apply_editor_preferences<U: UiPlatform>(&self, ui: &mut U) {
         ui.apply_vertical_edge(&self.preferences.edge);
         ui.apply_editing(self.preferences.editing, false);

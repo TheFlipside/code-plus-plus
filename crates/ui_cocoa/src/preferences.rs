@@ -3,7 +3,8 @@
 //! Mirrors `ui_gtk::preferences` and the Win32 `preferences` module, and
 //! edits the same categories: **Editing 1**
 //! ([`codepp_core::preferences::EditingConfig`]), the "Current Line
-//! Indicator" and the "Caret Settings" so far; **Margins/Border/Edge**
+//! Indicator", the "Caret Settings" and the "Line Wrap" so far;
+//! **Margins/Border/Edge**
 //! ([`codepp_core::preferences::EdgeConfig`]), the "Vertical Edge
 //! Settings": the columns the editor marks, and "Background mode";
 //! **Recent Files History**
@@ -61,8 +62,9 @@ use codepp_core::preferences::{
     CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
     EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP,
     EDITING_CATEGORY, FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
-    HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT,
-    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
+    HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE,
+    MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT, MIN_CURRENT_LINE_FRAME_WIDTH,
+    SLOWEST_CARET_BLINK_MS,
 };
 
 use crate::menu::Actions;
@@ -148,6 +150,8 @@ struct EditingControls {
     frame_width: Retained<NSSlider>,
     width_label: Retained<NSTextField>,
     width_value: Retained<NSTextField>,
+    /// The "Line Wrap" radio buttons, in [`LINE_WRAP_CHOICES`]' order.
+    line_wrap: [Retained<NSButton>; LINE_WRAP_CHOICES.len()],
 }
 
 /// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
@@ -348,7 +352,7 @@ pub(crate) fn build_dialog(
             NSSize::new(
                 WIDTH,
                 HISTORY_HEIGHT
-                    .max(EDITING_BOX_HEIGHT + GAP + CARET_BOX_HEIGHT)
+                    .max(EDITING_PAGE_HEIGHT)
                     .max(EDGE_PAGE_HEIGHT)
                     .max(HIGHLIGHTING_PAGE_HEIGHT)
                     .max(required(&help))
@@ -566,18 +570,27 @@ const EDITING_BOX_HEIGHT: f64 = checks_box_height(CURRENT_LINE_CHOICES.len() as 
 /// one for its blink rate.
 const CARET_BOX_HEIGHT: f64 = checks_box_height(2);
 
+/// The height of the "Line Wrap" box: a row for each radio button.
+const LINE_WRAP_BOX_HEIGHT: f64 = checks_box_height(LINE_WRAP_CHOICES.len() as u8);
+
+/// The Editing 1 page's height: its three boxes, one below the other.
+const EDITING_PAGE_HEIGHT: f64 =
+    EDITING_BOX_HEIGHT + GAP + CARET_BOX_HEIGHT + GAP + LINE_WRAP_BOX_HEIGHT;
+
 /// The width of the Editing 1 page's boxes.
 const EDITING_BOX_WIDTH: f64 = 260.0;
 
 /// The tags of the Editing 1 page's controls: the first radio button's, the
-/// others following, the frame width's slider's and its two labels', and the
-/// caret's pop-up's and slider's.
+/// others following, the frame width's slider's and its two labels', the
+/// caret's pop-up's and slider's, and the "Line Wrap" radio buttons', which
+/// count up from the first's too.
 const CURRENT_LINE_TAG: isize = 0x0E_D800;
 const FRAME_WIDTH_TAG: isize = 0x0E_D810;
 const FRAME_WIDTH_LABEL_TAG: isize = 0x0E_D811;
 const FRAME_WIDTH_VALUE_TAG: isize = 0x0E_D812;
 const CARET_TAG: isize = 0x0E_D813;
 const CARET_BLINK_TAG: isize = 0x0E_D814;
+const LINE_WRAP_TAG: isize = 0x0E_D820;
 
 /// The panel around `tabs` and the category `list`, with a Close button below
 /// them. A tool window like the Find panel: it floats above the editor, which
@@ -640,10 +653,11 @@ fn build_panel(
 /// The Editing 1 page: a box with "Current Line Indicator" centred in its
 /// title, holding a radio button for each of [`CURRENT_LINE_CHOICES`] and the
 /// frame's width, a slider between its label and its value, enabled only
-/// while the frame is chosen; and below it the "Caret Settings"
-/// ([`build_caret_box`]). Each control sends `actions`
+/// while the frame is chosen; below it the "Caret Settings"
+/// ([`build_caret_box`]); and below that the "Line Wrap", a radio button for
+/// each of [`LINE_WRAP_CHOICES`]. Each control sends `actions`
 /// `codeppPrefsEditing:`, which runs [`editing_clicked`]; that shared action
-/// is also what makes the radio buttons one group (see
+/// is also what makes the radio buttons of one box a group (see
 /// [`build_history_page`]).
 fn build_editing_page(
     page: &NSView,
@@ -664,24 +678,16 @@ fn build_editing_page(
         ),
         mtm,
     );
-    #[allow(clippy::cast_precision_loss)] // a row of four
-    let row_y = |row: usize| inside.frame().size.height - GAP - ROW * (row + 1) as f64;
+    let current_line = editing_radios(
+        CURRENT_LINE_CHOICES.map(|(title, _)| title),
+        config.current_line_row(),
+        CURRENT_LINE_TAG,
+        &inside,
+        actions,
+        mtm,
+    );
 
-    let current_line = std::array::from_fn(|row| {
-        let radio = radio(CURRENT_LINE_CHOICES[row].0, GAP, row_y(row), mtm);
-        radio.setState(isize::from(row == config.current_line_row()));
-        radio.setTag(CURRENT_LINE_TAG + isize::try_from(row).unwrap_or(0));
-        // SAFETY: a compile-time `sel!` literal that `Actions` implements,
-        // on a target the state holds for the process's life.
-        unsafe {
-            radio.setTarget(Some(actions));
-            radio.setAction(Some(sel!(codeppPrefsEditing:)));
-        }
-        inside.addSubview(&radio);
-        radio
-    });
-
-    let y = row_y(CURRENT_LINE_CHOICES.len());
+    let y = editing_row_y(&inside, CURRENT_LINE_CHOICES.len());
     let width_label = label(CURRENT_LINE_WIDTH_LABEL, LABEL_X, y, LABEL_WIDTH, mtm);
     width_label.setTag(FRAME_WIDTH_LABEL_TAG);
     inside.addSubview(&width_label);
@@ -704,6 +710,23 @@ fn build_editing_page(
 
     let caret_y = height - EDITING_BOX_HEIGHT - GAP - CARET_BOX_HEIGHT;
     let (caret, caret_blink) = build_caret_box(page, caret_y, config, actions, mtm);
+    let inside = titled_box(
+        LINE_WRAP_FRAME_TITLE,
+        page,
+        NSRect::new(
+            NSPoint::new(0.0, caret_y - GAP - LINE_WRAP_BOX_HEIGHT),
+            NSSize::new(EDITING_BOX_WIDTH, LINE_WRAP_BOX_HEIGHT),
+        ),
+        mtm,
+    );
+    let line_wrap = editing_radios(
+        LINE_WRAP_CHOICES.map(|(title, _)| title),
+        config.line_wrap_row(),
+        LINE_WRAP_TAG,
+        &inside,
+        actions,
+        mtm,
+    );
 
     let controls = EditingControls {
         current_line,
@@ -712,9 +735,43 @@ fn build_editing_page(
         frame_width,
         width_label,
         width_value,
+        line_wrap,
     };
     show_frame_width(&controls);
     controls
+}
+
+/// The bottom of row `row` in a box of the Editing 1 page, counted from its
+/// top.
+#[allow(clippy::cast_precision_loss)] // a row of four
+fn editing_row_y(inside: &NSView, row: usize) -> f64 {
+    inside.frame().size.height - GAP - ROW * (row + 1) as f64
+}
+
+/// The radio buttons of a box of the Editing 1 page, one for each of
+/// `titles`, from the top of `inside`, the one in row `chosen` on. Their tags
+/// count up from `first_tag`.
+fn editing_radios<const N: usize>(
+    titles: [&str; N],
+    chosen: usize,
+    first_tag: isize,
+    inside: &NSView,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> [Retained<NSButton>; N] {
+    std::array::from_fn(|row| {
+        let radio = radio(titles[row], GAP, editing_row_y(inside, row), mtm);
+        radio.setState(isize::from(row == chosen));
+        radio.setTag(first_tag + isize::try_from(row).unwrap_or(0));
+        // SAFETY: a compile-time `sel!` literal that `Actions` implements,
+        // on a target the state holds for the process's life.
+        unsafe {
+            radio.setTarget(Some(actions));
+            radio.setAction(Some(sel!(codeppPrefsEditing:)));
+        }
+        inside.addSubview(&radio);
+        radio
+    })
 }
 
 /// A slider of the Editing 1 page over `range`, at `value`.
@@ -819,8 +876,12 @@ fn editing_of(controls: &EditingControls) -> EditingConfig {
         frame_width,
         ..EditingConfig::default()
     };
-    if let Some(row) = controls.current_line.iter().position(|r| r.state() != 0) {
+    let chosen = |radios: &[Retained<NSButton>]| radios.iter().position(|r| r.state() != 0);
+    if let Some(row) = chosen(&controls.current_line) {
         config.set_current_line_row(row);
+    }
+    if let Some(row) = chosen(&controls.line_wrap) {
+        config.set_line_wrap_row(row);
     }
     // No item selected is -1, which is no row.
     if let Ok(row) = usize::try_from(controls.caret.indexOfSelectedItem()) {
@@ -864,29 +925,27 @@ pub(crate) fn editing_clicked(control: &NSControl) {
     let Some(root) = control.window().and_then(|window| window.contentView()) else {
         return;
     };
-    let radios: Vec<Retained<NSButton>> = (CURRENT_LINE_TAG..)
-        .take(CURRENT_LINE_CHOICES.len())
-        .filter_map(|tag| root.viewWithTag(tag)?.downcast::<NSButton>().ok())
-        .collect();
     let text = |tag| root.viewWithTag(tag)?.downcast::<NSTextField>().ok();
     let slider = |tag| root.viewWithTag(tag)?.downcast::<NSSlider>().ok();
     let caret = root
         .viewWithTag(CARET_TAG)
         .and_then(|view| view.downcast::<NSPopUpButton>().ok());
     let (
-        Ok(current_line),
+        Some(current_line),
         Some(caret),
         Some(caret_blink),
         Some(frame_width),
         Some(width_label),
         Some(width_value),
+        Some(line_wrap),
     ) = (
-        <[_; CURRENT_LINE_CHOICES.len()]>::try_from(radios),
+        tagged_radios(&root, CURRENT_LINE_TAG),
         caret,
         slider(CARET_BLINK_TAG),
         slider(FRAME_WIDTH_TAG),
         text(FRAME_WIDTH_LABEL_TAG),
         text(FRAME_WIDTH_VALUE_TAG),
+        tagged_radios(&root, LINE_WRAP_TAG),
     )
     else {
         return;
@@ -898,11 +957,22 @@ pub(crate) fn editing_clicked(control: &NSControl) {
         frame_width,
         width_label,
         width_value,
+        line_wrap,
     });
     with_state(|st| {
         let (shell, mut ui) = st.split();
         shell.preview_editing(&mut ui, config);
     });
+}
+
+/// The radio buttons under `root` whose tags count up from `first`, if all of
+/// them are there.
+fn tagged_radios<const N: usize>(root: &NSView, first: isize) -> Option<[Retained<NSButton>; N]> {
+    let radios: Vec<_> = (first..)
+        .take(N)
+        .filter_map(|tag| root.viewWithTag(tag)?.downcast::<NSButton>().ok())
+        .collect();
+    radios.try_into().ok()
 }
 
 /// The height of a box with `rows` checkboxes on the Highlighting page.
