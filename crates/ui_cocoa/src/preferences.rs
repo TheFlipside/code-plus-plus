@@ -27,8 +27,8 @@
 //! can be tried there: a floating panel, like the Find panel. The Editing 1
 //! page's settings and the edge are shown at once; everything is stored as
 //! the panel closes ([`should_close`]), or as Code++ quits with it open
-//! ([`store_open`]). Win32 and GTK show the categories as a list beside the
-//! page it picks; here they are tabs.
+//! ([`store_open`]). The categories are a list beside the page it picks
+//! ([`CategoryList`]), as on Win32 and GTK.
 //!
 //! It lives in the **application menu** as "Settings…" with ⌘, — the
 //! placement and shortcut macOS mandates — rather than under a Settings
@@ -39,14 +39,17 @@ use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{sel, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBox, NSButton, NSButtonType, NSColor, NSControl, NSFont, NSPanel,
-    NSPopUpButton, NSSlider, NSTabView, NSTextAlignment, NSTextField, NSTextFieldBezelStyle,
-    NSView, NSWindow, NSWindowStyleMask,
+    NSBackingStoreType, NSBorderType, NSBox, NSButton, NSButtonType, NSColor, NSControl,
+    NSControlTextEditingDelegate, NSFont, NSPanel, NSPopUpButton, NSScrollView, NSSlider,
+    NSTabView, NSTabViewType, NSTableCellView, NSTableColumn, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSView, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
+    MainThreadMarker, NSIndexSet, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange,
+    NSRect, NSSize, NSString,
 };
 
 use codepp_core::preferences::{
@@ -75,16 +78,12 @@ const HISTORY_HEIGHT: f64 = 210.0;
 const ROW: f64 = 24.0;
 const GAP: f64 = 4.0;
 const INDENT: f64 = 12.0;
-/// What the tab view's own chrome takes around a page: the tab row and
-/// the page inset, measured at 46 pt on macOS 26 for the Find panel's
-/// tab view and rounded up. Only a floor for the tab view's size — every
-/// page is laid out from the tab view's live `contentRect`.
-const TAB_CHROME: f64 = 50.0;
+/// Width of the category list, as on Win32 and GTK.
+const LIST_WIDTH: f64 = 180.0;
 /// Padding inside the Security page's "Plugin panels" box.
 const BOX_PAD: f64 = 10.0;
 /// What a titled `NSBox` takes around its content — the title row and the
-/// borders: measured at 24 pt on macOS 26, plus 4 pt of margin, the same
-/// margin [`TAB_CHROME`] carries.
+/// borders: measured at 24 pt on macOS 26, plus 4 pt of margin.
 const BOX_CHROME: f64 = 28.0;
 /// How much narrower than [`WIDTH`] the help text is measured before the
 /// page exists, to size the page: more than the tab view's and the box's
@@ -133,6 +132,8 @@ pub(crate) struct Controls {
     /// The Dark Mode page's "Appearance" pop-up, one item for each row of
     /// [`APPEARANCE_CHOICES`].
     appearance: Retained<NSPopUpButton>,
+    /// Held because the table refers to its data source weakly.
+    _categories: Retained<CategoryList>,
 }
 
 /// The Editing 1 page's controls.
@@ -340,7 +341,10 @@ pub(crate) fn build_dialog(
     let tabs = NSTabView::initWithFrame(
         NSTabView::alloc(mtm),
         NSRect::new(
-            NSPoint::new(MARGIN, MARGIN + BUTTON_HEIGHT + MARGIN),
+            NSPoint::new(
+                MARGIN + LIST_WIDTH + MARGIN,
+                MARGIN + BUTTON_HEIGHT + MARGIN,
+            ),
             NSSize::new(
                 WIDTH,
                 HISTORY_HEIGHT
@@ -349,11 +353,12 @@ pub(crate) fn build_dialog(
                     .max(HIGHLIGHTING_PAGE_HEIGHT)
                     .max(required(&help))
                     .max(required(&updater_help))
-                    .max(required(&appearance_help))
-                    + TAB_CHROME,
+                    .max(required(&appearance_help)),
             ),
         ),
     );
+    // Before the pages are added: they are as large as it leaves them.
+    tabs.setTabViewType(NSTabViewType::NoTabsNoBorder);
 
     let (editing_page, editing_height) = crate::search::tab_page(EDITING_CATEGORY, &tabs, mtm);
     let editing = build_editing_page(&editing_page, editing_height, prefs.editing, actions, mtm);
@@ -418,7 +423,8 @@ pub(crate) fn build_dialog(
         mtm,
     );
 
-    let panel = build_panel(&tabs, actions, mtm);
+    let (list, categories) = build_category_list(&tabs, mtm);
+    let panel = build_panel(&tabs, &list, actions, mtm);
     (
         panel,
         Controls {
@@ -430,8 +436,117 @@ pub(crate) fn build_dialog(
             verify_panel_commands,
             auto_updater,
             appearance,
+            _categories: categories,
         },
     )
+}
+
+define_class!(
+    /// The category list's rows, one for each page of the tab view it holds,
+    /// and what a selected row does: bring its page up.
+    ///
+    /// SAFETY: a plain `NSObject` subclass. `NSTableView` calls it on the
+    /// main thread.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CodeppPrefsCategoryList"]
+    #[ivars = Retained<NSTabView>]
+    struct CategoryList;
+
+    unsafe impl NSObjectProtocol for CategoryList {}
+
+    unsafe impl NSTableViewDataSource for CategoryList {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _table: &NSTableView) -> isize {
+            crate::at_callback_boundary("preferences:numberOfRows", 0, || {
+                self.ivars().numberOfTabViewItems()
+            })
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for CategoryList {}
+
+    unsafe impl NSTableViewDelegate for CategoryList {
+        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
+        fn view_for_column_row(
+            &self,
+            table: &NSTableView,
+            _column: Option<&NSTableColumn>,
+            row: isize,
+        ) -> Option<Retained<NSView>> {
+            crate::at_callback_boundary("preferences:viewForRow", None, || {
+                let name = self.ivars().tabViewItemAtIndex(row).label();
+                let label = NSTextField::labelWithString(&name, self.mtm());
+                // Centred: a label draws its text at its top. The cell gives
+                // it the selected row's colour.
+                let y = ((table.rowHeight() - label.frame().size.height) / 2.0).round();
+                label.setFrameOrigin(NSPoint::new(0.0, y));
+                let cell = NSTableCellView::new(self.mtm());
+                cell.addSubview(&label);
+                // SAFETY: not retained, but the cell holds the label as its
+                // subview for as long as it lives.
+                unsafe { cell.setTextField(Some(&label)) };
+                Some(Retained::into_super(cell))
+            })
+        }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_did_change(&self, notification: &NSNotification) {
+            crate::at_callback_boundary("preferences:categorySelected", (), || {
+                let table = notification
+                    .object()
+                    .and_then(|object| object.downcast::<NSTableView>().ok());
+                // -1 is no selection, and leaves the page as it is.
+                if let Some(row) = table.map(|t| t.selectedRow()).filter(|&row| row >= 0) {
+                    self.ivars().selectTabViewItemAtIndex(row);
+                }
+            });
+        }
+    }
+);
+
+/// The list of `tabs`' pages, to the left of them and as tall, the first one
+/// selected. The object is the table's data source and delegate, which it
+/// refers to weakly.
+fn build_category_list(
+    tabs: &Retained<NSTabView>,
+    mtm: MainThreadMarker,
+) -> (Retained<NSScrollView>, Retained<CategoryList>) {
+    let source = CategoryList::alloc(mtm).set_ivars(tabs.clone());
+    // SAFETY: `init` on a fresh instance of our own class, its ivar set.
+    let source: Retained<CategoryList> = unsafe { msg_send![super(source), init] };
+
+    let pages = tabs.frame();
+    let scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(MARGIN, pages.origin.y),
+            NSSize::new(LIST_WIDTH, pages.size.height),
+        ),
+    );
+    scroll.setBorderType(NSBorderType::BezelBorder);
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+
+    let table = NSTableView::new(mtm);
+    let column = NSTableColumn::initWithIdentifier(
+        NSTableColumn::alloc(mtm),
+        &NSString::from_str("category"),
+    );
+    table.addTableColumn(&column);
+    table.setHeaderView(None);
+    table.setAllowsEmptySelection(false);
+    // SAFETY: both are weak, and `Controls` holds `source` for as long as the
+    // panel can be used.
+    unsafe {
+        table.setDataSource(Some(ProtocolObject::from_ref(&*source)));
+        table.setDelegate(Some(ProtocolObject::from_ref(&*source)));
+    }
+    scroll.setDocumentView(Some(&table));
+    table.sizeLastColumnToFit();
+    table.reloadData();
+    table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
+    (scroll, source)
 }
 
 /// What the MISC. page says beside its pop-up.
@@ -464,13 +579,19 @@ const FRAME_WIDTH_VALUE_TAG: isize = 0x0E_D812;
 const CARET_TAG: isize = 0x0E_D813;
 const CARET_BLINK_TAG: isize = 0x0E_D814;
 
-/// The panel around `tabs`, with a Close button below them. A tool window
-/// like the Find panel: it floats above the editor, which keeps working
-/// beside it, and hides while Code++ is not in front.
-fn build_panel(tabs: &NSTabView, actions: &Actions, mtm: MainThreadMarker) -> Retained<NSPanel> {
+/// The panel around `tabs` and the category `list`, with a Close button below
+/// them. A tool window like the Find panel: it floats above the editor, which
+/// keeps working beside it, and hides while Code++ is not in front. The list
+/// has the keyboard first, so the arrow keys pick a category.
+fn build_panel(
+    tabs: &NSTabView,
+    list: &NSScrollView,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> Retained<NSPanel> {
     let pages = tabs.frame();
     let size = NSSize::new(
-        pages.size.width + 2.0 * MARGIN,
+        pages.origin.x + pages.size.width + MARGIN,
         pages.origin.y + pages.size.height + MARGIN,
     );
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -502,9 +623,16 @@ fn build_panel(tabs: &NSTabView, actions: &Actions, mtm: MainThreadMarker) -> Re
         NSSize::new(BUTTON_WIDTH, BUTTON_HEIGHT),
     ));
     if let Some(content) = panel.contentView() {
+        content.addSubview(list);
         content.addSubview(tabs);
         content.addSubview(&close);
     }
+    panel.setInitialFirstResponder(list.documentView().as_deref());
+    // Setting that keeps AppKit from linking the controls itself, and Tab
+    // would never leave the list. Twice: after the first, the page that is up
+    // still leads back into itself and not to the list.
+    panel.recalculateKeyViewLoop();
+    panel.recalculateKeyViewLoop();
     panel.center();
     panel
 }
@@ -1472,6 +1600,87 @@ fn number_field(value: u32, x: f64, y: f64, mtm: MainThreadMarker) -> Retained<N
 /// Referenced so the grouping selector cannot be renamed out from under
 /// [`radio`] without a compile error.
 const _: fn(MainThreadMarker) -> Retained<Actions> = Actions::new;
+
+/// The display-gated check `tests/cocoa_smoke.rs` runs.
+#[cfg(debug_assertions)]
+pub(crate) mod smoke {
+    use super::{
+        build_dialog, Actions, MainThreadMarker, NSIndexSet, NSTabView, NSTableCellView,
+        NSTableView, NSView, Preferences, Retained,
+    };
+
+    /// The views Tab goes through from `table` until it is back there.
+    fn tab_stops(table: &NSTableView) -> Vec<Retained<NSView>> {
+        let mut stops: Vec<Retained<NSView>> = Vec::new();
+        let mut from: &NSView = table;
+        // More than the panel has, so a loop past the list ends as well.
+        while stops.len() < 200 {
+            // SAFETY: a view of the panel, which the caller holds.
+            let next = unsafe { from.nextKeyView() }.expect("Tab goes nowhere");
+            if std::ptr::eq(Retained::as_ptr(&next), &raw const ***table) {
+                return stops;
+            }
+            stops.push(next);
+            from = &stops[stops.len() - 1];
+        }
+        panic!("Tab does not come back to the category list");
+    }
+
+    /// See `crate::plugin::smoke_support::every_preferences_category_can_be_read`.
+    pub(crate) fn every_category_can_be_read() {
+        let mtm = MainThreadMarker::new().expect("the smoke binary owns the main thread");
+        let actions = Actions::new(mtm);
+        let (panel, _controls) = build_dialog(&Preferences::default(), false, &actions, mtm);
+        let table = panel
+            .initialFirstResponder()
+            .and_then(|view| view.downcast::<NSTableView>().ok())
+            .expect("the category list has the keyboard first");
+        let tabs = panel
+            .contentView()
+            .and_then(|content| {
+                let views = content.subviews();
+                views
+                    .iter()
+                    .find_map(|view| view.downcast::<NSTabView>().ok())
+            })
+            .expect("the pages are in the panel");
+        assert!(table.numberOfRows() > 0, "no categories");
+        assert_eq!(table.numberOfRows(), tabs.numberOfTabViewItems());
+        for row in 0..table.numberOfRows() {
+            let name = tabs.tabViewItemAtIndex(row).label();
+            let cell = table
+                .viewAtColumn_row_makeIfNecessary(0, row, true)
+                .and_then(|view| view.downcast::<NSTableCellView>().ok())
+                .expect("a row has a cell");
+            // SAFETY: the cell holds its label as a subview.
+            let label = unsafe { cell.textField() }.expect("a cell has its label");
+            assert_eq!(label.stringValue(), name);
+            assert!(
+                label.intrinsicContentSize().width <= label.frame().size.width
+                    && label.frame().size.width <= cell.frame().size.width,
+                "\"{name}\" is cut off"
+            );
+            table.selectRowIndexes_byExtendingSelection(
+                &NSIndexSet::indexSetWithIndex(row.unsigned_abs()),
+                false,
+            );
+            assert_eq!(
+                tabs.selectedTabViewItem().map(|item| item.label()),
+                Some(name.clone()),
+                "row {row} brings up another page"
+            );
+            let page = tabs
+                .selectedTabViewItem()
+                .and_then(|item| item.view(mtm))
+                .expect("a category has its page");
+            let stops = tab_stops(&table);
+            assert!(
+                stops.iter().any(|view| view.isDescendantOf(&page)),
+                "Tab does not reach \"{name}\""
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

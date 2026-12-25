@@ -1748,6 +1748,13 @@ pub mod smoke_support {
         unsafe { crate::editor_menu::smoke::a_right_click_finds_its_word(sci) };
     }
 
+    /// The Preferences panel's category list shows each category's whole
+    /// name, a row selected in it brings its page up, and Tab reaches that
+    /// page and comes back. Panics on the first failed check.
+    pub fn every_preferences_category_can_be_read() {
+        crate::preferences::smoke::every_category_can_be_read();
+    }
+
     /// Plugin dock panels, driven for real: a dock installed around a
     /// window that is never shown, and real `NSView`s registered through
     /// `NPPM_DMMREGASDCKDLG`'s handler. Panics on the first failed check.
