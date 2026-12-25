@@ -7,7 +7,8 @@
 //!
 //! Seven categories today: **Editing 1**
 //! (`codepp_core::preferences::EditingConfig`), which holds the "Current
-//! Line Indicator", the "Caret Settings" and the "Line Wrap" so far;
+//! Line Indicator", the "Caret Settings", the "Line Wrap" and nine
+//! checkboxes;
 //! **Margins/Border/Edge**, which holds the
 //! "Vertical Edge Settings" (`codepp_core::preferences::EdgeConfig`): the
 //! columns the editor marks with a line, and "Background mode", which
@@ -21,8 +22,7 @@
 //! (DESIGN.md §11.5); and **Dark Mode**, which holds the "Appearance"
 //! drop-down: light, dark, or the system's (DESIGN.md §7.4, the
 //! dark-mode entry). Every other N++ Preferences pane (General,
-//! Toolbar, Tab Bar, the rest of Editing 1, Editing 2, the rest of
-//! Margins/Border/Edge, New
+//! Toolbar, Tab Bar, Editing 2, the rest of Margins/Border/Edge, New
 //! Document, Default Directory, File Association, Language,
 //! Indentation, Print, Searching, Backup,
 //! Auto-Completion, Multi-Instance & Date, Delimiter, Performance,
@@ -70,12 +70,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
-    HighlightingFrame, Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES, APPEARANCE_HELP,
-    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL,
-    CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL, CARET_CHOICES,
-    CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE,
-    CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
-    EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY,
+    HighlightingFrame, Platform, Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES,
+    APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE,
+    CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL,
+    CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES,
+    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
+    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
+    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, EDITING_CHECKS, EDITING_CHECK_COUNT,
     FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT,
     LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS,
     MAX_ENTRIES_LIMIT, MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
@@ -85,8 +86,9 @@ use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
 
 /// Client-area size of the Preferences dialog, in pixels. Matches
 /// N++'s Preferences proportions — left listbox, right per-category
-/// panel, bottom Close.
-const PREFS_CLIENT_W: i32 = 720;
+/// panel, bottom Close, but wide enough for the Editing 1 page's
+/// checkboxes beside its frames.
+const PREFS_CLIENT_W: i32 = 756;
 const PREFS_CLIENT_H: i32 = 440;
 
 /// Control ids. Kept in the 900..=999 block so they never
@@ -122,6 +124,10 @@ const IDC_PREFS_CURRENT_LINE_LAST: u16 =
 const IDC_PREFS_LINE_WRAP_FIRST: u16 = 960;
 const IDC_PREFS_LINE_WRAP_LAST: u16 =
     IDC_PREFS_LINE_WRAP_FIRST + LINE_WRAP_CHOICES.len() as u16 - 1;
+/// The Editing 1 page's checkboxes, in [`EDITING_CHECKS`]' order.
+const IDC_PREFS_EDITING_CHECK_FIRST: u16 = 970;
+const IDC_PREFS_EDITING_CHECK_LAST: u16 =
+    IDC_PREFS_EDITING_CHECK_FIRST + EDITING_CHECK_COUNT as u16 - 1;
 /// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
 const IDC_PREFS_HIGHLIGHTING_FIRST: u16 = 920;
 const IDC_PREFS_HIGHLIGHTING_LAST: u16 =
@@ -551,6 +557,7 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
             }
             IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST
             | IDC_PREFS_LINE_WRAP_FIRST..=IDC_PREFS_LINE_WRAP_LAST
+            | IDC_PREFS_EDITING_CHECK_FIRST..=IDC_PREFS_EDITING_CHECK_LAST
                 if u32::from(notify) == BN_CLICKED =>
             {
                 editing_changed(hwnd);
@@ -695,6 +702,13 @@ unsafe fn read_editing(hwnd: HWND, editing: &mut EditingConfig) {
                 editing.set_caret_blink_slider(position);
             }
         }
+        let mut checks = editing.checks();
+        for (id, on) in (i32::from(IDC_PREFS_EDITING_CHECK_FIRST)..).zip(&mut checks) {
+            if let Ok(check) = GetDlgItem(Some(hwnd), id) {
+                *on = is_checked(check);
+            }
+        }
+        editing.set_checks(checks);
     }
 }
 
@@ -1436,7 +1450,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             hwnd,
             windows::core::w!("BUTTON"),
             Some("Close"),
-            // `WS_GROUP` ends the "Line Wrap" radio buttons' group, or the
+            // `WS_GROUP` ends the group of the checkboxes before it, or the
             // arrow keys would go on to this button.
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
             (PAD + LIST_W + PAD + 420 - CLOSE_W) / 2 + PAD + LIST_W / 2,
@@ -1454,7 +1468,8 @@ unsafe fn populate_controls(hwnd: HWND) {
 }
 
 /// The Editing 1 page: the "Current Line Indicator", the "Caret Settings" and
-/// the "Line Wrap", one below the other: laid out as Notepad++'s, but for a drop-down wide
+/// the "Line Wrap", one below the other, and beside them the checkboxes of
+/// [`EDITING_CHECKS`]: laid out as Notepad++'s, but for a drop-down wide
 /// enough for "Block After". Created hidden; returns its controls for
 /// [`PrefsState::pages`], which are found again by their ids.
 unsafe fn build_editing_page(
@@ -1493,12 +1508,46 @@ unsafe fn build_editing_page(
             editing.line_wrap_row(),
             (panel_x, y),
         ));
+        let beside = (panel_x + EDITING_FRAME_W + 12, panel_y);
+        page.extend(build_editing_checks(hwnd, editing, beside));
         for &control in &page {
             set_font(control, font);
         }
         show_frame_width(hwnd, editing);
         page
     }
+}
+
+/// The checkboxes of [`EDITING_CHECKS`], one below the other from `(x, y)`.
+/// One whose setting has no effect on Windows is greyed.
+unsafe fn build_editing_checks(
+    hwnd: HWND,
+    editing: EditingConfig,
+    (x, y): (i32, i32),
+) -> [HWND; EDITING_CHECK_COUNT] {
+    const ROW_H: i32 = 25;
+    let states = editing.checks();
+    std::array::from_fn(|row| {
+        let spec = &EDITING_CHECKS[row];
+        // The first ends the radio buttons' group before it.
+        let group = if row == 0 { WS_GROUP } else { WINDOW_STYLE(0) };
+        unsafe {
+            let check = create_child(
+                hwnd,
+                windows::core::w!("BUTTON"),
+                Some(spec.label),
+                WS_CHILD | WS_TABSTOP | group | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                x,
+                y + ROW_H * row as i32,
+                PREFS_CLIENT_W - 12 - x,
+                22,
+                IDC_PREFS_EDITING_CHECK_FIRST + row as u16,
+            );
+            set_checked(check, states[row]);
+            let _ = EnableWindow(check, spec.works_on.contains(&Platform::Windows));
+            check
+        }
+    })
 }
 
 /// The width of the Editing 1 page's frames.

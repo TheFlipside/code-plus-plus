@@ -458,6 +458,9 @@ pub struct Palette {
     /// The selection's background, focused or not, or `None` for
     /// Scintilla's own.
     pub selection_back: Option<u32>,
+    /// Selected text, where it gets one colour of its own (Preferences →
+    /// Editing 1).
+    pub selected_text: u32,
     /// The vertical edge: its lines, or the background past its column in
     /// background mode (Preferences → Margins/Border/Edge). Text in the
     /// default foreground reads on it.
@@ -503,6 +506,7 @@ pub const LIGHT: Palette = Palette {
     indent_guide: FG_INDENT_GUIDE,
     caret: None,
     selection_back: None,
+    selected_text: 0,
     edge: EDGE_LIGHT,
     current_line: 0x00_FA_E8_D6, // #D6E8FA pale blue
     highlights: HIGHLIGHTS_LIGHT,
@@ -513,8 +517,8 @@ pub const LIGHT: Palette = Palette {
 /// every slot reads at [`codepp_core::colour::MIN_TEXT_CONTRAST`] or
 /// better against the dark default background
 /// ([`codepp_core::styles::DARK_DEFAULT_BG`]), which a test checks.
-/// Selected text keeps its own colours, as in VS Code and Notepad++
-/// (`SC_ELEMENT_SELECTION_TEXT` is not set), and only the default
+/// Selected text keeps its own colours, as in VS Code and Notepad++, unless
+/// Preferences → Editing 1 says otherwise, and only the default
 /// foreground is held to that contrast on the selection: a comment or a
 /// keyword reads at about 2.6:1 to 3.5:1 there.
 pub const DARK: Palette = Palette {
@@ -535,6 +539,7 @@ pub const DARK: Palette = Palette {
     indent_guide: 0x00_40_40_40,
     caret: Some(0x00_DC_DC_DC),
     selection_back: Some(0x00_78_4F_26), // #264F78
+    selected_text: 0x00_DC_DC_DC,        // the default text's
     edge: 0x00_60_5A_1F,                 // #1F5A60 dark cyan
     current_line: 0x00_2E_2D_2A,         // #2A2D2E, a step above the background
     highlights: Highlights {
@@ -31951,6 +31956,7 @@ mod palette_tests {
                 indent_guide: FG_INDENT_GUIDE,
                 caret: None,
                 selection_back: None,
+                selected_text: 0,
                 edge: super::EDGE_LIGHT,
                 current_line: 0x00_FA_E8_D6,
                 highlights: super::HIGHLIGHTS_LIGHT,
@@ -32048,6 +32054,9 @@ mod palette_tests {
         let fg = to_colorref(codepp_core::styles::DARK_DEFAULT_FG);
         let ratio = contrast(fg, selection);
         assert!(ratio >= MIN_TEXT_CONTRAST, "selected text: {ratio:.2}");
+        // And so does the one color it can be given.
+        let ratio = contrast(DARK.selected_text, selection);
+        assert!(ratio >= MIN_TEXT_CONTRAST, "the one color: {ratio:.2}");
     }
 
     /// Text in each scheme's default foreground reads on everything that is

@@ -294,6 +294,19 @@ pub const SCI_SETTEXT: u32 = 2181;
 pub const SCI_CUT: u32 = 2177;
 pub const SCI_COPY: u32 = 2178;
 pub const SCI_PASTE: u32 = 2179;
+/// `SCI_COPYALLOWLINE` — `SCI_COPY`, but with nothing selected the whole
+/// line the caret is in, which a paste then puts above the caret's line.
+pub const SCI_COPYALLOWLINE: u32 = 2519;
+/// `SCI_CUTALLOWLINE` — the same for `SCI_CUT`.
+pub const SCI_CUTALLOWLINE: u32 = 2810;
+/// `SCI_ASSIGNCMDKEY(key + (modifiers << 16), message)` — what a key does in
+/// this view.
+pub const SCI_ASSIGNCMDKEY: u32 = 2070;
+pub const SCK_DELETE: usize = 308;
+pub const SCK_INSERT: usize = 309;
+pub const SCMOD_SHIFT: usize = 1;
+/// Ctrl, and on macOS the Command key.
+pub const SCMOD_CTRL: usize = 2;
 pub const SCI_CLEAR: u32 = 2180;
 pub const SCI_GOTOLINE: u32 = 2024;
 pub const SCI_GETLINECOUNT: u32 = 2154;
@@ -706,6 +719,34 @@ pub const SC_ELEMENT_SELECTION_ADDITIONAL_BACK: u32 = 13;
 /// `SC_ELEMENT_SELECTION_INACTIVE_BACK` — the same, while the view does
 /// not have focus.
 pub const SC_ELEMENT_SELECTION_INACTIVE_BACK: u32 = 17;
+/// `SC_ELEMENT_SELECTION_TEXT` — the selected text itself. Not set, it
+/// keeps the colours of its styles.
+pub const SC_ELEMENT_SELECTION_TEXT: u32 = 10;
+/// The same for the extra ranges of a multiple selection.
+pub const SC_ELEMENT_SELECTION_ADDITIONAL_TEXT: u32 = 12;
+/// The same while the view does not have focus, for every range.
+pub const SC_ELEMENT_SELECTION_INACTIVE_TEXT: u32 = 16;
+/// `SCI_GETELEMENTISSET(element)` — whether an element has a colour.
+pub const SCI_GETELEMENTISSET: u32 = 2756;
+
+/// `SCI_SETVIRTUALSPACEOPTIONS(options)` — where the caret may stand past
+/// the end of a line: the `SCVS_*` flags.
+pub const SCI_SETVIRTUALSPACEOPTIONS: u32 = 2596;
+/// The flags it set.
+pub const SCI_GETVIRTUALSPACEOPTIONS: u32 = 2597;
+/// In a rectangular selection.
+pub const SCVS_RECTANGULARSELECTION: usize = 1;
+/// By the arrow keys and the mouse.
+pub const SCVS_USERACCESSIBLE: usize = 2;
+/// And the left arrow stops at a line's start.
+pub const SCVS_NOWRAPLINESTART: usize = 4;
+/// `SCI_SETENDATLASTLINE(end)` — with 0 the view scrolls on until the last
+/// line is its first.
+pub const SCI_SETENDATLASTLINE: u32 = 2277;
+pub const SCI_GETENDATLASTLINE: u32 = 2278;
+/// `SCI_SETDRAGDROPENABLED(on)` — whether selected text can be dragged.
+pub const SCI_SETDRAGDROPENABLED: u32 = 2819;
+pub const SCI_GETDRAGDROPENABLED: u32 = 2818;
 
 /// `SCI_SETVSCROLLBAR(visible)` — same shape as
 /// [`SCI_SETHSCROLLBAR`] for the vertical scrollbar.
@@ -1453,6 +1494,10 @@ pub const SCI_SETFONTQUALITY: u32 = 2611;
 /// path uses this so a plugin that "turns smoothing off" gets an
 /// observable on-screen change.
 pub const SC_EFF_QUALITY_NON_ANTIALIASED: u32 = 1;
+/// Rendering as the system is set up.
+pub const SC_EFF_QUALITY_DEFAULT: u32 = 0;
+/// The quality `SCI_SETFONTQUALITY` set.
+pub const SCI_GETFONTQUALITY: u32 = 2612;
 /// `ClearType` / LCD-optimised rendering — the modern Windows
 /// default and Code++'s `NPPM_SETSMOOTHFONT(TRUE)` choice.
 pub const SC_EFF_QUALITY_LCD_OPTIMIZED: u32 = 3;
@@ -10646,6 +10691,58 @@ mod tests {
             ("SCI_POSITIONFROMPOINT", i64::from(SCI_POSITIONFROMPOINT)),
             ("SC_MOD_CHANGEINDICATOR", i64::from(SC_MOD_CHANGEINDICATOR)),
             ("SC_UPDATE_TEXT", i64::from(SC_UPDATE_TEXT)),
+            // Preferences → Editing 1's checkboxes.
+            ("SCI_COPYALLOWLINE", i64::from(SCI_COPYALLOWLINE)),
+            ("SCI_CUTALLOWLINE", i64::from(SCI_CUTALLOWLINE)),
+            ("SCI_ASSIGNCMDKEY", i64::from(SCI_ASSIGNCMDKEY)),
+            ("SCK_DELETE", i64::try_from(SCK_DELETE).unwrap()),
+            ("SCK_INSERT", i64::try_from(SCK_INSERT).unwrap()),
+            ("SCMOD_SHIFT", i64::try_from(SCMOD_SHIFT).unwrap()),
+            ("SCMOD_CTRL", i64::try_from(SCMOD_CTRL).unwrap()),
+            ("SCI_SETFONTQUALITY", i64::from(SCI_SETFONTQUALITY)),
+            ("SCI_GETFONTQUALITY", i64::from(SCI_GETFONTQUALITY)),
+            ("SC_EFF_QUALITY_DEFAULT", i64::from(SC_EFF_QUALITY_DEFAULT)),
+            (
+                "SC_EFF_QUALITY_LCD_OPTIMIZED",
+                i64::from(SC_EFF_QUALITY_LCD_OPTIMIZED),
+            ),
+            (
+                "SC_ELEMENT_SELECTION_TEXT",
+                i64::from(SC_ELEMENT_SELECTION_TEXT),
+            ),
+            (
+                "SC_ELEMENT_SELECTION_ADDITIONAL_TEXT",
+                i64::from(SC_ELEMENT_SELECTION_ADDITIONAL_TEXT),
+            ),
+            (
+                "SC_ELEMENT_SELECTION_INACTIVE_TEXT",
+                i64::from(SC_ELEMENT_SELECTION_INACTIVE_TEXT),
+            ),
+            ("SCI_GETELEMENTISSET", i64::from(SCI_GETELEMENTISSET)),
+            (
+                "SCI_SETVIRTUALSPACEOPTIONS",
+                i64::from(SCI_SETVIRTUALSPACEOPTIONS),
+            ),
+            (
+                "SCI_GETVIRTUALSPACEOPTIONS",
+                i64::from(SCI_GETVIRTUALSPACEOPTIONS),
+            ),
+            (
+                "SCVS_RECTANGULARSELECTION",
+                i64::try_from(SCVS_RECTANGULARSELECTION).unwrap(),
+            ),
+            (
+                "SCVS_USERACCESSIBLE",
+                i64::try_from(SCVS_USERACCESSIBLE).unwrap(),
+            ),
+            (
+                "SCVS_NOWRAPLINESTART",
+                i64::try_from(SCVS_NOWRAPLINESTART).unwrap(),
+            ),
+            ("SCI_SETENDATLASTLINE", i64::from(SCI_SETENDATLASTLINE)),
+            ("SCI_GETENDATLASTLINE", i64::from(SCI_GETENDATLASTLINE)),
+            ("SCI_SETDRAGDROPENABLED", i64::from(SCI_SETDRAGDROPENABLED)),
+            ("SCI_GETDRAGDROPENABLED", i64::from(SCI_GETDRAGDROPENABLED)),
             // Where the rows of a wrapped line start.
             ("SCI_SETWRAPINDENTMODE", i64::from(SCI_SETWRAPINDENTMODE)),
             ("SCI_GETWRAPINDENTMODE", i64::from(SCI_GETWRAPINDENTMODE)),

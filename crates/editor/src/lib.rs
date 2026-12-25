@@ -70,6 +70,7 @@ pub mod theme;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub mod udl_paint;
 
+pub mod editing;
 pub mod occurrences;
 pub mod plumbing;
 mod tags;
@@ -1243,7 +1244,8 @@ impl EditorHandle {
     /// view short of a top in two ways. A display line partway into a line
     /// would name a later document line, so only the document line can go to
     /// the top. And the view does not scroll past its last line
-    /// (`Editor::MaxScrollPos`), so in a document of fewer lines than fit on
+    /// (`Editor::MaxScrollPos`), or, as the user may have it, not past the
+    /// end of the text, so in a document of fewer lines than fit on
     /// screen not even that can, until wrapping has made it longer.
     /// Scintilla's wrapping keeps the document line at the top where it is
     /// (`Editor::WrapLines`), and this puts the top again after each paint,

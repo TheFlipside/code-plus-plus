@@ -262,6 +262,20 @@ define_class!(
             crate::at_callback_boundary("menu:autosaveTick", (), crate::save_session_now);
         }
 
+        #[unsafe(method(codeppCut:))]
+        fn cut(&self, sender: Option<&NSObject>) {
+            crate::at_callback_boundary("menu:cut", (), || {
+                clipboard(sel!(cut:), sender, crate::command::cut);
+            });
+        }
+
+        #[unsafe(method(codeppCopy:))]
+        fn copy(&self, sender: Option<&NSObject>) {
+            crate::at_callback_boundary("menu:copy", (), || {
+                clipboard(sel!(copy:), sender, crate::command::copy);
+            });
+        }
+
         // ---- m3d: the rest of the Notepad++ menu tree ----------------
 
         #[unsafe(method(codeppCloseAll:))]
@@ -925,6 +939,14 @@ define_class!(
         /// instead of three, and no `REFRESHING_MARKS`-style re-entrancy
         /// flag: setting `state` does not fire the item's action, whereas
         /// GTK's `set_active` does.
+        /// Keeps AppKit from greying the items while a dialog is up, for
+        /// the sake of Cut and Copy in its fields; [`validate`] greys the
+        /// others then.
+        #[unsafe(method(worksWhenModal))]
+        fn works_when_modal(&self) -> bool {
+            true
+        }
+
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             crate::at_callback_boundary("menu:validate", true, || validate(item))
@@ -950,6 +972,59 @@ fn workspace_command(sender: Option<&NSMenuItem>, command: crate::workspace::Com
     });
 }
 
+/// Cut or Copy: `in_editor` where one of the user's editor views has the
+/// keyboard, and otherwise the `standard` action, for whatever has it, as a
+/// menu item without a target would send it.
+fn clipboard(standard: Sel, sender: Option<&NSObject>, in_editor: fn()) {
+    if crate::panes::editor_has_keyboard() {
+        in_editor();
+    } else if let Some(mtm) = MainThreadMarker::new() {
+        let sender = sender.map(AsRef::as_ref);
+        // SAFETY: a standard action, which takes the sender alone.
+        unsafe {
+            NSApplication::sharedApplication(mtm).sendAction_to_from(standard, None, sender);
+        }
+    }
+}
+
+/// Whether Cut or Copy can be chosen, as [`clipboard`] would carry it out.
+/// What is not an editor view of the user's is asked about an item with the
+/// `standard` action, the one it knows.
+fn clipboard_works(standard: Sel, title: &NSString) -> bool {
+    if crate::panes::editor_has_keyboard() {
+        return crate::state::with_state(|st| {
+            let can = st.editor().can_do();
+            if standard == sel!(cut:) {
+                can.cut
+            } else {
+                can.copy
+            }
+        })
+        .unwrap_or(false);
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    // SAFETY: plain queries on the main thread. Both validating methods take
+    // the item and answer a BOOL, and each is asked for first.
+    unsafe {
+        let Some(target) = NSApplication::sharedApplication(mtm).targetForAction(standard) else {
+            return false;
+        };
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(title);
+        item.setAction(Some(standard));
+        let answers = |sel: Sel| -> bool { msg_send![&*target, respondsToSelector: sel] };
+        if answers(sel!(validateMenuItem:)) {
+            msg_send![&*target, validateMenuItem: &*item]
+        } else if answers(sel!(validateUserInterfaceItem:)) {
+            msg_send![&*target, validateUserInterfaceItem: &*item]
+        } else {
+            true
+        }
+    }
+}
+
 /// Compute (and apply) the display state of one menu item.
 ///
 /// Returns whether the item is enabled. Items with no action, or with an
@@ -966,6 +1041,15 @@ fn validate(item: &NSMenuItem) -> bool {
     let Some(action) = item.action() else {
         return true;
     };
+    let clipboard = action == sel!(codeppCut:) || action == sel!(codeppCopy:);
+    let modal = MainThreadMarker::new().is_some_and(|mtm| {
+        NSApplication::sharedApplication(mtm)
+            .modalWindow()
+            .is_some()
+    });
+    if modal && !clipboard {
+        return false;
+    }
     let tag = item.tag();
     if action == sel!(codeppSetLanguage:) {
         let active = crate::active_lang_id();
@@ -992,6 +1076,10 @@ fn validate(item: &NSMenuItem) -> bool {
         item.setState(isize::from(crate::plugin::menu_mark(tag as i32)));
     } else if action == sel!(codeppFocusOtherView:) {
         return crate::panes::can_focus_other_view();
+    } else if action == sel!(codeppCut:) {
+        return clipboard_works(sel!(cut:), &item.title());
+    } else if action == sel!(codeppCopy:) {
+        return clipboard_works(sel!(copy:), &item.title());
     } else if action == sel!(codeppConvertEol:) {
         // Enabled rather than marked: the row for the kind the buffer
         // already has is greyed, as Notepad++ greys it, and every row
@@ -1495,9 +1583,11 @@ fn rebuild_recent_region(menu: &NSMenu, actions: &Actions) {
 /// `validateUserInterfaceItem:` (`:962`), so the items also grey
 /// themselves out correctly with no work on our side.
 ///
-/// The one exception is EOL Conversion, below a separator as Notepad++
-/// has it: its rows are Code++ commands, not the Scintilla view's, so
-/// they target `actions` and are greyed by [`validate`].
+/// The exceptions target `actions` and are greyed by [`validate`]. Cut and
+/// Copy can take the caret's whole line in the editor, which the view's own
+/// do not; anywhere else they are the standard ones ([`clipboard`]). And
+/// below a separator, as Notepad++ has it, EOL Conversion, whose rows are
+/// Code++ commands.
 fn build_edit_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let edit_item = NSMenuItem::new(mtm);
     let edit_menu = NSMenu::new(mtm);
@@ -1505,8 +1595,9 @@ fn build_edit_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuI
     add(&edit_menu, mtm, "Undo", sel!(undo:), "z", None);
     add(&edit_menu, mtm, "Redo", sel!(redo:), "Z", None);
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add(&edit_menu, mtm, "Cut", sel!(cut:), "x", None);
-    add(&edit_menu, mtm, "Copy", sel!(copy:), "c", None);
+    let (cut, copy) = (sel!(codeppCut:), sel!(codeppCopy:));
+    add(&edit_menu, mtm, "Cut", cut, "x", Some(actions));
+    add(&edit_menu, mtm, "Copy", copy, "c", Some(actions));
     add(&edit_menu, mtm, "Paste", sel!(paste:), "v", None);
     add(&edit_menu, mtm, "Delete", sel!(delete:), "", None);
     add(&edit_menu, mtm, "Select All", sel!(selectAll:), "a", None);

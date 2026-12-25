@@ -185,11 +185,12 @@ impl Toolbar {
         bar.push(icon!("print"), "Print", Some(sel!(codeppPrint:)));
         bar.separator();
 
-        // Group 2 — clipboard. Standard AppKit selectors with a nil
-        // target, so they travel the responder chain to the Scintilla
-        // view exactly as the Edit menu's items do.
-        bar.responder(icon!("cut"), "Cut", sel!(cut:));
-        bar.responder(icon!("copy"), "Copy", sel!(copy:));
+        // Group 2 — clipboard, as the Edit menu's items: Code++'s own Cut
+        // and Copy, which can take the caret's line, and the standard AppKit
+        // selector with a nil target, which travels the responder chain to
+        // the Scintilla view.
+        bar.push(icon!("cut"), "Cut", Some(sel!(codeppCut:)));
+        bar.push(icon!("copy"), "Copy", Some(sel!(codeppCopy:)));
         bar.responder(icon!("paste"), "Paste", sel!(paste:));
         bar.separator();
 
@@ -492,7 +493,7 @@ impl Bar<'_> {
         // SAFETY: `setAction:` with no target requests responder-chain
         // dispatch; the selector is a compile-time `sel!` literal that
         // Scintilla's content view implements (`ScintillaView.mm`'s
-        // `cut:`/`copy:`/`paste:`/`undo:`/`redo:`).
+        // `paste:`/`undo:`/`redo:`).
         unsafe { button.setAction(Some(action)) };
         self.place(&button);
     }

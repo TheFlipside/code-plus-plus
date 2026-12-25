@@ -4,7 +4,8 @@
 //! list on the left and the selected category's page on the right. Six
 //! categories today, in the Win32 list's order and with its names —
 //! **Editing 1** ([`codepp_core::preferences::EditingConfig`]), the
-//! "Current Line Indicator", the "Caret Settings" and the "Line Wrap" so far;
+//! "Current Line Indicator", the "Caret Settings", the "Line Wrap" and nine
+//! checkboxes;
 //! **Margins/Border/Edge** ([`codepp_core::preferences::EdgeConfig`]), the
 //! "Vertical Edge Settings": the columns the editor marks, and
 //! "Background mode"; **Recent Files History**
@@ -38,15 +39,16 @@ use std::cell::RefCell;
 
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
-    HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
+    HighlightingFrame, Platform, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
     AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL,
     CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL, CARET_CHOICES,
     CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE,
     CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
     EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY,
-    FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT,
-    LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS,
-    MAX_ENTRIES_LIMIT, MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
+    EDITING_CHECKS, EDITING_CHECK_COUNT, FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY,
+    HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE,
+    MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
 };
 use gtk::prelude::*;
 
@@ -55,7 +57,7 @@ use crate::state::with_state;
 /// The dialog's initial size, in pixels: the Win32 dialog's client area,
 /// so the list and the pages keep its proportions. GTK makes it larger
 /// if a theme's fonts need more room.
-const DIALOG_W: i32 = 720;
+const DIALOG_W: i32 = 756;
 const DIALOG_H: i32 = 440;
 
 /// Width of the category list, the Win32 list box's.
@@ -110,6 +112,8 @@ struct EditingControls {
     caret_blink: gtk::Scale,
     /// The "Line Wrap" radio buttons, in [`LINE_WRAP_CHOICES`]' order.
     line_wrap: [gtk::RadioButton; LINE_WRAP_CHOICES.len()],
+    /// The checkboxes, in [`EDITING_CHECKS`]' order.
+    checks: [gtk::CheckButton; EDITING_CHECK_COUNT],
 }
 
 /// The Margins/Border/Edge page's controls.
@@ -445,9 +449,10 @@ fn radio_buttons<const N: usize>(
 /// button for each of [`CURRENT_LINE_CHOICES`] and the frame's width, a
 /// slider with its value beside it, sensitive only while the frame is chosen;
 /// below it the "Caret Settings" ([`caret_frame`]), and below that the "Line
-/// Wrap", a radio button for each of [`LINE_WRAP_CHOICES`]. Every change is
-/// given to the editor at once ([`preview_editing`]). Returns the page and
-/// its controls.
+/// Wrap", a radio button for each of [`LINE_WRAP_CHOICES`]. Beside them are
+/// the checkboxes of [`EDITING_CHECKS`], greyed where they have no effect on
+/// Linux. Every change is given to the editor at once ([`preview_editing`]).
+/// Returns the page and its controls.
 fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
     let section = section_box();
     let current_line = radio_buttons(
@@ -483,6 +488,14 @@ fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
         config.line_wrap_row(),
         &line_wrap_section,
     );
+    let states = config.checks();
+    let checks = std::array::from_fn(|i| {
+        let spec = &EDITING_CHECKS[i];
+        let check = gtk::CheckButton::with_label(spec.label);
+        check.set_active(states[i]);
+        check.set_sensitive(spec.works_on.contains(&Platform::Linux));
+        check
+    });
 
     let controls = EditingControls {
         current_line,
@@ -490,6 +503,7 @@ fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
         caret,
         caret_blink,
         line_wrap,
+        checks,
     };
     connect_editing(&controls, row, value);
 
@@ -501,8 +515,15 @@ fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
     frames.pack_start(&caret_frame, false, false, 0);
     let line_wrap = editing_frame(LINE_WRAP_FRAME_TITLE, &line_wrap_section);
     frames.pack_start(&line_wrap, false, false, 0);
+    let beside = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    for check in &controls.checks {
+        beside.pack_start(check, false, false, 0);
+    }
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, PAD);
+    columns.pack_start(&frames, false, false, 0);
+    columns.pack_start(&beside, false, false, 0);
     let page = page_box();
-    page.pack_start(&frames, false, false, 0);
+    page.pack_start(&columns, false, false, 0);
     (page, controls)
 }
 
@@ -518,6 +539,7 @@ fn connect_editing(controls: &EditingControls, row: gtk::Box, value: gtk::Label)
         .line_wrap
         .each_ref()
         .map(gtk::RadioButton::downgrade);
+    let checks = controls.checks.each_ref().map(gtk::CheckButton::downgrade);
     let scale = controls.frame_width.downgrade();
     let caret = controls.caret.downgrade();
     let caret_blink = controls.caret_blink.downgrade();
@@ -528,12 +550,14 @@ fn connect_editing(controls: &EditingControls, row: gtk::Box, value: gtk::Label)
             Some(caret),
             Some(caret_blink),
             Some(line_wrap),
+            Some(checks),
         ) = (
             upgraded(&current_line),
             scale.upgrade(),
             caret.upgrade(),
             caret_blink.upgrade(),
             upgraded(&line_wrap),
+            upgraded(&checks),
         ) {
             let config = editing_of(&EditingControls {
                 current_line,
@@ -541,6 +565,7 @@ fn connect_editing(controls: &EditingControls, row: gtk::Box, value: gtk::Label)
                 caret,
                 caret_blink,
                 line_wrap,
+                checks,
             });
             row.set_sensitive(config.frame_width_applies());
             value.set_text(&config.frame_width.to_string());
@@ -558,6 +583,12 @@ fn connect_editing(controls: &EditingControls, row: gtk::Box, value: gtk::Label)
             });
         });
     }
+    for check in &controls.checks {
+        let changed = changed.clone();
+        check.connect_toggled(move |_| {
+            crate::at_callback_boundary("preferences:editing:check", (), &changed);
+        });
+    }
     for scale in [&controls.frame_width, &controls.caret_blink] {
         let changed = changed.clone();
         scale.connect_value_changed(move |_| {
@@ -569,15 +600,15 @@ fn connect_editing(controls: &EditingControls, row: gtk::Box, value: gtk::Label)
     });
 }
 
-/// The radio buttons `weak` refers to, while all of them are there.
-fn upgraded<const N: usize>(
-    weak: &[gtk::glib::WeakRef<gtk::RadioButton>; N],
-) -> Option<[gtk::RadioButton; N]> {
-    let radios: Vec<_> = weak
+/// The buttons `weak` refers to, while all of them are there.
+fn upgraded<B: IsA<gtk::Widget>, const N: usize>(
+    weak: &[gtk::glib::WeakRef<B>; N],
+) -> Option<[B; N]> {
+    let buttons: Vec<_> = weak
         .iter()
         .filter_map(gtk::glib::WeakRef::upgrade)
         .collect();
-    radios.try_into().ok()
+    buttons.try_into().ok()
 }
 
 /// The settings the Editing 1 page's controls show.
@@ -598,6 +629,7 @@ fn editing_of(controls: &EditingControls) -> EditingConfig {
         config.set_caret_row(row as usize);
     }
     config.set_caret_blink_slider(controls.caret_blink.value().round() as u32);
+    config.set_checks(controls.checks.each_ref().map(ToggleButtonExt::is_active));
     config
 }
 
@@ -1198,6 +1230,13 @@ pub(crate) mod dialog_tests {
         c.editing.caret.set_active(Some(4));
         c.editing.caret_blink.set_value(2500.0);
         c.editing.line_wrap[2].set_active(true);
+        let greyed: Vec<usize> = (0..c.editing.checks.len())
+            .filter(|i| !c.editing.checks[*i].is_sensitive())
+            .collect();
+        assert_eq!(greyed, [0, 2, 7], "what does nothing on Linux");
+        for check in &c.editing.checks {
+            check.set_active(!check.is_active());
+        }
         // And on the Margins/Border/Edge page.
         select(list, 1);
         c.edge.columns.buffer().expect("a buffer").set_text("80");
@@ -1224,6 +1263,15 @@ pub(crate) mod dialog_tests {
             "the typed value must still be uncommitted"
         );
 
+        let mut editing = EditingConfig {
+            current_line: CurrentLineIndicator::Frame,
+            frame_width: 5,
+            caret: CaretShape::Block,
+            caret_blink_ms: 0,
+            line_wrap: LineWrap::Indent,
+            ..EditingConfig::default()
+        };
+        editing.set_checks(prior.editing.checks().map(|on| !on));
         let got = read_back(c, &prior);
         let out = &got.recent_files_history;
         assert_eq!(out.enabled, !prior.recent_files_history.enabled);
@@ -1237,16 +1285,7 @@ pub(crate) mod dialog_tests {
         );
         assert_eq!(got.misc.auto_updater, !prior.misc.auto_updater);
         assert!(got.highlighting.style_all.match_case && !got.highlighting.smart.enabled);
-        assert_eq!(
-            got.editing,
-            EditingConfig {
-                current_line: CurrentLineIndicator::Frame,
-                frame_width: 5,
-                caret: CaretShape::Block,
-                caret_blink_ms: 0,
-                line_wrap: LineWrap::Indent,
-            }
-        );
+        assert_eq!(got.editing, editing);
         assert_eq!(got.edge.columns, [80]);
         assert!(got.edge.background_mode);
 
@@ -1507,6 +1546,8 @@ pub(crate) mod dialog_tests {
         flipped.editing.caret = CaretShape::BlockAfter;
         flipped.editing.caret_blink_ms = 0;
         flipped.editing.line_wrap = LineWrap::Indent;
+        let checks = flipped.editing.checks().map(|on| !on);
+        flipped.editing.set_checks(checks);
         flipped.edge.set_columns_text("72 80 100");
         flipped.edge.background_mode = true;
 

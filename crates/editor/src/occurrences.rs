@@ -105,10 +105,12 @@ pub struct CanDo {
     pub undo: bool,
     /// Redo.
     pub redo: bool,
-    /// Cut, and Delete.
+    /// [`EditorHandle::cut`].
     pub cut: bool,
-    /// Copy.
+    /// [`EditorHandle::copy`].
     pub copy: bool,
+    /// Delete.
+    pub delete: bool,
     /// Paste.
     pub paste: bool,
     /// [`EditorHandle::style_token`].
@@ -618,11 +620,13 @@ impl EditorHandle {
         let yes = |message| self.send(message, 0, 0) != 0;
         let writable = !yes(SCI_GETREADONLY);
         let selected = !yes(SCI_GETSELECTIONEMPTY);
+        let line = crate::editing::options().copy_line;
         CanDo {
             undo: writable && yes(SCI_CANUNDO),
             redo: writable && yes(SCI_CANREDO),
-            cut: writable && selected,
-            copy: selected,
+            cut: writable && (selected || line),
+            copy: selected || line,
+            delete: writable && selected,
             paste: yes(SCI_CANPASTE),
             style_token: self.token().is_some(),
             style_one_token: !self.selected_ranges().is_empty(),

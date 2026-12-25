@@ -439,6 +439,12 @@ fn has_keyboard(pane: Pane) -> bool {
     .unwrap_or(false)
 }
 
+/// Whether the keyboard is in the editor view in front.
+pub(crate) fn editor_has_keyboard() -> bool {
+    let key = with_state(|st| st.window.isKeyWindow().then(|| st.shell.front_pane()));
+    key.flatten().is_some_and(has_keyboard)
+}
+
 /// Go to `pane`, which the user has clicked into. Delivered once AppKit is
 /// done with the click.
 fn go_to_focused(pane: Pane) {

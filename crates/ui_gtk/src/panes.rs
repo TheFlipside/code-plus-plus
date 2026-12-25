@@ -809,7 +809,40 @@ pub(crate) mod display_tests {
         }
         assert_eq!(seen(), ([Some(3), None], Pane::Main, MAIN));
         clones_on_screen();
+        cut_takes_the_line_of_a_focused_view_only();
         crate::state::uninstall();
+    }
+
+    /// Ctrl+X with nothing selected takes the caret's line with the keyboard
+    /// in the editor, nothing with it in a list, and from a text field what is
+    /// selected there. The window has the key in each case.
+    fn cut_takes_the_line_of_a_focused_view_only() {
+        let (view, text) = with_state(|st| (st.editor_widget(), st.editor())).expect("the state");
+        let length = || text.send(SCI_GETLENGTH, 0, 0);
+        type_text(seen().1, "a\nb");
+        let window = with_state(|st| st.window.clone()).expect("the state");
+        let below = window.child().and_downcast::<gtk::Paned>();
+        let list = below
+            .and_then(|paned| paned.child2())
+            .and_downcast::<gtk::Box>();
+        let list = list.expect("the results' dock");
+        let (field, tree) = (gtk::Entry::new(), gtk::TreeView::new());
+        list.add(&field);
+        list.add(&tree);
+        list.show_all();
+        pump();
+        let start = length();
+        tree.grab_focus();
+        crate::menu::on_cut();
+        assert_eq!(length(), start, "the list has the keyboard");
+        field.set_text("field");
+        field.grab_focus();
+        field.select_region(0, 2);
+        crate::menu::on_cut();
+        assert_eq!((length(), field.text().as_str()), (start, "eld"));
+        view.grab_focus();
+        crate::menu::on_cut();
+        assert!(length() < start, "the editor has it");
     }
 
     /// With both views shown: the splitter in the middle is nothing to keep,

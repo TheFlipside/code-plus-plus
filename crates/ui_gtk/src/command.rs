@@ -168,8 +168,14 @@ pub(crate) fn carry_out(command: &HostCommand) {
         H::OpenRecentFile(index) => menu::open_recent_at(*index),
         H::Undo => menu::on_undo(),
         H::Redo => menu::on_redo(),
-        H::Cut => menu::on_cut(),
-        H::Copy => menu::on_copy(),
+        // The editor's, wherever the keyboard is.
+        H::Cut => {
+            with_state(|st| st.editor().cut());
+            crate::refresh_tab_chrome();
+        }
+        H::Copy => {
+            with_state(|st| st.editor().copy());
+        }
         H::Paste => menu::on_paste(),
         H::Delete => menu::on_delete(),
         H::SelectAll => menu::on_select_all(),

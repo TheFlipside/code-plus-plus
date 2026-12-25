@@ -55,16 +55,16 @@ use objc2_foundation::{
 
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
-    HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
+    HighlightingFrame, Platform, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
     APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
     AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL, CARET_BLINK_SLOW_LABEL,
     CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES,
     CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
     EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP,
-    EDITING_CATEGORY, FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
-    HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES, LINE_WRAP_FRAME_TITLE,
-    MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT, MIN_CURRENT_LINE_FRAME_WIDTH,
-    SLOWEST_CARET_BLINK_MS,
+    EDITING_CATEGORY, EDITING_CHECKS, EDITING_CHECK_COUNT, FASTEST_CARET_BLINK_MS,
+    HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, LINE_WRAP_CHOICES,
+    LINE_WRAP_FRAME_TITLE, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
 };
 
 use crate::menu::Actions;
@@ -75,7 +75,8 @@ use crate::state::with_state;
 /// collide — the same discipline m4a's Find panel had to be corrected to
 /// after its Replace field overlapped its buttons. `HISTORY_HEIGHT` is
 /// what those rows need; the pages are made at least that tall.
-const WIDTH: f64 = 580.0;
+/// Wide enough for the Editing 1 page's checkboxes beside its boxes.
+const WIDTH: f64 = 680.0;
 const HISTORY_HEIGHT: f64 = 210.0;
 const ROW: f64 = 24.0;
 const GAP: f64 = 4.0;
@@ -152,6 +153,8 @@ struct EditingControls {
     width_value: Retained<NSTextField>,
     /// The "Line Wrap" radio buttons, in [`LINE_WRAP_CHOICES`]' order.
     line_wrap: [Retained<NSButton>; LINE_WRAP_CHOICES.len()],
+    /// The checkboxes, in [`EDITING_CHECKS`]' order.
+    checks: [Retained<NSButton>; EDITING_CHECK_COUNT],
 }
 
 /// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
@@ -582,8 +585,8 @@ const EDITING_BOX_WIDTH: f64 = 260.0;
 
 /// The tags of the Editing 1 page's controls: the first radio button's, the
 /// others following, the frame width's slider's and its two labels', the
-/// caret's pop-up's and slider's, and the "Line Wrap" radio buttons', which
-/// count up from the first's too.
+/// caret's pop-up's and slider's, and the "Line Wrap" radio buttons' and the
+/// checkboxes', which count up from the first's too.
 const CURRENT_LINE_TAG: isize = 0x0E_D800;
 const FRAME_WIDTH_TAG: isize = 0x0E_D810;
 const FRAME_WIDTH_LABEL_TAG: isize = 0x0E_D811;
@@ -591,6 +594,7 @@ const FRAME_WIDTH_VALUE_TAG: isize = 0x0E_D812;
 const CARET_TAG: isize = 0x0E_D813;
 const CARET_BLINK_TAG: isize = 0x0E_D814;
 const LINE_WRAP_TAG: isize = 0x0E_D820;
+const EDITING_CHECK_TAG: isize = 0x0E_D830;
 
 /// The panel around `tabs` and the category `list`, with a Close button below
 /// them. A tool window like the Find panel: it floats above the editor, which
@@ -655,7 +659,8 @@ fn build_panel(
 /// frame's width, a slider between its label and its value, enabled only
 /// while the frame is chosen; below it the "Caret Settings"
 /// ([`build_caret_box`]); and below that the "Line Wrap", a radio button for
-/// each of [`LINE_WRAP_CHOICES`]. Each control sends `actions`
+/// each of [`LINE_WRAP_CHOICES`]. Beside the boxes are the checkboxes of
+/// [`EDITING_CHECKS`]. Each control sends `actions`
 /// `codeppPrefsEditing:`, which runs [`editing_clicked`]; that shared action
 /// is also what makes the radio buttons of one box a group (see
 /// [`build_history_page`]).
@@ -727,6 +732,7 @@ fn build_editing_page(
         actions,
         mtm,
     );
+    let checks = build_editing_checks(page, height, config, actions, mtm);
 
     let controls = EditingControls {
         current_line,
@@ -736,9 +742,40 @@ fn build_editing_page(
         width_label,
         width_value,
         line_wrap,
+        checks,
     };
     show_frame_width(&controls);
     controls
+}
+
+/// The checkboxes of [`EDITING_CHECKS`], from the top of the page down, right
+/// of its boxes. One whose setting has no effect on macOS is greyed.
+fn build_editing_checks(
+    page: &NSView,
+    height: f64,
+    config: EditingConfig,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> [Retained<NSButton>; EDITING_CHECK_COUNT] {
+    let x = EDITING_BOX_WIDTH + MARGIN;
+    let width = page.frame().size.width - x;
+    let states = config.checks();
+    std::array::from_fn(|i| {
+        let spec = &EDITING_CHECKS[i];
+        #[allow(clippy::cast_precision_loss)] // a row of nine
+        let y = height - ROW * (i + 1) as f64;
+        let check = check_box(spec.label, x, y, width, mtm);
+        check.setState(isize::from(states[i]));
+        check.setTag(EDITING_CHECK_TAG + isize::try_from(i).unwrap_or(0));
+        check.setEnabled(spec.works_on.contains(&Platform::MacOs));
+        // SAFETY: as in `editing_radios`.
+        unsafe {
+            check.setTarget(Some(actions));
+            check.setAction(Some(sel!(codeppPrefsEditing:)));
+        }
+        page.addSubview(&check);
+        check
+    })
 }
 
 /// The bottom of row `row` in a box of the Editing 1 page, counted from its
@@ -890,6 +927,7 @@ fn editing_of(controls: &EditingControls) -> EditingConfig {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     // the slider's range is 50 to 2500
     config.set_caret_blink_slider(controls.caret_blink.doubleValue().round() as u32);
+    config.set_checks(controls.checks.each_ref().map(|check| check.state() != 0));
     config.clamp();
     config
 }
@@ -938,14 +976,16 @@ pub(crate) fn editing_clicked(control: &NSControl) {
         Some(width_label),
         Some(width_value),
         Some(line_wrap),
+        Some(checks),
     ) = (
-        tagged_radios(&root, CURRENT_LINE_TAG),
+        tagged_buttons(&root, CURRENT_LINE_TAG),
         caret,
         slider(CARET_BLINK_TAG),
         slider(FRAME_WIDTH_TAG),
         text(FRAME_WIDTH_LABEL_TAG),
         text(FRAME_WIDTH_VALUE_TAG),
-        tagged_radios(&root, LINE_WRAP_TAG),
+        tagged_buttons(&root, LINE_WRAP_TAG),
+        tagged_buttons(&root, EDITING_CHECK_TAG),
     )
     else {
         return;
@@ -958,6 +998,7 @@ pub(crate) fn editing_clicked(control: &NSControl) {
         width_label,
         width_value,
         line_wrap,
+        checks,
     });
     with_state(|st| {
         let (shell, mut ui) = st.split();
@@ -965,14 +1006,14 @@ pub(crate) fn editing_clicked(control: &NSControl) {
     });
 }
 
-/// The radio buttons under `root` whose tags count up from `first`, if all of
-/// them are there.
-fn tagged_radios<const N: usize>(root: &NSView, first: isize) -> Option<[Retained<NSButton>; N]> {
-    let radios: Vec<_> = (first..)
+/// The buttons under `root` whose tags count up from `first`, if all of them
+/// are there.
+fn tagged_buttons<const N: usize>(root: &NSView, first: isize) -> Option<[Retained<NSButton>; N]> {
+    let buttons: Vec<_> = (first..)
         .take(N)
         .filter_map(|tag| root.viewWithTag(tag)?.downcast::<NSButton>().ok())
         .collect();
-    radios.try_into().ok()
+    buttons.try_into().ok()
 }
 
 /// The height of a box with `rows` checkboxes on the Highlighting page.
@@ -1700,7 +1741,14 @@ pub(crate) mod smoke {
     pub(crate) fn every_category_can_be_read() {
         let mtm = MainThreadMarker::new().expect("the smoke binary owns the main thread");
         let actions = Actions::new(mtm);
-        let (panel, _controls) = build_dialog(&Preferences::default(), false, &actions, mtm);
+        let (panel, controls) = build_dialog(&Preferences::default(), false, &actions, mtm);
+        for check in &controls.editing.checks {
+            assert!(
+                check.intrinsicContentSize().width <= check.frame().size.width,
+                "\"{}\" is cut off",
+                check.title()
+            );
+        }
         let table = panel
             .initialFirstResponder()
             .and_then(|view| view.downcast::<NSTableView>().ok())

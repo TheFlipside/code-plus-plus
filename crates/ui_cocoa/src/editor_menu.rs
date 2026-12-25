@@ -93,8 +93,11 @@ pub(crate) fn rebuild(menu: &NSMenu, pane: Pane, actions: &Actions) {
         crate::command::later(0.0, crate::deliver_queued);
     }
     if let Some((editor, at)) = with_state(|st| click(st, pane)).flatten() {
-        // With no borrow held: it notifies.
-        editor.caret_to_right_click(at.0, at.1);
+        // A click here is in the text: the margins are a view of their own.
+        if !codepp_editor::editing::options().right_click_keeps_selection {
+            // With no borrow held: it notifies.
+            editor.caret_to_right_click(at.0, at.1);
+        }
     }
     let built = with_state(|st| {
         let tab = st

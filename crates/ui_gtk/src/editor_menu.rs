@@ -37,22 +37,32 @@ pub(crate) fn connect(view: &gtk::Widget, editor: EditorHandle, pane: Pane) {
         0,
     );
     // After Scintilla's own handler, which gives the view the keyboard and
-    // moves the caret to a click outside the selection.
-    view.connect_local("button-press-event", true, move |values| {
-        crate::at_callback_boundary("editor_menu:press", Some(false.to_value()), || {
-            let view = values.first()?.get::<gtk::Widget>().ok()?;
-            let event = values.get(1)?.get::<gtk::gdk::Event>().ok()?;
-            let press = event.downcast_ref::<gtk::gdk::EventButton>()?;
-            // Not a press on a scroll bar, which is a window of its own.
-            if press.button() != RIGHT_BUTTON || press.window() != view.window() {
-                return Some(false.to_value());
-            }
-            let (x, y) = press.root();
-            let at = (crate::tab_menu::clamp_px(x), crate::tab_menu::clamp_px(y));
-            request((pane, at, Some(event.clone())));
-            Some(true.to_value())
-        })
-    });
+    // moves the caret to a click outside the selection; and before it, for a
+    // click that is to leave both alone, which Scintilla then never hears of.
+    for after_scintilla in [false, true] {
+        view.connect_local("button-press-event", after_scintilla, move |values| {
+            crate::at_callback_boundary("editor_menu:press", Some(false.to_value()), || {
+                let view = values.first()?.get::<gtk::Widget>().ok()?;
+                let event = values.get(1)?.get::<gtk::gdk::Event>().ok()?;
+                let press = event.downcast_ref::<gtk::gdk::EventButton>()?;
+                // Not a press on a scroll bar, which is a window of its own.
+                if press.button() != RIGHT_BUTTON || press.window() != view.window() {
+                    return Some(false.to_value());
+                }
+                if !after_scintilla {
+                    let (x, _) = press.position();
+                    if !editor.right_click_keeps_selection(crate::tab_menu::clamp_px(x)) {
+                        return Some(false.to_value());
+                    }
+                    view.grab_focus();
+                }
+                let (x, y) = press.root();
+                let at = (crate::tab_menu::clamp_px(x), crate::tab_menu::clamp_px(y));
+                request((pane, at, Some(event.clone())));
+                Some(true.to_value())
+            })
+        });
+    }
     // Of the keys Scintilla has no use for. It keeps them from GTK's own
     // handler, which would send the `popup-menu` signal.
     view.connect_local("key-press-event", true, move |values| {
@@ -260,6 +270,17 @@ mod guards {
             !connect.contains("show("),
             "a handler shows the menu itself"
         );
+
+        // A click that leaves the selection alone is taken before Scintilla.
+        for part in [
+            "forafter_scintillain[false,true]{view.connect_local(",
+            ",after_scintilla,move|values|{",
+            "if!after_scintilla{let(x,_)=press.position();\
+             if!editor.right_click_keeps_selection(crate::tab_menu::clamp_px(x)){\
+             returnSome(false.to_value());}view.grab_focus();}",
+        ] {
+            assert!(connect.contains(part), "`{part}` is gone");
+        }
 
         let show = body(this, "show");
         let order = [

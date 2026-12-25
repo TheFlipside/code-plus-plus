@@ -395,6 +395,17 @@ pub(crate) enum Kind {
     Redraw,
 }
 
+/// Whether `hwnd` is one of the host's own controls: an editor view, the
+/// Document Map, the workspace tree, the Find-in-Files results, or a button
+/// of their panels.
+pub(crate) fn is_host_control(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    REGISTERED.with(|r| {
+        r.try_borrow()
+            .is_ok_and(|r| r.iter().any(|&(h, kind)| h == key && kind != Kind::Redraw))
+    })
+}
+
 /// Records one of the host's own controls, to be restyled at each scheme
 /// change, and styles it for the scheme in effect now.
 pub(crate) fn register(hwnd: HWND, kind: Kind) {

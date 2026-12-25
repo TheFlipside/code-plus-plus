@@ -27,6 +27,15 @@
 //!     <caret-width>1</caret-width>
 //!     <caret-blink-rate>600</caret-blink-rate>
 //!     <line-wrap>aligned</line-wrap>
+//!     <smooth-font>false</smooth-font>
+//!     <virtual-space>false</virtual-space>
+//!     <toggleable-fold-commands>false</toggleable-fold-commands>
+//!     <right-click-keeps-selection>false</right-click-keeps-selection>
+//!     <copy-line-without-selection>true</copy-line-without-selection>
+//!     <selected-text-color>false</selected-text-color>
+//!     <scroll-beyond-last-line>true</scroll-beyond-last-line>
+//!     <disable-advanced-scrolling>false</disable-advanced-scrolling>
+//!     <disable-selection-drag>false</disable-selection-drag>
 //!   </editing>
 //!   <edge>
 //!     <columns>80 100</columns>
@@ -87,17 +96,18 @@ pub struct Preferences {
     pub edge: EdgeConfig,
     /// Preferences → Editing 1 panel. A `config.xml` written before it
     /// existed gets the defaults: the current line's background
-    /// highlighted, a blinking line caret one pixel wide, and wrapped
-    /// lines aligned.
+    /// highlighted, a blinking line caret one pixel wide, wrapped lines
+    /// aligned, and of the checkboxes the two Notepad++ has on.
     #[serde(default)]
     pub editing: EditingConfig,
 }
 
-/// The Preferences → Editing 1 panel. So far its "Current Line Indicator",
-/// how the line the caret is in is marked, its "Caret Settings", and its
-/// "Line Wrap".
+/// The Preferences → Editing 1 panel: its "Current Line Indicator", how the
+/// line the caret is in is marked, its "Caret Settings", its "Line Wrap", and
+/// the checkboxes beside them ([`EDITING_CHECKS`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)] // one for each checkbox
 pub struct EditingConfig {
     /// How the caret's line is marked.
     #[serde(rename = "current-line-indicator")]
@@ -124,7 +134,131 @@ pub struct EditingConfig {
     /// Where the further rows of a wrapped line start.
     #[serde(rename = "line-wrap")]
     pub line_wrap: LineWrap,
+    /// Smooth the text's edges as for an LCD screen, and not as the system
+    /// does by default.
+    #[serde(rename = "smooth-font", deserialize_with = "off_unless_true")]
+    pub smooth_font: bool,
+    /// Let the caret go past the end of a line. What is typed there fills
+    /// the gap with spaces.
+    #[serde(rename = "virtual-space", deserialize_with = "off_unless_true")]
+    pub virtual_space: bool,
+    /// Let the commands that fold and unfold the current level undo each
+    /// other. Kept, but without effect until Code++ has those commands.
+    #[serde(
+        rename = "toggleable-fold-commands",
+        deserialize_with = "off_unless_true"
+    )]
+    pub toggleable_fold_commands: bool,
+    /// Leave the caret and the selection where they are on a right click in
+    /// the text.
+    #[serde(
+        rename = "right-click-keeps-selection",
+        deserialize_with = "off_unless_true"
+    )]
+    pub right_click_keeps_selection: bool,
+    /// Copy and cut the caret's whole line while nothing is selected.
+    #[serde(
+        rename = "copy-line-without-selection",
+        deserialize_with = "on_unless_false"
+    )]
+    pub copy_line: bool,
+    /// Give all selected text one color, in place of the syntax's.
+    #[serde(rename = "selected-text-color", deserialize_with = "off_unless_true")]
+    pub selected_text_color: bool,
+    /// Let the view scroll until the last line is its first.
+    #[serde(
+        rename = "scroll-beyond-last-line",
+        deserialize_with = "on_unless_false"
+    )]
+    pub scroll_beyond_last_line: bool,
+    /// Leave the mouse wheel to the window Windows gives it to, and not to
+    /// the one under the pointer.
+    #[serde(
+        rename = "disable-advanced-scrolling",
+        deserialize_with = "off_unless_true"
+    )]
+    pub disable_advanced_scrolling: bool,
+    /// Keep the mouse from dragging selected text elsewhere.
+    #[serde(
+        rename = "disable-selection-drag",
+        deserialize_with = "off_unless_true"
+    )]
+    pub disable_selection_drag: bool,
 }
+
+/// A platform with a Code++ of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+/// One of the Editing 1 page's checkboxes.
+pub struct EditingCheck {
+    pub label: &'static str,
+    /// The setting it shows and changes.
+    pub field: fn(&mut EditingConfig) -> &mut bool,
+    /// Where the setting has an effect. It is greyed elsewhere.
+    pub works_on: &'static [Platform],
+}
+
+/// How many checkboxes the Editing 1 page has.
+pub const EDITING_CHECK_COUNT: usize = 9;
+
+/// The Editing 1 page's checkboxes, from the top, with Notepad++'s words.
+/// Every backend builds its page from these.
+pub const EDITING_CHECKS: [EditingCheck; EDITING_CHECK_COUNT] = {
+    use Platform::{Linux, MacOs, Windows};
+    const fn check(
+        label: &'static str,
+        works_on: &'static [Platform],
+        field: fn(&mut EditingConfig) -> &mut bool,
+    ) -> EditingCheck {
+        EditingCheck {
+            label,
+            field,
+            works_on,
+        }
+    }
+    const ALL: &[Platform] = &[Windows, Linux, MacOs];
+    [
+        // GTK draws text as the desktop is set to.
+        check("Enable smooth font", &[Windows, MacOs], |c| {
+            &mut c.smooth_font
+        }),
+        check("Enable virtual space", ALL, |c| &mut c.virtual_space),
+        // There are no such commands yet.
+        check(
+            "Make current level folding/unfolding commands toggleable",
+            &[],
+            |c| &mut c.toggleable_fold_commands,
+        ),
+        check(
+            "Keep selection when right-click outside of selection",
+            ALL,
+            |c| &mut c.right_click_keeps_selection,
+        ),
+        check("Enable Copy/Cut Line without selection", ALL, |c| {
+            &mut c.copy_line
+        }),
+        check("Apply custom color to selected text foreground", ALL, |c| {
+            &mut c.selected_text_color
+        }),
+        check("Enable scrolling beyond last line", ALL, |c| {
+            &mut c.scroll_beyond_last_line
+        }),
+        // Elsewhere the wheel is always the pointer's window's.
+        check(
+            "Disable advanced scrolling feature due to touchpad issue",
+            &[Windows],
+            |c| &mut c.disable_advanced_scrolling,
+        ),
+        check("Disable selected text drag-and-drop", ALL, |c| {
+            &mut c.disable_selection_drag
+        }),
+    ]
+};
 
 /// Where the rows after the first of a wrapped line start, as
 /// [`LINE_WRAP_CHOICES`] offers it. The space ahead of them is only drawn:
@@ -268,11 +402,33 @@ impl Default for EditingConfig {
             // Notepad++'s.
             caret_blink_ms: 600,
             line_wrap: LineWrap::default(),
+            smooth_font: false,
+            virtual_space: false,
+            toggleable_fold_commands: false,
+            right_click_keeps_selection: false,
+            copy_line: true,
+            selected_text_color: false,
+            scroll_beyond_last_line: true,
+            disable_advanced_scrolling: false,
+            disable_selection_drag: false,
         }
     }
 }
 
 impl EditingConfig {
+    /// The checkboxes' states, in [`EDITING_CHECKS`]' order.
+    #[must_use]
+    pub fn checks(mut self) -> [bool; EDITING_CHECK_COUNT] {
+        std::array::from_fn(|i| *(EDITING_CHECKS[i].field)(&mut self))
+    }
+
+    /// Take the checkboxes' states, in [`EDITING_CHECKS`]' order.
+    pub fn set_checks(&mut self, checks: [bool; EDITING_CHECK_COUNT]) {
+        for (check, on) in EDITING_CHECKS.iter().zip(checks) {
+            *(check.field)(self) = on;
+        }
+    }
+
     /// The row of [`CURRENT_LINE_CHOICES`] that stands for these settings.
     #[must_use]
     pub fn current_line_row(self) -> usize {
@@ -379,6 +535,17 @@ fn blink_from_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Err
         None => {}
     }
     Ok(config.caret_blink_ms)
+}
+
+/// A checkbox that is off by default, as `config.xml` has it. Any other text
+/// than `true` is off, so a mistyped value costs only this field.
+fn off_unless_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(String::deserialize(d)?.trim() == "true")
+}
+
+/// As [`off_unless_true`], for one that is on by default.
+fn on_unless_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(String::deserialize(d)?.trim() != "false")
 }
 
 /// The whole number `text` is, if it is one.
@@ -1530,6 +1697,53 @@ mod tests {
         assert_eq!(config.caret_blink_ms, 50);
     }
 
+    /// Notepad++'s defaults, also with a `config.xml` from before the
+    /// checkboxes existed; each is kept under its own name and changes no
+    /// other setting; and a hand edit costs only the field it breaks.
+    #[test]
+    fn the_editing_checks_are_kept_in_config_xml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.xml");
+        let load = |inside: &str| {
+            let xml = format!(
+                "<?xml version=\"1.0\"?><preferences><editing>{inside}</editing></preferences>"
+            );
+            std::fs::write(&path, xml).expect("write");
+            Preferences::load(&path).expect("load").editing
+        };
+        let defaults = [false, false, false, false, true, false, true, false, false];
+        assert_eq!(load("<line-wrap>indent</line-wrap>").checks(), defaults);
+
+        let names = [
+            "smooth-font",
+            "virtual-space",
+            "toggleable-fold-commands",
+            "right-click-keeps-selection",
+            "copy-line-without-selection",
+            "selected-text-color",
+            "scroll-beyond-last-line",
+            "disable-advanced-scrolling",
+            "disable-selection-drag",
+        ];
+        for (i, name) in names.into_iter().enumerate() {
+            let mut flipped = defaults;
+            flipped[i] = !flipped[i];
+            let mut p = Preferences::default();
+            p.editing.set_checks(flipped);
+            assert_eq!(p.editing.checks(), flipped);
+            p.save(&path).expect("save");
+            let xml = std::fs::read_to_string(&path).expect("read");
+            let element = format!("<{name}>{}</{name}>", flipped[i]);
+            assert!(xml.contains(&element), "{element}");
+            assert_eq!(Preferences::load(&path).expect("load"), p);
+
+            let odd = load(&format!(
+                "<{name}>maybe</{name}><caret-width>3</caret-width>"
+            ));
+            assert_eq!((odd.checks(), odd.caret), (defaults, CaretShape::Three));
+        }
+    }
+
     /// Wrapped lines are aligned by default, also with a `config.xml` from
     /// before the setting existed or with a value no choice has; each radio
     /// button stands for its choice; and each choice round-trips.
@@ -1799,6 +2013,7 @@ mod tests {
                 caret: CaretShape::BlockAfter,
                 caret_blink_ms: 0,
                 line_wrap: LineWrap::Indent,
+                ..EditingConfig::default()
             },
             edge: EdgeConfig {
                 columns: vec![72, 80],

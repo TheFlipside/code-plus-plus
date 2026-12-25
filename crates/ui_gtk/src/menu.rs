@@ -3503,12 +3503,46 @@ pub(crate) fn on_redo() {
 }
 
 pub(crate) fn on_cut() {
-    editor_cmd(codepp_scintilla_sys::SCI_CUT);
+    clipboard(
+        "cut-clipboard",
+        codepp_editor::EditorHandle::cut,
+        codepp_scintilla_sys::SCI_CUT,
+    );
     refresh_tab_chrome();
 }
 
 pub(crate) fn on_copy() {
-    editor_cmd(codepp_scintilla_sys::SCI_COPY);
+    clipboard(
+        "copy-clipboard",
+        codepp_editor::EditorHandle::copy,
+        codepp_scintilla_sys::SCI_COPY,
+    );
+}
+
+/// Cut or Copy, whose keys the main window takes wherever its keyboard focus
+/// is. Only a view with the focus gives its caret's line, if the user wants
+/// that. A text field with the focus is sent its own `signal`, and with the
+/// focus elsewhere, in the workspace tree say, the editor gives what is
+/// selected and nothing else (`selection_only`).
+fn clipboard(signal: &str, in_editor: fn(&codepp_editor::EditorHandle), selection_only: u32) {
+    let Some((focus, in_view)) = with_state(|st| {
+        let focus = st.window.focused_widget();
+        let in_view = focus.is_some()
+            && codepp_shell::Pane::BOTH
+                .into_iter()
+                .any(|pane| st.view_widget(pane) == focus.as_ref());
+        (focus, in_view)
+    }) else {
+        return;
+    };
+    let field = focus.filter(|w| w.is::<gtk::Entry>() || w.is::<gtk::TextView>());
+    if let Some(field) = field {
+        field.emit_by_name::<()>(signal, &[]);
+    } else if in_view {
+        with_state(|st| in_editor(&st.editor()));
+    } else {
+        editor_cmd(selection_only);
+    }
 }
 
 pub(crate) fn on_paste() {

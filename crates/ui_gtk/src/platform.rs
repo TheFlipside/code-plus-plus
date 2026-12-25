@@ -872,11 +872,13 @@ impl UiPlatform for GtkUi {
 
     fn apply_editing(&mut self, editing: codepp_core::preferences::EditingConfig, preview: bool) {
         // The same views as the edge.
-        let colour = codepp_editor::theme::palette(self.colour_scheme).current_line;
+        let palette = codepp_editor::theme::palette(self.colour_scheme);
         for view in self.editor_views() {
+            let colour = palette.current_line;
             codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
             codepp_editor::theme::apply_caret(&view, editing);
             codepp_editor::theme::apply_line_wrap(&view, editing);
+            codepp_editor::editing::apply(&view, editing, palette.selected_text);
         }
     }
 
@@ -1153,8 +1155,8 @@ pub(crate) mod doc_binding_tests {
     fn the_second_view_is_styled_with_the_main_one_and_used_in_its_place() {
         use codepp_core::styles::{StyleEntry, Styles};
         use codepp_scintilla_sys::{
-            SCI_GETCARETLINEFRAME, SCI_GETCARETPERIOD, SCI_GETEDGECOLUMN, SCI_GETWRAPINDENTMODE,
-            SCI_STYLEGETSIZE, SC_WRAPINDENT_INDENT, STYLE_LINENUMBER,
+            SCI_GETCARETLINEFRAME, SCI_GETCARETPERIOD, SCI_GETDRAGDROPENABLED, SCI_GETEDGECOLUMN,
+            SCI_GETWRAPINDENTMODE, SCI_STYLEGETSIZE, SC_WRAPINDENT_INDENT, STYLE_LINENUMBER,
         };
         let mut ui = fixture();
         assert!(!ui.use_pane(Pane::Second), "no second view yet");
@@ -1181,6 +1183,7 @@ pub(crate) mod doc_binding_tests {
                 frame_width: 3,
                 caret_blink_ms: 700,
                 line_wrap: codepp_core::preferences::LineWrap::Indent,
+                disable_selection_drag: true,
                 ..codepp_core::preferences::EditingConfig::default()
             },
             false,
@@ -1188,6 +1191,7 @@ pub(crate) mod doc_binding_tests {
         for (what, view) in [("main", ui.main_editor), ("second", second)] {
             assert_eq!(view.send(SCI_GETCARETLINEFRAME, 0, 0), 3, "{what}");
             assert_eq!(view.send(SCI_GETCARETPERIOD, 0, 0), 700, "{what}");
+            assert_eq!(view.send(SCI_GETDRAGDROPENABLED, 0, 0), 0, "{what}");
             assert_eq!(
                 view.send(SCI_GETWRAPINDENTMODE, 0, 0),
                 SC_WRAPINDENT_INDENT as isize,

@@ -210,8 +210,8 @@ pub(crate) fn carry_out(command: &HostCommand) {
         H::OpenRecentFile(index) => crate::open_recent_at(*index),
         H::Undo => edit(sci::SCI_UNDO),
         H::Redo => edit(sci::SCI_REDO),
-        H::Cut => edit(sci::SCI_CUT),
-        H::Copy => edit(sci::SCI_COPY),
+        H::Cut => cut(),
+        H::Copy => copy(),
         H::Paste => edit(sci::SCI_PASTE),
         H::Delete => edit(sci::SCI_CLEAR),
         H::SelectAll => edit(sci::SCI_SELECTALL),
@@ -277,6 +277,17 @@ pub(crate) fn carry_out(command: &HostCommand) {
 fn edit(message: u32) {
     crate::editor_cmd(message);
     crate::refresh_tab_chrome();
+}
+
+/// Cut from the view in front.
+pub(crate) fn cut() {
+    with_state(|st| st.editor().cut());
+    crate::refresh_tab_chrome();
+}
+
+/// Copy from the view in front.
+pub(crate) fn copy() {
+    with_state(|st| st.editor().copy());
 }
 
 /// Flip one View setting. The tags are `toggle_view_setting_by_tag`'s.

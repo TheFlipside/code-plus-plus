@@ -114,6 +114,7 @@ mod tab_menu;
 mod toolbar;
 mod udl_editor;
 mod updater;
+mod view_input;
 
 // UDL container-lexer painting was lifted to `codepp_editor::udl_paint`
 // (Phase 5) so the GTK/Cocoa backends share one copy — the same move the
@@ -151,9 +152,9 @@ use codepp_plugin_host::{
 use codepp_scintilla_sys::{
     ScintillaDirectFunction, Scintilla_RegisterClasses, CARETSTYLE_INVISIBLE, SCI_ADDUNDOACTION,
     SCI_BEGINUNDOACTION, SCI_CANREDO, SCI_CANUNDO, SCI_CLEAR, SCI_COLOURISE, SCI_CONVERTEOLS,
-    SCI_COPY, SCI_CREATEDOCUMENT, SCI_CUT, SCI_DOCLINEFROMVISIBLE, SCI_ENDUNDOACTION,
-    SCI_GETCOLUMN, SCI_GETCURRENTPOS, SCI_GETDIRECTFUNCTION, SCI_GETDIRECTPOINTER,
-    SCI_GETDOCPOINTER, SCI_GETFIRSTVISIBLELINE, SCI_GETINDENTATIONGUIDES, SCI_GETLENGTH,
+    SCI_CREATEDOCUMENT, SCI_DOCLINEFROMVISIBLE, SCI_ENDUNDOACTION, SCI_GETCOLUMN,
+    SCI_GETCURRENTPOS, SCI_GETDIRECTFUNCTION, SCI_GETDIRECTPOINTER, SCI_GETDOCPOINTER,
+    SCI_GETFIRSTVISIBLELINE, SCI_GETFONTQUALITY, SCI_GETINDENTATIONGUIDES, SCI_GETLENGTH,
     SCI_GETLINECOUNT, SCI_GETMODIFY, SCI_GETOVERTYPE, SCI_GETSELECTIONEND, SCI_GETSELECTIONS,
     SCI_GETSELECTIONSTART, SCI_GETSELTEXT, SCI_GETTEXT, SCI_GETVIEWEOL, SCI_GETVIEWWS,
     SCI_GETWRAPMODE, SCI_GETZOOM, SCI_GOTOLINE, SCI_GOTOPOS, SCI_LINEFROMPOSITION, SCI_LINESCROLL,
@@ -1046,6 +1047,7 @@ unsafe fn capture_editor(hwnd: HWND) -> windows::core::Result<EditorHandle> {
 fn configure_editor_view(editor: &EditorHandle) {
     // The context menu is `editor_menu`'s.
     editor.send(SCI_USEPOPUP, SC_POPUP_NEVER as usize, 0);
+    view_input::install(editor);
     // Horizontal scroll: by default Scintilla seeds scrollWidth
     // at 2000 px and never shrinks it, so the user can scroll
     // far past the end of any visible line into empty space.
@@ -2870,11 +2872,13 @@ impl UiPlatform for Win32Ui {
 
     fn apply_editing(&mut self, editing: codepp_core::preferences::EditingConfig, preview: bool) {
         // The same views as the edge.
-        let colour = codepp_editor::theme::palette(scheme::current()).current_line;
+        let palette = codepp_editor::theme::palette(scheme::current());
         for view in self.editor_views() {
+            let colour = palette.current_line;
             codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
             codepp_editor::theme::apply_caret(&view, editing);
             codepp_editor::theme::apply_line_wrap(&view, editing);
+            codepp_editor::editing::apply(&view, editing, palette.selected_text);
         }
     }
 
@@ -3491,13 +3495,10 @@ impl UiPlatform for Win32Ui {
         // and non-antialiased gives "smoothing off" an
         // observable on-screen effect.
         //
-        // Scintilla doesn't expose a `SCI_GETFONTQUALITY` peer in
-        // the public message set, so we shadow the state in a
-        // process-wide atomic. Both views get the same quality
-        // — the shadow is correct as long as the chrome doesn't
-        // race the plugin call (UI-thread-only invariant, same
-        // as the chrome toggles).
-        let prev = SMOOTH_FONT_STATE.load(std::sync::atomic::Ordering::Relaxed);
+        // Any other quality counts as smooth before, the system's own
+        // among them, which Preferences → Editing 1 gives the views too.
+        let was = self.editor.send(SCI_GETFONTQUALITY, 0, 0);
+        let prev = was != SC_EFF_QUALITY_NON_ANTIALIASED as isize;
         let quality = if smooth {
             SC_EFF_QUALITY_LCD_OPTIMIZED
         } else {
@@ -3506,7 +3507,6 @@ impl UiPlatform for Win32Ui {
         for view in self.editor_views() {
             view.send(SCI_SETFONTQUALITY, quality as usize, 0);
         }
-        SMOOTH_FONT_STATE.store(smooth, std::sync::atomic::Ordering::Relaxed);
         prev
     }
 
@@ -28449,17 +28449,19 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     | ID_EDIT_DELETE | ID_EDIT_SELECTALL => {
                         if let Some(state) = state_from_hwnd(hwnd) {
                             let editor = state.editor();
-                            let sci_msg = match cmd_u16 {
-                                ID_EDIT_UNDO => SCI_UNDO,
-                                ID_EDIT_REDO => SCI_REDO,
-                                ID_EDIT_CUT => SCI_CUT,
-                                ID_EDIT_COPY => SCI_COPY,
-                                ID_EDIT_PASTE => SCI_PASTE,
-                                ID_EDIT_DELETE => SCI_CLEAR,
-                                ID_EDIT_SELECTALL => SCI_SELECTALL,
-                                _ => unreachable!(),
+                            let send = |message| {
+                                editor.send(message, 0, 0);
                             };
-                            editor.send(sci_msg, 0, 0);
+                            match cmd_u16 {
+                                ID_EDIT_UNDO => send(SCI_UNDO),
+                                ID_EDIT_REDO => send(SCI_REDO),
+                                ID_EDIT_CUT => editor.cut(),
+                                ID_EDIT_COPY => editor.copy(),
+                                ID_EDIT_PASTE => send(SCI_PASTE),
+                                ID_EDIT_DELETE => send(SCI_CLEAR),
+                                ID_EDIT_SELECTALL => send(SCI_SELECTALL),
+                                _ => unreachable!(),
+                            }
                         }
                     }
                     // Begin/End Select — the two-press selection.
@@ -30554,20 +30556,6 @@ fn remeasure_menu_bar_plus(hwnd: HWND) {
 /// process-wide static is sufficient — there's no second thread that
 /// could reasonably observe a different value.
 pub(crate) static PLUGIN_CALL_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Shadow of Scintilla's font-quality state. Scintilla's public
-/// message set lacks a `SCI_GETFONTQUALITY` peer, so the previous
-/// value `NPPM_SETSMOOTHFONT` reports has to be tracked here.
-/// Both editor views get the same one and the chrome runs on the UI
-/// thread, so a process-wide atomic is sufficient — same model as
-/// `PLUGIN_CALL_ACTIVE`. Default `true` matches Scintilla's
-/// `SC_EFF_QUALITY_DEFAULT` start state, which on modern Windows
-/// resolves to LCD-optimised / `ClearType` — the same pixel
-/// rendering the user sees before any plugin call runs. A plugin
-/// that calls `NPPM_SETSMOOTHFONT(TRUE)` on a fresh launch
-/// therefore reads back the correct previous-state TRUE rather
-/// than a misleading FALSE.
-static SMOOTH_FONT_STATE: AtomicBool = AtomicBool::new(true);
 
 /// RAII guard that flips [`PLUGIN_CALL_ACTIVE`] on for the duration
 /// of a plugin call. Drop unconditionally clears the flag, including
@@ -36955,7 +36943,7 @@ mod panel_focus_guards {
 }
 
 #[cfg(test)]
-mod view_position_tests {
+pub(crate) mod view_position_tests {
     //! The editor's read and apply of a view position, against a real
     //! Scintilla control. The shell keeps one per tab and puts it back
     //! after it binds a tab's document, because `SCI_SETDOCPOINTER` clears
@@ -39919,11 +39907,13 @@ mod occurrence_tests {
             view.can_do()
         };
         let word = at(1, 1);
-        assert!(word.style_token && word.style_one_token && !word.copy && !word.cut);
+        // Copy and Cut take the caret's line; Delete does not.
+        assert!(word.style_token && word.style_one_token && word.copy && word.cut);
+        assert!(!word.delete);
         let none = at(4, 4);
         assert!(!none.style_token && !none.style_one_token);
         let part = at(0, 2);
-        assert!(part.style_token && part.copy && part.cut && !part.undo);
+        assert!(part.style_token && part.copy && part.cut && part.delete && !part.undo);
         view.send(sci("SCI_REPLACESEL"), 0, c"x".as_ptr() as isize);
         assert!(view.can_do().undo && !view.can_do().redo);
         view.send(sci("SCI_UNDO"), 0, 0);
@@ -39931,7 +39921,14 @@ mod occurrence_tests {
         view.send(sci("SCI_SETREADONLY"), 1, 0);
         let locked = at(0, 2);
         assert!(locked.copy && locked.style_token);
-        assert!(!locked.cut && !locked.paste && !locked.redo);
+        assert!(!locked.cut && !locked.delete && !locked.paste && !locked.redo);
+        let copies_a_selection_only = codepp_core::preferences::EditingConfig {
+            copy_line: false,
+            ..Default::default()
+        };
+        codepp_editor::editing::apply(view, copies_a_selection_only, 0);
+        view.send(sci("SCI_SETREADONLY"), 0, 0);
+        assert!(!at(1, 1).copy && !at(1, 1).cut && at(0, 2).cut);
 
         // A right click takes the caret along, but not out of a selection.
         let click = |pos: isize| {

@@ -6032,6 +6032,8 @@ mod source_invariants {
             "menu.removeAllItems();",
             "if!crate::state::state_is_free()||crate::drains_are_held(){return;}",
             "crate::panes::go_to_pane(pane)",
+            "if!codepp_editor::editing::options().right_click_keeps_selection{\
+             editor.caret_to_right_click(at.0,at.1);}",
             ".filter(|_|st.shell.front_pane()==pane)?",
             "fill(menu,&items,&mutcommands,actions,mtm);",
         ];
@@ -6042,6 +6044,34 @@ mod source_invariants {
         assert!(!choose.contains("carry_out"), "run inside the menu's loop");
         assert!(squash(fn_body(menu, "run_chosen"))
             .contains("ifcrate::quitting()||!crate::is_in_front(pane,tab){"));
+    }
+
+    /// Cut and Copy, from the menu bar, the toolbar and the context menu,
+    /// take the caret's line where the settings ask for it, which Scintilla's
+    /// own actions never do; and they stay the standard actions wherever else
+    /// the keyboard is.
+    #[test]
+    fn cut_and_copy_in_an_editor_are_code_plus_plus_own() {
+        let squash = |body: String| code_only(&body).replace(char::is_whitespace, "");
+        let (menu, command) = (include_str!("menu.rs"), include_str!("command.rs"));
+        for (own, standard) in [("Cut", "cut"), ("Copy", "copy")] {
+            let action = format!("codepp{own}:");
+            assert!(squash(fn_body(menu, "build_edit_menu")).contains(&action));
+            assert!(include_str!("toolbar.rs").contains(&format!("Some(sel!({action}))")));
+            assert!(squash(fn_body(menu, standard)).contains(&format!(
+                "clipboard(sel!({standard}:),sender,crate::command::{standard});"
+            )));
+            assert!(squash(fn_body(menu, "validate")).contains(&format!(
+                "action==sel!({action}){{returnclipboard_works(sel!({standard}:),"
+            )));
+            assert!(
+                squash(fn_body(command, "carry_out")).contains(&format!("H::{own}=>{standard}(),"))
+            );
+            assert!(squash(fn_body(command, standard))
+                .contains(&format!("with_state(|st|st.editor().{standard}());")));
+        }
+        assert!(squash(fn_body(menu, "clipboard"))
+            .contains("ifcrate::panes::editor_has_keyboard(){in_editor();}elseif"));
     }
 
     /// Both editor views tell one callback, which knows which of them it is:

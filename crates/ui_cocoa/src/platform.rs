@@ -443,11 +443,13 @@ impl UiPlatform for CocoaUi {
 
     fn apply_editing(&mut self, editing: codepp_core::preferences::EditingConfig, preview: bool) {
         // The same views as the edge.
-        let colour = codepp_editor::theme::palette(self.colour_scheme).current_line;
+        let palette = codepp_editor::theme::palette(self.colour_scheme);
         for view in self.editor_views() {
+            let colour = palette.current_line;
             codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
             crate::caret::apply(&view, editing);
             codepp_editor::theme::apply_line_wrap(&view, editing);
+            codepp_editor::editing::apply(&view, editing, palette.selected_text);
         }
     }
 

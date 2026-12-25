@@ -85,7 +85,7 @@ pub fn editor_menu(can: CanDo, scheme: ColourScheme) -> Vec<EditorMenuItem> {
         entry("Cut", H::Cut, can.cut),
         entry("Copy", H::Copy, can.copy),
         entry("Paste", H::Paste, can.paste),
-        entry("Delete", H::Delete, can.cut),
+        entry("Delete", H::Delete, can.delete),
         Separator,
         entry("Select All", H::SelectAll, true),
         Separator,
@@ -162,6 +162,7 @@ mod tests {
     fn the_styles_follow_the_edit_commands() {
         let can = CanDo {
             undo: true,
+            cut: true,
             copy: true,
             style_token: true,
             style_one_token: true,
@@ -171,7 +172,7 @@ mod tests {
 Undo
 [Redo]
 -
-[Cut]
+Cut
 Copy
 [Paste]
 [Delete]
