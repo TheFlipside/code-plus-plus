@@ -103,7 +103,7 @@ pub(crate) fn show(window: &gtk::Window) {
         (response == gtk::ResponseType::Accept).then(|| read_styles(&controls, &entry, scheme));
 
     // SAFETY: created here and never handed out — same idiom as the other
-    // GTK modals (Preferences, About, Plugin Manager).
+    // GTK modals (About, Plugin Manager).
     unsafe {
         dialog.destroy();
     }

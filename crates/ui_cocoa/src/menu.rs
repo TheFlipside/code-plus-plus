@@ -73,9 +73,7 @@ define_class!(
         /// In the edge field, Return starts a line rather than ending the
         /// edit, as in the other backends' several-line field; every other
         /// command, and every other field, goes on as AppKit would. Not yet
-        /// run on AppKit: if the alert's default button takes Return as its
-        /// key equivalent first, this is never asked, and Return closes the
-        /// dialog instead.
+        /// run on AppKit.
         #[unsafe(method(control:textView:doCommandBySelector:))]
         fn control_do_command(
             &self,
@@ -129,15 +127,31 @@ define_class!(
             });
         }
 
-        /// The main window's close button: on this single-window editor,
-        /// the user quitting — answered by quitting rather than closing.
-        /// See [`crate::main_window_should_close`]. A panic lets the
-        /// window close, which still quits, the old way round.
+        /// The Preferences window's close, which stores what it shows,
+        /// or the main window's close button: on this single-window
+        /// editor, the user quitting — answered by quitting rather than
+        /// closing. See [`crate::main_window_should_close`]. A panic lets
+        /// the window close, which still quits, the old way round.
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
             crate::at_callback_boundary("window:shouldClose", true, || {
-                crate::main_window_should_close(sender)
+                crate::preferences::should_close(sender)
+                    .unwrap_or_else(|| crate::main_window_should_close(sender))
             })
+        }
+
+        /// A window closed without being asked first: the Preferences
+        /// panel stores what it shows, if it has not.
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, notification: &NSNotification) {
+            crate::at_callback_boundary("window:willClose", (), || {
+                let window = notification
+                    .object()
+                    .and_then(|object| object.downcast::<NSWindow>().ok());
+                if let Some(window) = window {
+                    crate::preferences::should_close(&window);
+                }
+            });
         }
     }
 
@@ -231,6 +245,10 @@ define_class!(
         #[unsafe(method(codeppCloseCurrentTab:))]
         fn close_current_tab(&self, _sender: Option<&NSObject>) {
             crate::at_callback_boundary("menu:close_current_tab", (), || {
+                // ⌘W closes the window that has the keys, not a tab behind it.
+                if crate::preferences::close_if_key() {
+                    return;
+                }
                 crate::action_close_tab();
             });
         }
@@ -717,11 +735,11 @@ define_class!(
             });
         }
 
-        /// A "Current Line Indicator" radio button or the width's slider in
-        /// the Preferences dialog. Sharing it groups the radio buttons too.
-        #[unsafe(method(codeppPrefsCurrentLine:))]
-        fn prefs_current_line(&self, sender: Option<&NSControl>) {
-            crate::at_callback_boundary("menu:prefsCurrentLine", (), || {
+        /// A control of the Preferences dialog's Editing 1 page. Sharing it
+        /// groups the radio buttons too.
+        #[unsafe(method(codeppPrefsEditing:))]
+        fn prefs_editing(&self, sender: Option<&NSControl>) {
+            crate::at_callback_boundary("menu:prefsEditing", (), || {
                 if let Some(control) = sender {
                     crate::preferences::editing_clicked(control);
                 }

@@ -608,18 +608,24 @@ mod guards {
         assert!(swap < active && active < redraw, "{apply}");
     }
 
-    /// A changed choice in Preferences is applied once the dialog's borrow
-    /// has ended.
+    /// A changed choice in Preferences is applied once the settings are
+    /// stored, that borrow has ended and the dialog has gone.
     #[test]
     fn a_new_choice_in_preferences_is_checked() {
         let src = production();
-        let handler = body_from(&src, "fnhandle_preferences_menu(");
-        let set = handler
-            .find("shell.set_preferences(&mutui,new)")
-            .expect("the preferences are stored");
-        let check = handler
-            .find("scheme::check(hwnd)")
-            .expect("the scheme is checked");
-        assert!(set < check);
+        assert!(
+            body_from(&src, "fnstore_preferences(").contains("shell.set_preferences(&mutui,new);")
+        );
+        let closed = body_from(&src, "fnpreferences_closed(");
+        let changed = closed.find("ifappearance_changed{").expect("the question");
+        assert!(closed[changed..].contains("unsafe{scheme::check(hwnd)};"));
+        let dialog = squashed(include_str!("preferences.rs"));
+        let steps = [
+            "=store(hwnd){",
+            "DestroyWindow(hwnd);",
+            "crate::preferences_closed(owner,appearance_changed);",
+        ]
+        .map(|step| dialog.find(step).expect(step));
+        assert!(steps.is_sorted(), "{steps:?}");
     }
 }

@@ -4,7 +4,8 @@
 //! list on the left and the selected category's page on the right. Six
 //! categories today, in the Win32 list's order and with its names —
 //! **Editing 1** ([`codepp_core::preferences::EditingConfig`]), the
-//! "Current Line Indicator" so far; **Margins/Border/Edge** ([`codepp_core::preferences::EdgeConfig`]), the
+//! "Current Line Indicator" and the "Caret Settings" so far;
+//! **Margins/Border/Edge** ([`codepp_core::preferences::EdgeConfig`]), the
 //! "Vertical Edge Settings": the columns the editor marks, and
 //! "Background mode"; **Recent Files History**
 //! ([`codepp_core::preferences::RecentFilesHistoryConfig`]),
@@ -33,15 +34,19 @@
 //! Control labels and frame captions match the Win32 pages exactly,
 //! including the negative-sense "Don't check at launch time" checkbox.
 
+use std::cell::RefCell;
+
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
     HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
-    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CURRENT_LINE_CHOICES,
-    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
-    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
-    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
-    HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
-    MIN_CURRENT_LINE_FRAME_WIDTH,
+    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL,
+    CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL, CARET_CHOICES,
+    CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE,
+    CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
+    EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY,
+    FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT,
+    MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
 };
 use gtk::prelude::*;
 
@@ -99,6 +104,10 @@ struct EditingControls {
     current_line: [gtk::RadioButton; CURRENT_LINE_CHOICES.len()],
     /// The frame's width.
     frame_width: gtk::Scale,
+    /// The caret, in [`CARET_CHOICES`]' order.
+    caret: gtk::ComboBoxText,
+    /// The caret's blink rate.
+    caret_blink: gtk::Scale,
 }
 
 /// The Margins/Border/Edge page's controls.
@@ -141,44 +150,86 @@ struct Body {
     controls: Controls,
 }
 
-/// Show the modal Preferences dialog. Reads the current preferences,
-/// presents them a category at a time, and on Close writes the (clamped)
-/// result back through `Shell::set_preferences`.
+/// The dialog while it is open.
+struct Open {
+    dialog: gtk::Dialog,
+    controls: Controls,
+    /// The settings it was opened on.
+    current: Preferences,
+}
+
+thread_local! {
+    static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
+}
+
+/// Open the Preferences dialog on the current settings, or bring the open
+/// one to the front. It is not modal: as Notepad++'s, it stays open beside
+/// the editor, where a change can be tried.
 pub(crate) fn show(window: &gtk::Window) {
+    let open = OPEN.with(|open| open.borrow().as_ref().map(|open| open.dialog.clone()));
+    if let Some(open) = open {
+        open.present();
+        return;
+    }
     let Some((current, can_self_update)) =
         with_state(|st| (st.shell.preferences.clone(), st.shell.can_self_update()))
     else {
         return;
     };
     let (dialog, controls) = build_dialog(window, &current, can_self_update);
-    run_frozen(&dialog);
-    // Every close — the button, Esc, the window's own close — reads back,
-    // as on Win32.
-    let updated = read_back(&controls, &current);
+    dialog.connect_response(|_, _| {
+        crate::at_callback_boundary("preferences:response", (), close);
+    });
+    // Esc and the window's own close. `Stop`: `close` destroys the dialog,
+    // or keeps it.
+    dialog.connect_delete_event(|_, _| {
+        crate::at_callback_boundary(
+            "preferences:delete_event",
+            gtk::glib::Propagation::Stop,
+            || {
+                close();
+                gtk::glib::Propagation::Stop
+            },
+        )
+    });
+    let open = Open {
+        dialog,
+        controls,
+        current,
+    };
+    OPEN.with(|slot| *slot.borrow_mut() = Some(open));
+}
 
-    // SAFETY: built by `build_dialog` for this call and never handed out —
-    // same idiom as the other GTK modals (About, Plugin Manager).
+/// Close the dialog, if it is open, and store what it shows. It stays open
+/// if that cannot be done now, so that nothing is lost. A quit calls this
+/// too, since it can come with the dialog open.
+pub(crate) fn close() {
+    let Some(open) = OPEN.with(|open| open.borrow_mut().take()) else {
+        return;
+    };
+    let updated = read_back(&open.controls, &open.current);
+    // Written only on an actual change (the next Recent-Files-menu open
+    // reflects it, and the next start's restore reads the guard).
+    // `set_preferences` clamps and writes through to the config file.
+    let stored = with_state(|st| {
+        let (shell, mut ui) = st.split();
+        if updated != open.current {
+            shell.set_preferences(&mut ui, updated);
+        }
+        // The Editing 1 page's preview ends.
+        shell.apply_editor_preferences(&mut ui);
+    });
+    if stored.is_none() {
+        OPEN.with(|slot| *slot.borrow_mut() = Some(open));
+        return;
+    }
+    let dialog = open.dialog;
+    // SAFETY: built by `build_dialog` and held by `OPEN` alone, which no
+    // longer has it.
     unsafe {
         dialog.destroy();
     }
-
-    // Persist only on an actual change (the next Recent-Files-menu open
-    // reflects it, and the next start's restore reads the guard).
-    // `set_preferences` clamps and writes through to the config file.
-    with_state(|st| {
-        let (shell, mut ui) = st.split();
-        if updated != current {
-            shell.set_preferences(&mut ui, updated);
-        }
-        // The dialog previewed the edge and the current line's indicator
-        // without storing them: put the stored ones back, whatever was
-        // stored.
-        shell.apply_editor_preferences(&mut ui);
-    });
     crate::menu::refresh_highlights();
-    // Unfrozen now: apply anything a worker completed while the modal
-    // held the main loop.
-    crate::drain_shell();
 }
 
 /// Build the dialog over `window`, seeded from `current`, and show it with
@@ -192,7 +243,7 @@ fn build_dialog(
     let dialog = gtk::Dialog::with_buttons(
         Some("Preferences"),
         Some(window),
-        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        gtk::DialogFlags::DESTROY_WITH_PARENT,
         &[("_Close", gtk::ResponseType::Close)],
     );
     dialog.set_default_size(DIALOG_W, DIALOG_H);
@@ -207,24 +258,11 @@ fn build_dialog(
     dialog.show_all();
     // The Win32 dialog sets focus on its list when it opens. GTK would
     // pick the first focusable widget, which is the list only while
-    // nothing focusable is packed ahead of it, so set it here too. The
-    // dialog is already showing, so `run` does not show it again and
-    // leaves the focus where this puts it.
+    // nothing focusable is packed ahead of it, so set it here too.
     if let Some(row) = body.list.selected_row() {
         row.grab_focus();
     }
     (dialog, body.controls)
-}
-
-/// Run `dialog`'s modal loop with the drain frozen. `run` spins a nested
-/// main loop, where a worker's wake would drain the shell under the
-/// modal — the Plugin Manager's reason too. Nothing the dialog reads back
-/// comes from live shell state, so today the worst case would be a stale
-/// value; frozen, it stays that way as the dialog grows. The caller
-/// flushes once the dialog is gone.
-fn run_frozen(dialog: &gtk::Dialog) {
-    let _freeze = crate::DrainFreeze::new();
-    dialog.run();
 }
 
 /// Build the dialog's content, seeded from `current`: the category list
@@ -321,11 +359,71 @@ fn category_list(stack: &gtk::Stack) -> (gtk::ScrolledWindow, gtk::ListBox) {
     (scroll, list)
 }
 
-/// The Editing 1 page: a frame with "Current Line Indicator" centred in its
-/// top line, holding a radio button for each of [`CURRENT_LINE_CHOICES`] and
-/// the frame's width, a slider with its value beside it, sensitive only while
-/// the frame is chosen. Every change is shown on the editor at once
-/// ([`preview_current_line`]). Returns the page and its controls.
+/// A slider over the whole numbers from `min` to `max`, at `value`, which the
+/// arrow keys move by one and Page Up and Down by `page`.
+fn whole_number_scale(min: u32, max: u32, page: u32, value: u32) -> gtk::Scale {
+    let (min, max) = (f64::from(min), f64::from(max));
+    let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, max, 1.0);
+    scale.set_increments(1.0, f64::from(page));
+    // Whole numbers only, said last: `set_draw_value(false)` switches the
+    // rounding of a drag off again.
+    scale.set_draw_value(false);
+    scale.set_round_digits(0);
+    scale.set_size_request(100, -1);
+    scale.set_value(f64::from(value));
+    scale
+}
+
+/// The "Caret Settings" frame of the Editing 1 page: a drop-down of
+/// [`CARET_CHOICES`], and the blink rate, a slider from "F" to "S". Returns
+/// the frame, the drop-down and the slider.
+fn caret_frame(config: EditingConfig) -> (gtk::Frame, gtk::ComboBoxText, gtk::Scale) {
+    let caret = gtk::ComboBoxText::new();
+    for (label, _) in CARET_CHOICES {
+        caret.append_text(label);
+    }
+    caret.set_active(u32::try_from(config.caret_row()).ok());
+    let blink = whole_number_scale(
+        FASTEST_CARET_BLINK_MS,
+        SLOWEST_CARET_BLINK_MS,
+        CARET_BLINK_PAGE_MS,
+        config.caret_blink_slider(),
+    );
+    let ends = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let end = |text| gtk::Label::new(Some(text));
+    ends.pack_start(&end(CARET_BLINK_FAST_LABEL), false, false, 0);
+    ends.pack_start(&blink, false, false, 0);
+    ends.pack_start(&end(CARET_BLINK_SLOW_LABEL), false, false, 0);
+
+    let grid = gtk::Grid::new();
+    grid.set_column_spacing(6);
+    grid.set_row_spacing(6);
+    for (row, text) in (0..).zip([CARET_WIDTH_LABEL, CARET_BLINK_LABEL]) {
+        let label = gtk::Label::new(Some(text));
+        label.set_xalign(1.0);
+        grid.attach(&label, 0, row, 1, 1);
+    }
+    caret.set_halign(gtk::Align::Start);
+    grid.attach(&caret, 1, 0, 1, 1);
+    grid.attach(&ends, 1, 1, 1, 1);
+    let section = section_box();
+    section.pack_start(&grid, false, false, 0);
+    (editing_frame(CARET_FRAME_TITLE, &section), caret, blink)
+}
+
+/// A frame of the Editing 1 page, `title` centred in its top line.
+fn editing_frame(title: &str, section: &gtk::Box) -> gtk::Frame {
+    let frame = framed(title, section);
+    frame.set_label_align(0.5, 0.5);
+    frame
+}
+
+/// The Editing 1 page: a frame "Current Line Indicator", holding a radio
+/// button for each of [`CURRENT_LINE_CHOICES`] and the frame's width, a
+/// slider with its value beside it, sensitive only while the frame is chosen;
+/// and below it the "Caret Settings" ([`caret_frame`]). Every change is given
+/// to the editor at once ([`preview_editing`]). Returns the page and its
+/// controls.
 fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
     let section = section_box();
     let first = gtk::RadioButton::with_label(CURRENT_LINE_CHOICES[0].0);
@@ -340,18 +438,12 @@ fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
     });
     current_line[config.current_line_row()].set_active(true);
 
-    let frame_width = gtk::Scale::with_range(
-        gtk::Orientation::Horizontal,
-        f64::from(MIN_CURRENT_LINE_FRAME_WIDTH),
-        f64::from(MAX_CURRENT_LINE_FRAME_WIDTH),
-        1.0,
+    let frame_width = whole_number_scale(
+        MIN_CURRENT_LINE_FRAME_WIDTH,
+        MAX_CURRENT_LINE_FRAME_WIDTH,
+        1,
+        config.frame_width,
     );
-    // The label beside it shows the value. Whole widths only, said last:
-    // `set_draw_value(false)` switches the rounding of a drag off again.
-    frame_width.set_draw_value(false);
-    frame_width.set_round_digits(0);
-    frame_width.set_size_request(100, -1);
-    frame_width.set_value(f64::from(config.frame_width));
     let value = gtk::Label::new(Some(&config.frame_width.to_string()));
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     row.set_margin_start(24);
@@ -366,31 +458,58 @@ fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
     row.set_sensitive(config.frame_width_applies());
     section.pack_start(&row, false, false, 0);
 
+    let (caret_frame, caret, caret_blink) = caret_frame(config);
+
     let controls = EditingControls {
         current_line,
         frame_width,
+        caret,
+        caret_blink,
     };
+    connect_editing(&controls, row, value);
+
+    // One below the other and equally wide, at the page's left.
+    let frames = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    frames.set_halign(gtk::Align::Start);
+    let current_line = editing_frame(CURRENT_LINE_FRAME_TITLE, &section);
+    frames.pack_start(&current_line, false, false, 0);
+    frames.pack_start(&caret_frame, false, false, 0);
+    let page = page_box();
+    page.pack_start(&frames, false, false, 0);
+    (page, controls)
+}
+
+/// Give the editor what the Editing 1 page shows with every change of its
+/// `controls`, and show the frame's width in `value`, sensitive with its
+/// `row` only while the frame is chosen.
+fn connect_editing(controls: &EditingControls, row: gtk::Box, value: gtk::Label) {
     let radios = controls
         .current_line
         .each_ref()
         .map(gtk::RadioButton::downgrade);
     let scale = controls.frame_width.downgrade();
+    let caret = controls.caret.downgrade();
+    let caret_blink = controls.caret_blink.downgrade();
     let changed = move || {
         let radios: Vec<_> = radios
             .iter()
             .filter_map(gtk::glib::WeakRef::upgrade)
             .collect();
-        if let (Ok(current_line), Some(frame_width)) = (
+        if let (Ok(current_line), Some(frame_width), Some(caret), Some(caret_blink)) = (
             <[_; CURRENT_LINE_CHOICES.len()]>::try_from(radios),
             scale.upgrade(),
+            caret.upgrade(),
+            caret_blink.upgrade(),
         ) {
             let config = editing_of(&EditingControls {
                 current_line,
                 frame_width,
+                caret,
+                caret_blink,
             });
             row.set_sensitive(config.frame_width_applies());
             value.set_text(&config.frame_width.to_string());
-            preview_current_line(config);
+            preview_editing(config);
         }
     };
     for radio in &controls.current_line {
@@ -404,16 +523,15 @@ fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
             });
         });
     }
-    controls.frame_width.connect_value_changed(move |_| {
-        crate::at_callback_boundary("preferences:current-line:width", (), &changed);
+    for scale in [&controls.frame_width, &controls.caret_blink] {
+        let changed = changed.clone();
+        scale.connect_value_changed(move |_| {
+            crate::at_callback_boundary("preferences:editing:scale", (), &changed);
+        });
+    }
+    controls.caret.connect_changed(move |_| {
+        crate::at_callback_boundary("preferences:editing:caret", (), &changed);
     });
-
-    let frame = framed(CURRENT_LINE_FRAME_TITLE, &section);
-    frame.set_label_align(0.5, 0.5);
-    frame.set_halign(gtk::Align::Start);
-    let page = page_box();
-    page.pack_start(&frame, false, false, 0);
-    (page, controls)
 }
 
 /// The settings the Editing 1 page's controls show.
@@ -430,15 +548,19 @@ fn editing_of(controls: &EditingControls) -> EditingConfig {
     {
         config.set_current_line_row(row);
     }
+    if let Some(row) = controls.caret.active() {
+        config.set_caret_row(row as usize);
+    }
+    config.set_caret_blink_slider(controls.caret_blink.value().round() as u32);
     config
 }
 
-/// Mark the editor's current line as `config` asks for at once, without
-/// storing it, as [`preview_edge`] does the edge.
-fn preview_current_line(config: EditingConfig) {
+/// Give the editor what `config` asks for at once, as [`preview_edge`] does
+/// the edge.
+fn preview_editing(config: EditingConfig) {
     with_state(|st| {
         let (shell, mut ui) = st.split();
-        shell.preview_current_line(&mut ui, config);
+        shell.preview_editing(&mut ui, config);
     });
 }
 
@@ -602,10 +724,8 @@ fn field_text(view: &gtk::TextView) -> String {
         .unwrap_or_default()
 }
 
-/// Show the edge the page holds on the editor at once, without storing it:
-/// Close stores it, through `Shell::set_preferences`. The dialog's modal
-/// loop holds no borrow of the state, so the state can be had here; with
-/// none, as in the display tests, nothing happens.
+/// Show the edge the page holds on the editor at once; closing the dialog
+/// stores it. With no state, as in the display tests, nothing happens.
 fn preview_edge(view: &gtk::TextView, check: &gtk::CheckButton) {
     let mut edge = EdgeConfig::default();
     edge.set_columns_text(&field_text(view));
@@ -903,7 +1023,7 @@ fn framed(title: &str, child: &impl IsA<gtk::Widget>) -> gtk::Frame {
 pub(crate) mod dialog_tests {
     use super::{build_content, build_dialog, read_back, Body};
     use codepp_core::preferences::{
-        CurrentLineIndicator, EditingConfig, Preferences, RecentFileDisplayMode,
+        CaretShape, CurrentLineIndicator, EditingConfig, Preferences, RecentFileDisplayMode,
         AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
         EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
     };
@@ -973,6 +1093,7 @@ pub(crate) mod dialog_tests {
             find(dialog.upcast_ref()).expect("the dialog holds a category list");
         let row = list.selected_row().expect("a row is selected");
         assert_eq!(dialog.focused_widget(), Some(row.upcast()));
+        assert!(!dialog.is_modal(), "the editor stays usable beside it");
         // SAFETY: both built for this test and never handed out.
         unsafe {
             dialog.destroy();
@@ -1027,6 +1148,8 @@ pub(crate) mod dialog_tests {
         select(list, 0);
         c.editing.current_line[2].set_active(true);
         c.editing.frame_width.set_value(5.0);
+        c.editing.caret.set_active(Some(4));
+        c.editing.caret_blink.set_value(2500.0);
         // And on the Margins/Border/Edge page.
         select(list, 1);
         c.edge.columns.buffer().expect("a buffer").set_text("80");
@@ -1071,6 +1194,8 @@ pub(crate) mod dialog_tests {
             EditingConfig {
                 current_line: CurrentLineIndicator::Frame,
                 frame_width: 5,
+                caret: CaretShape::Block,
+                caret_blink_ms: 0,
             }
         );
         assert_eq!(got.edge.columns, [80]);
@@ -1133,6 +1258,8 @@ pub(crate) mod dialog_tests {
         let active = |i: usize| c.current_line[i].is_active();
         assert!(active(1) && !active(0) && !active(2));
         assert!(!c.frame_width.is_sensitive(), "a background has no width");
+        assert!(c.caret.is_sensitive() && c.caret_blink.is_sensitive());
+        assert_eq!((c.caret.active(), c.caret_blink.value()), (Some(1), 600.0));
         assert_eq!(
             c.frame_width.round_digits(),
             0,
@@ -1328,6 +1455,8 @@ pub(crate) mod dialog_tests {
         flipped.misc.auto_updater = !flipped.misc.auto_updater;
         flipped.editing.current_line = CurrentLineIndicator::Frame;
         flipped.editing.frame_width = 6;
+        flipped.editing.caret = CaretShape::BlockAfter;
+        flipped.editing.caret_blink_ms = 0;
         flipped.edge.set_columns_text("72 80 100");
         flipped.edge.background_mode = true;
 
@@ -1337,6 +1466,8 @@ pub(crate) mod dialog_tests {
 
         let mut limits = Preferences::default();
         limits.editing.current_line = CurrentLineIndicator::None;
+        limits.editing.caret = CaretShape::Hidden;
+        limits.editing.caret_blink_ms = 50;
         let h = &mut limits.recent_files_history;
         h.display_mode = RecentFileDisplayMode::CustomMaxLength;
         h.max_entries = MAX_ENTRIES_LIMIT;

@@ -712,6 +712,39 @@ pub fn apply_current_line(
     editor.send(SCI_SETCARETLINEVISIBLEALWAYS, usize::from(preview), 0);
 }
 
+/// The messages that give a Scintilla view the caret `editing` asks for
+/// (Preferences → Editing 1), each with its `wparam`: [`apply_caret`] sends
+/// them, and so does `ui_cocoa::caret` for the view whose caret it draws.
+#[must_use]
+pub fn caret_messages(editing: codepp_core::preferences::EditingConfig) -> [(u32, usize); 3] {
+    use codepp_core::preferences::CaretShape;
+    use codepp_scintilla_sys::{
+        CARETSTYLE_BLOCK, CARETSTYLE_BLOCK_AFTER, CARETSTYLE_LINE, SCI_SETCARETPERIOD,
+        SCI_SETCARETSTYLE, SCI_SETCARETWIDTH,
+    };
+    // A block's width is the character's, but with 0 Scintilla draws none.
+    let (style, width) = match editing.caret {
+        CaretShape::Hidden => (CARETSTYLE_LINE, 0),
+        CaretShape::One => (CARETSTYLE_LINE, 1),
+        CaretShape::Two => (CARETSTYLE_LINE, 2),
+        CaretShape::Three => (CARETSTYLE_LINE, 3),
+        CaretShape::Block => (CARETSTYLE_BLOCK, 1),
+        CaretShape::BlockAfter => (CARETSTYLE_BLOCK | CARETSTYLE_BLOCK_AFTER, 1),
+    };
+    [
+        (SCI_SETCARETSTYLE, style),
+        (SCI_SETCARETWIDTH, width),
+        (SCI_SETCARETPERIOD, editing.caret_blink_ms as usize),
+    ]
+}
+
+/// Give `editor` the caret `editing` asks for. View state, like the edge.
+pub fn apply_caret(editor: &EditorHandle, editing: codepp_core::preferences::EditingConfig) {
+    for (message, wparam) in caret_messages(editing) {
+        editor.send(message, wparam, 0);
+    }
+}
+
 /// Margin index for line numbers. Scintilla exposes 5 margins;
 /// margin 0 is the conventional line-number slot, with margin 1
 /// reserved for symbols/bookmarks and margin 2 for fold markers

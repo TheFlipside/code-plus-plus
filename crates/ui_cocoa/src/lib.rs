@@ -3570,6 +3570,8 @@ pub(crate) fn quit() {
     if QUITTING.with(|q| q.replace(true)) {
         return;
     }
+    // It can be open, and what it shows is stored as closing it would.
+    at_callback_boundary("lib:quit:preferences", false, preferences::store_open);
     at_callback_boundary("lib:quit:capture", (), capture_ui_state_to_shell);
     // A boundary of its own, so it holds even if the capture panicked:
     // either way a plugin's shutdown handler must not get to change what
@@ -9063,6 +9065,7 @@ let msg = \"found scintilla_cocoa_new() calls\";
         // Each step's whole call, so two steps merged into one boundary —
         // where a panic in the first would skip the second — fail here.
         let steps = [
+            r#"at_callback_boundary("lib:quit:preferences", false, preferences::store_open);"#,
             r#"at_callback_boundary("lib:quit:capture", (), capture_ui_state_to_shell);"#,
             r#"at_callback_boundary("lib:quit:freeze", (), dock::freeze_session);"#,
             r#"at_callback_boundary("lib:quit:notify", (), plugin::notify_shutdown);"#,

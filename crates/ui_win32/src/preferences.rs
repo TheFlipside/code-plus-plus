@@ -1,13 +1,14 @@
 //! Settings → Preferences… dialog.
 //!
-//! N++-style modal Preferences window built on the standard
+//! N++-style modeless Preferences window built on the standard
 //! `#32770` dialog class via [`crate::dlgtemplate`]. Layout matches
 //! N++'s Preferences box: left-side category listbox + right-side
 //! per-category panel + bottom Close button.
 //!
 //! Seven categories today: **Editing 1**
 //! (`codepp_core::preferences::EditingConfig`), which holds the "Current
-//! Line Indicator" so far; **Margins/Border/Edge**, which holds the
+//! Line Indicator" and the "Caret Settings" so far;
+//! **Margins/Border/Edge**, which holds the
 //! "Vertical Edge Settings" (`codepp_core::preferences::EdgeConfig`): the
 //! columns the editor marks with a line, and "Background mode", which
 //! colours the text past a single column instead; **Recent Files
@@ -30,14 +31,13 @@
 //! in [`PrefsState::pages`], which the listbox selection switches
 //! between.
 //!
-//! **Return value.** [`show_preferences_dialog`] returns
-//! `Some(Preferences)` when the user closed via the Close button
-//! or Esc *after* changing something (or even without changing;
-//! we always emit the read-back), and `None` if the dialog
-//! couldn't be created (window-class register failure, alloc
-//! failure). The Shell's `set_preferences` handles the persist
-//! + side-effects; this module never touches disk directly.
+//! **It stays open beside the editor**, as Notepad++'s does, so a change
+//! can be tried there. The Editing 1 page's settings and the edge are
+//! shown at once; every close hands all of the settings to
+//! [`crate::store_preferences`], and so does a quit with the dialog open
+//! ([`store_open`]). This module never touches disk directly.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use windows::core::{HSTRING, PCWSTR};
@@ -57,12 +57,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled,
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_TAB};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, EndDialog, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, SendMessageW, SetWindowLongPtrW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, CBS_DROPDOWNLIST,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, DLGC_WANTALLKEYS, DLGC_WANTTAB, GWLP_USERDATA, HMENU,
-    IDCANCEL, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
-    MSG, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
+    CreateWindowExW, DestroyWindow, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, BM_GETCHECK,
+    BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, DLGC_WANTALLKEYS, DLGC_WANTTAB,
+    GWLP_USERDATA, HMENU, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL,
+    LB_SETCURSEL, MSG, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
     WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_HSCROLL, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY,
     WM_SETFONT, WM_SETTEXT, WS_BORDER, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_GROUP,
     WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -71,12 +71,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
     HighlightingFrame, Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES, APPEARANCE_HELP,
-    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CURRENT_LINE_CHOICES,
-    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
-    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
-    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
-    HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
-    MIN_CURRENT_LINE_FRAME_WIDTH,
+    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL,
+    CARET_BLINK_LABEL, CARET_BLINK_PAGE_MS, CARET_BLINK_SLOW_LABEL, CARET_CHOICES,
+    CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE,
+    CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
+    EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY,
+    FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT,
+    MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
 };
 
 use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
@@ -88,7 +90,7 @@ const PREFS_CLIENT_W: i32 = 720;
 const PREFS_CLIENT_H: i32 = 440;
 
 /// Control ids. Kept in the 900..=999 block so they never
-/// collide with the main window's menu ids or the other modal
+/// collide with the main window's menu ids or the other
 /// dialogs' control ids (Style Configurator uses 800..=899).
 const IDC_PREFS_CATEGORY_LIST: u16 = 900;
 const IDC_PREFS_ENABLED: u16 = 901;
@@ -109,6 +111,8 @@ const IDC_PREFS_EDGE_UNDERLINE: u16 = 915;
 const IDC_PREFS_FRAME_WIDTH_LABEL: u16 = 916;
 const IDC_PREFS_FRAME_WIDTH: u16 = 917;
 const IDC_PREFS_FRAME_WIDTH_VALUE: u16 = 918;
+const IDC_PREFS_CARET_WIDTH: u16 = 950;
+const IDC_PREFS_CARET_BLINK: u16 = 951;
 /// The "Current Line Indicator" radio buttons, in [`CURRENT_LINE_CHOICES`]'
 /// order.
 const IDC_PREFS_CURRENT_LINE_FIRST: u16 = 940;
@@ -154,13 +158,11 @@ With this off, every saved command runs, as in Notepad++.";
 /// — same Stacked-Borrows-safe pattern the print preview
 /// module uses.
 struct PrefsState {
-    /// Snapshot the caller handed us; the "as it was when we
-    /// opened" baseline. Mutated in place by control callbacks
-    /// so the read-back on Close is trivially "just return
-    /// prefs".
+    /// The settings as they were when the dialog opened, mutated in
+    /// place by control callbacks, and stored as it closes.
     prefs: Preferences,
-    /// The window the dialog is centred on, read by
-    /// `populate_controls` during `WM_INITDIALOG`.
+    /// The main window: the dialog is centred on it, and hands it the
+    /// settings.
     owner_hwnd: HWND,
     /// Child HWNDs, cached so control callbacks don't need to
     /// re-query via `GetDlgItem` on every read/write.
@@ -199,24 +201,59 @@ struct PrefsState {
     pages: [Vec<HWND>; CATEGORIES.len()],
 }
 
-/// Show the Preferences dialog modally. On close returns the
-/// updated [`Preferences`] snapshot; the caller (`Shell`) is
-/// responsible for persistence and any side-effect actions
-/// (e.g. clearing the recent-files list when the feature was
-/// disabled).
-///
-/// Returns `None` when the dialog could not be created
-/// (`DialogBoxIndirectParamW` failure, allocation failure). Every
-/// other close path — Close button, Esc, or System Menu → Close —
-/// returns `Some(prefs)` with whatever values the controls held at
-/// close time.
-pub fn show_preferences_dialog(
+thread_local! {
+    /// The dialog while it is open: set by [`show_preferences_dialog`],
+    /// cleared by its `WM_NCDESTROY`. Here and not in the window's state,
+    /// so that the dialog's procedure needs no borrow of that to clear it.
+    static OPEN: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+/// The Preferences dialog, while it is open: for the message loop, which
+/// gives it its keys.
+pub(crate) fn open_dialog() -> Option<HWND> {
+    OPEN.with(Cell::get)
+}
+
+/// Store what the dialog shows, if it is open. For a quit, which does not
+/// close it first.
+pub(crate) fn store_open() {
+    if let Some(hwnd) = open_dialog() {
+        // SAFETY: a live dialog of this module's, on its thread.
+        unsafe {
+            store(hwnd);
+        }
+    }
+}
+
+/// Take the controls' values and have the main window store them. `None`
+/// if it could not; otherwise the main window, and whether the
+/// appearance changed.
+unsafe fn store(hwnd: HWND) -> Option<(HWND, bool)> {
+    unsafe {
+        sync_state_from_controls(hwnd);
+        let state_ptr = state_from(hwnd)?;
+        // Copied out first: storing them can send the dialog messages.
+        let (owner, prefs) = ((*state_ptr).owner_hwnd, (*state_ptr).prefs.clone());
+        crate::store_preferences(owner, prefs).map(|appearance| (owner, appearance))
+    }
+}
+
+/// Open the Preferences dialog beside `main_hwnd`, showing `current`, or
+/// bring the open one to the front. The Close button, Esc and the title
+/// bar's X all store what it shows.
+pub(crate) fn show_preferences_dialog(
     main_hwnd: HWND,
     current: Preferences,
     can_self_update: bool,
-) -> Option<Preferences> {
+) {
     unsafe {
-        let instance = GetModuleHandleW(None).ok()?;
+        if let Some(open) = open_dialog() {
+            let _ = SetForegroundWindow(open);
+            return;
+        }
+        let Ok(instance) = GetModuleHandleW(None) else {
+            return;
+        };
 
         // Box up an empty state so the pointer is stable across the
         // `WM_INITDIALOG` callback. Fields are patched in by
@@ -256,25 +293,26 @@ pub fn show_preferences_dialog(
         )
         .finish();
 
-        let _ = dlgtemplate::run_modal(
+        // The dialog owns the state from its `WM_INITDIALOG` on, and its
+        // `WM_NCDESTROY` frees it. A failed creation leaks it: whether it
+        // was freed then cannot be told from here.
+        let Some(dialog) = dlgtemplate::create_modeless(
             instance,
             &template,
             main_hwnd,
             Some(prefs_dlg_proc),
             state_ptr as isize,
-        );
-
-        // Read back the mutated Prefs before dropping the Box.
-        let result = state_ptr.as_ref().map(|state_ref| state_ref.prefs.clone());
-        if let Some(state_ref) = state_ptr.as_ref() {
-            if !state_ref.edge_underline_brush.is_invalid() {
-                let _ = DeleteObject(state_ref.edge_underline_brush.into());
-            }
+        ) else {
+            tracing::error!("could not create the Preferences dialog");
+            return;
+        };
+        OPEN.with(|open| open.set(Some(dialog)));
+        let _ = ShowWindow(dialog, SW_SHOW);
+        // The category list has the focus, so that Tab goes on to the
+        // page's controls and Shift+Tab to Close.
+        if let Some(state_ptr) = state_from(dialog) {
+            let _ = SetFocus(Some((*state_ptr).hwnd_category));
         }
-        // Reclaim + drop the state box. Ownership was never handed
-        // off — GWLP_USERDATA is a bare pointer.
-        drop(Box::from_raw(state_ptr));
-        result
     }
 }
 
@@ -305,27 +343,20 @@ unsafe extern "system" fn prefs_dlg_proc(
         match msg {
             WM_INITDIALOG => {
                 // The dialog manager hands our
-                // `DialogBoxIndirectParamW` param straight through
+                // `CreateDialogIndirectParamW` param straight through
                 // as `lparam`; park it in GWLP_USERDATA for every
-                // subsequent callback.
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0);
-                if lparam.0 == 0 {
-                    let _ = EndDialog(hwnd, IDCANCEL.0 as isize);
-                    return 1;
+                // subsequent callback. Once only: a second one, which
+                // only another program would send, has no state to give.
+                if lparam.0 == 0 || state_from(hwnd).is_some() {
+                    return 0;
                 }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, lparam.0);
                 // Populate the child controls, cache their HWNDs,
                 // and prime their values from the current
                 // Preferences snapshot.
                 populate_controls(hwnd);
                 crate::dark_dialogs::adopt_host_dialog(hwnd);
-                // Focus goes to the category listbox so the initial
-                // Tab order feels natural (Tab -> panel controls,
-                // Shift-Tab -> Close). Focusing Close would look
-                // strange for a dialog the user just opened.
-                if let Some(state_ptr) = state_from(hwnd) {
-                    let _ = SetFocus(Some((*state_ptr).hwnd_category));
-                }
-                // FALSE: focus was assigned above.
+                // FALSE: `show_preferences_dialog` sets the focus.
                 0
             }
             WM_CTLCOLORSTATIC
@@ -379,9 +410,12 @@ unsafe extern "system" fn prefs_dlg_proc(
                 dialog_face_brush().0 as isize
             }
             WM_HSCROLL => {
-                let slider = GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_FRAME_WIDTH));
-                if slider.is_ok_and(|slider| slider.0 as isize == lparam.0) {
-                    current_line_changed(hwnd);
+                let is = |id: u16| {
+                    GetDlgItem(Some(hwnd), i32::from(id))
+                        .is_ok_and(|slider| slider.0 as isize == lparam.0)
+                };
+                if is(IDC_PREFS_FRAME_WIDTH) || is(IDC_PREFS_CARET_BLINK) {
+                    editing_changed(hwnd);
                     return 1;
                 }
                 0
@@ -412,7 +446,17 @@ unsafe extern "system" fn prefs_dlg_proc(
                 0
             }
             WM_NCDESTROY => {
+                OPEN.with(|open| open.set(None));
+                let state_ptr = state_from(hwnd);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if let Some(state_ptr) = state_ptr {
+                    // The box `show_preferences_dialog` made, freed once:
+                    // the slot that named it is empty now.
+                    let state = Box::from_raw(state_ptr);
+                    if !state.edge_underline_brush.is_invalid() {
+                        let _ = DeleteObject(state.edge_underline_brush.into());
+                    }
+                }
                 0
             }
             // No `WM_CLOSE` arm: `DefDlgProc` turns the title-bar X
@@ -461,15 +505,15 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
     unsafe {
         match effective {
             IDC_PREFS_CLOSE => {
-                sync_state_from_controls(hwnd);
-                // `EndDialog` unwinds the dialog manager's modal
-                // loop and hands activation back to the owner. The
-                // pre-migration `close_prefs` had to do the
-                // `SetForegroundWindow(owner)` half by hand,
-                // because destroying an owned popup that holds the
-                // foreground could leave the app behind another
-                // window.
-                let _ = EndDialog(hwnd, IDCANCEL.0 as isize);
+                // It stays open if the settings cannot be stored now, so
+                // that nothing is lost: the main window's state is out of
+                // reach while a plugin call holds it.
+                if let Some((owner, appearance_changed)) = store(hwnd) {
+                    // Nothing here is read after this: `WM_NCDESTROY`
+                    // frees the dialog's state.
+                    let _ = DestroyWindow(hwnd);
+                    crate::preferences_closed(owner, appearance_changed);
+                }
             }
             IDC_PREFS_ENABLED
             | IDC_PREFS_IN_SUBMENU
@@ -504,7 +548,11 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
             IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST
                 if u32::from(notify) == BN_CLICKED =>
             {
-                current_line_changed(hwnd);
+                editing_changed(hwnd);
+            }
+            // Past the dialog procedure's filter as the auto-updater's is.
+            IDC_PREFS_CARET_WIDTH if notify == CBN_SELCHANGE => {
+                editing_changed(hwnd);
             }
             IDC_PREFS_HIGHLIGHTING_FIRST..=IDC_PREFS_HIGHLIGHTING_LAST
                 if u32::from(notify) == BN_CLICKED =>
@@ -609,8 +657,8 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
     }
 }
 
-/// Take what the "Current Line Indicator" controls show into `editing`. A
-/// control that is not there changes nothing.
+/// Take what the Editing 1 page's controls show into `editing`. A control
+/// that is not there changes nothing.
 unsafe fn read_editing(hwnd: HWND, editing: &mut EditingConfig) {
     unsafe {
         for (row, id) in (IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST).enumerate() {
@@ -623,13 +671,26 @@ unsafe fn read_editing(hwnd: HWND, editing: &mut EditingConfig) {
             editing.frame_width = u32::try_from(width).unwrap_or(editing.frame_width);
             editing.clamp();
         }
+        if let Ok(combo) = GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_CARET_WIDTH)) {
+            // No row selected is -1, which is no row.
+            let row = SendMessageW(combo, CB_GETCURSEL, None, None).0;
+            if let Ok(row) = usize::try_from(row) {
+                editing.set_caret_row(row);
+            }
+        }
+        if let Ok(slider) = GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_CARET_BLINK)) {
+            let position = SendMessageW(slider, crate::TBM_GETPOS, None, None).0;
+            if let Ok(position) = u32::try_from(position) {
+                editing.set_caret_blink_slider(position);
+            }
+        }
     }
 }
 
-/// A "Current Line Indicator" radio button was clicked or the width's slider
-/// moved: take it, show the width and whether it applies, and mark the
-/// editor's line so at once, without storing it.
-unsafe fn current_line_changed(hwnd: HWND) {
+/// A control of the Editing 1 page was changed: take it, show the frame's
+/// width and whether it applies, and give the editor the settings at once,
+/// without storing them.
+unsafe fn editing_changed(hwnd: HWND) {
     unsafe {
         sync_state_from_controls(hwnd);
         let Some(state_ptr) = state_from(hwnd) else {
@@ -638,7 +699,7 @@ unsafe fn current_line_changed(hwnd: HWND) {
         // Copied out: the preview reaches the main window's state, not this.
         let (owner, editing) = ((*state_ptr).owner_hwnd, (*state_ptr).prefs.editing);
         show_frame_width(hwnd, editing);
-        crate::preview_current_line(owner, editing);
+        crate::preview_editing(owner, editing);
     }
 }
 
@@ -1379,11 +1440,10 @@ unsafe fn populate_controls(hwnd: HWND) {
     }
 }
 
-/// The Editing 1 page: a frame captioned "Current Line Indicator" holding a
-/// radio button for each of [`CURRENT_LINE_CHOICES`] and the frame's width, a
-/// slider with its label and value: Notepad++'s, pixel for pixel. Created
-/// hidden; returns its controls for [`PrefsState::pages`], which are found
-/// again by their ids.
+/// The Editing 1 page: the "Current Line Indicator" and the "Caret Settings",
+/// one below the other: laid out as Notepad++'s, but for a drop-down wide
+/// enough for "Block After". Created hidden; returns its controls for
+/// [`PrefsState::pages`], which are found again by their ids.
 unsafe fn build_editing_page(
     hwnd: HWND,
     editing: EditingConfig,
@@ -1391,26 +1451,51 @@ unsafe fn build_editing_page(
     panel_x: i32,
     panel_y: i32,
 ) -> Vec<HWND> {
-    const FRAME_W: i32 = 225;
-    const FRAME_H: i32 = 120;
-    const CAPTION_H: i32 = 18;
-    const RADIO_Y: i32 = 16;
-    const RADIO_H: i32 = 22;
-    const ROW_H: i32 = 25;
-    const WIDTH_Y: i32 = 92;
+    const CARET_FRAME_Y: i32 = 130;
     unsafe {
-        let caption = format!(" {CURRENT_LINE_FRAME_TITLE} ");
+        let mut page = build_current_line_frame(hwnd, editing, font, panel_x, panel_y);
+        page.extend(build_caret_frame(
+            hwnd,
+            editing,
+            font,
+            panel_x,
+            panel_y + CARET_FRAME_Y,
+        ));
+        for &control in &page {
+            set_font(control, font);
+        }
+        show_frame_width(hwnd, editing);
+        page
+    }
+}
+
+/// The width of the Editing 1 page's frames.
+const EDITING_FRAME_W: i32 = 225;
+
+/// A frame of the Editing 1 page, `height` tall, with `title` centred in its
+/// top line.
+unsafe fn editing_frame(
+    hwnd: HWND,
+    title: &str,
+    font: HFONT,
+    x: i32,
+    y: i32,
+    height: i32,
+) -> [HWND; 2] {
+    const CAPTION_H: i32 = 18;
+    unsafe {
+        let caption = format!(" {title} ");
         let caption_w = text_metrics(hwnd, font, &caption).0 + 2;
-        let mut page = vec![
+        [
             create_child(
                 hwnd,
                 windows::core::w!("STATIC"),
                 None,
                 WS_CHILD | WINDOW_STYLE(SS_ETCHEDFRAME),
-                panel_x,
-                panel_y,
-                FRAME_W,
-                FRAME_H,
+                x,
+                y,
+                EDITING_FRAME_W,
+                height,
                 0,
             ),
             // As wide as its text, so the line shows on both sides of it.
@@ -1419,13 +1504,132 @@ unsafe fn build_editing_page(
                 windows::core::w!("STATIC"),
                 Some(&caption),
                 WS_CHILD | WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE),
-                panel_x + (FRAME_W - caption_w) / 2,
-                panel_y - CAPTION_H / 2,
+                x + (EDITING_FRAME_W - caption_w) / 2,
+                y - CAPTION_H / 2,
                 caption_w,
                 CAPTION_H,
                 0,
             ),
-        ];
+        ]
+    }
+}
+
+/// A slider of the Editing 1 page from `min` to `max`, at `position`. A click
+/// beside its thumb moves it by `step`.
+unsafe fn editing_slider(
+    hwnd: HWND,
+    id: u16,
+    (x, y): (i32, i32),
+    (min, max): (u32, u32),
+    step: u32,
+    position: u32,
+) -> HWND {
+    unsafe {
+        let slider = create_child(
+            hwnd,
+            windows::core::w!("msctls_trackbar32"),
+            None,
+            WS_CHILD | WS_TABSTOP | WS_GROUP | WINDOW_STYLE(TBS_BOTH | TBS_NOTICKS),
+            x,
+            y,
+            86,
+            22,
+            id,
+        );
+        for (msg, wparam, lparam) in [
+            (crate::TBM_SETRANGE, 1, min | (max << 16)),
+            (TBM_SETPAGESIZE, 0, step),
+            (crate::TBM_SETPOS, 1, position),
+        ] {
+            SendMessageW(
+                slider,
+                msg,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(lparam as isize)),
+            );
+        }
+        slider
+    }
+}
+
+/// The "Caret Settings": a drop-down of [`CARET_CHOICES`], and the blink
+/// rate, a slider from "F" to "S".
+unsafe fn build_caret_frame(
+    hwnd: HWND,
+    editing: EditingConfig,
+    font: HFONT,
+    x: i32,
+    y: i32,
+) -> Vec<HWND> {
+    const FRAME_H: i32 = 76;
+    const WIDTH_Y: i32 = 24;
+    const BLINK_Y: i32 = 50;
+    unsafe {
+        let text = |text: &str, style: u32, left: i32, top: i32, width: i32| {
+            create_child(
+                hwnd,
+                windows::core::w!("STATIC"),
+                Some(text),
+                WS_CHILD | WINDOW_STYLE(style),
+                x + left,
+                y + top,
+                width,
+                16,
+                0,
+            )
+        };
+        let mut page = editing_frame(hwnd, CARET_FRAME_TITLE, font, x, y, FRAME_H).to_vec();
+        page.push(text(CARET_WIDTH_LABEL, SS_RIGHT, 28, WIDTH_Y, 56));
+        // Its height is that of the dropped list, as the auto-updater's.
+        let combo = create_child(
+            hwnd,
+            windows::core::w!("COMBOBOX"),
+            None,
+            WS_CHILD | WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            x + 93,
+            y + WIDTH_Y - 4,
+            82,
+            160,
+            IDC_PREFS_CARET_WIDTH,
+        );
+        for (label, _) in CARET_CHOICES {
+            add_combo_string(combo, label);
+        }
+        SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(editing.caret_row())), None);
+        page.push(combo);
+        page.push(text(CARET_BLINK_LABEL, SS_RIGHT, 4, BLINK_Y, 80));
+        page.push(text(CARET_BLINK_FAST_LABEL, SS_RIGHT, 86, BLINK_Y, 18));
+        page.push(editing_slider(
+            hwnd,
+            IDC_PREFS_CARET_BLINK,
+            (x + 105, y + BLINK_Y - 3),
+            (FASTEST_CARET_BLINK_MS, SLOWEST_CARET_BLINK_MS),
+            CARET_BLINK_PAGE_MS,
+            editing.caret_blink_slider(),
+        ));
+        page.push(text(CARET_BLINK_SLOW_LABEL, 0, 194, BLINK_Y, 18));
+        page
+    }
+}
+
+/// The "Current Line Indicator": a radio button for each of
+/// [`CURRENT_LINE_CHOICES`] and the frame's width, a slider with its label
+/// and value.
+unsafe fn build_current_line_frame(
+    hwnd: HWND,
+    editing: EditingConfig,
+    font: HFONT,
+    panel_x: i32,
+    panel_y: i32,
+) -> Vec<HWND> {
+    const FRAME_H: i32 = 120;
+    const RADIO_Y: i32 = 16;
+    const RADIO_H: i32 = 22;
+    const ROW_H: i32 = 25;
+    const WIDTH_Y: i32 = 92;
+    unsafe {
+        let title = CURRENT_LINE_FRAME_TITLE;
+        let mut page = editing_frame(hwnd, title, font, panel_x, panel_y, FRAME_H).to_vec();
         for (row, (label, _)) in CURRENT_LINE_CHOICES.iter().enumerate() {
             // The first starts the group the arrow keys move in.
             let group = if row == 0 { WS_GROUP } else { WINDOW_STYLE(0) };
@@ -1436,7 +1640,7 @@ unsafe fn build_editing_page(
                 WS_CHILD | WS_TABSTOP | group | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
                 panel_x + 9,
                 panel_y + RADIO_Y + ROW_H * row as i32,
-                FRAME_W - 18,
+                EDITING_FRAME_W - 18,
                 RADIO_H,
                 IDC_PREFS_CURRENT_LINE_FIRST + row as u16,
             );
@@ -1456,31 +1660,14 @@ unsafe fn build_editing_page(
             16,
             IDC_PREFS_FRAME_WIDTH_LABEL,
         ));
-        let slider = create_child(
+        page.push(editing_slider(
             hwnd,
-            windows::core::w!("msctls_trackbar32"),
-            None,
-            WS_CHILD | WS_TABSTOP | WS_GROUP | WINDOW_STYLE(TBS_BOTH | TBS_NOTICKS),
-            panel_x + 86,
-            panel_y + WIDTH_Y - 3,
-            86,
-            22,
             IDC_PREFS_FRAME_WIDTH,
-        );
-        let range = MIN_CURRENT_LINE_FRAME_WIDTH | (MAX_CURRENT_LINE_FRAME_WIDTH << 16);
-        for (msg, wparam, lparam) in [
-            (crate::TBM_SETRANGE, 1, range),
-            (TBM_SETPAGESIZE, 0, 1),
-            (crate::TBM_SETPOS, 1, editing.frame_width),
-        ] {
-            SendMessageW(
-                slider,
-                msg,
-                Some(WPARAM(wparam)),
-                Some(LPARAM(lparam as isize)),
-            );
-        }
-        page.push(slider);
+            (panel_x + 86, panel_y + WIDTH_Y - 3),
+            (MIN_CURRENT_LINE_FRAME_WIDTH, MAX_CURRENT_LINE_FRAME_WIDTH),
+            1,
+            editing.frame_width,
+        ));
         page.push(create_child(
             hwnd,
             windows::core::w!("STATIC"),
@@ -1492,10 +1679,6 @@ unsafe fn build_editing_page(
             16,
             IDC_PREFS_FRAME_WIDTH_VALUE,
         ));
-        for &control in &page {
-            set_font(control, font);
-        }
-        show_frame_width(hwnd, editing);
         page
     }
 }

@@ -1113,7 +1113,7 @@ mod tests {
             (
                 &win32,
                 [
-                    "shell.apply_editor_preferences(&mutui);changed};",
+                    "shell.apply_editor_preferences(&mutui);Some(changed)}",
                     "unsafe{refresh_highlights(hwnd)};",
                 ],
             ),

@@ -3,7 +3,7 @@
 //! Mirrors `ui_gtk::preferences` and the Win32 `preferences` module, and
 //! edits the same categories: **Editing 1**
 //! ([`codepp_core::preferences::EditingConfig`]), the "Current Line
-//! Indicator" so far; **Margins/Border/Edge**
+//! Indicator" and the "Caret Settings" so far; **Margins/Border/Edge**
 //! ([`codepp_core::preferences::EdgeConfig`]), the "Vertical Edge
 //! Settings": the columns the editor marks, and "Background mode";
 //! **Recent Files History**
@@ -23,26 +23,27 @@
 //! that region is rebuilt on every open, and the guard is consulted at
 //! the next start.
 //!
-//! **Why tabs in an `NSAlert` rather than a window.** Win32 and GTK show
-//! their categories as a list beside the page it picks. With three
-//! categories and a handful of controls each, a tab view is the Mac shape
-//! of the same thing — the one `System Settings`-era apps still use for
-//! a small pane — and it keeps the dialog an alert with an accessory
-//! view, a modal path this backend already exercises in three places,
-//! where a fresh `NSWindow` would need its own `setReleasedWhenClosed(false)`
-//! lifecycle care (DESIGN.md §7.4 records why). Every page is read back
-//! at Close, the ones not showing included.
+//! **It stays open beside the editor**, as Notepad++'s does, so a change
+//! can be tried there: a floating panel, like the Find panel. The Editing 1
+//! page's settings and the edge are shown at once; everything is stored as
+//! the panel closes ([`should_close`]), or as Code++ quits with it open
+//! ([`store_open`]). Win32 and GTK show the categories as a list beside the
+//! page it picks; here they are tabs.
 //!
 //! It lives in the **application menu** as "Settings…" with ⌘, — the
 //! placement and shortcut macOS mandates — rather than under a Settings
 //! menu, per the m1 convention decision.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSBox, NSButton, NSButtonType, NSColor, NSControl, NSFont, NSPopUpButton, NSSlider,
-    NSTabView, NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSView,
+    NSBackingStoreType, NSBox, NSButton, NSButtonType, NSColor, NSControl, NSFont, NSPanel,
+    NSPopUpButton, NSSlider, NSTabView, NSTextAlignment, NSTextField, NSTextFieldBezelStyle,
+    NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
@@ -52,11 +53,13 @@ use codepp_core::preferences::{
     edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
     HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
     APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
-    AUTO_UPDATER_UNAVAILABLE, CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE,
-    CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
-    EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, HIGHLIGHTING_CATEGORY,
-    HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT,
-    MIN_CURRENT_LINE_FRAME_WIDTH,
+    AUTO_UPDATER_UNAVAILABLE, CARET_BLINK_FAST_LABEL, CARET_BLINK_LABEL, CARET_BLINK_SLOW_LABEL,
+    CARET_CHOICES, CARET_FRAME_TITLE, CARET_WIDTH_LABEL, CURRENT_LINE_CHOICES,
+    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
+    EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP,
+    EDITING_CATEGORY, FASTEST_CARET_BLINK_MS, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
+    HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH, SLOWEST_CARET_BLINK_MS,
 };
 
 use crate::menu::Actions;
@@ -108,8 +111,12 @@ session file, and one set by a plugin that is not the panel's own. \
 The panel keeps its place until you open it from its plugin's menu.\n\n\
 With this off, every saved command runs, as in Notepad++.";
 
-/// The controls the read-back needs, every page's. Held only for the
-/// life of one modal session.
+/// Space around the panel's content, and below the pages.
+const MARGIN: f64 = 16.0;
+const BUTTON_HEIGHT: f64 = 32.0;
+const BUTTON_WIDTH: f64 = 90.0;
+
+/// The controls the read-back needs, every page's.
 pub(crate) struct Controls {
     editing: EditingControls,
     /// The Margins/Border/Edge page's column field.
@@ -133,6 +140,9 @@ struct EditingControls {
     /// The "Current Line Indicator" radio buttons, in
     /// [`CURRENT_LINE_CHOICES`]' order.
     current_line: [Retained<NSButton>; CURRENT_LINE_CHOICES.len()],
+    /// The caret, in [`CARET_CHOICES`]' order, and its blink rate.
+    caret: Retained<NSPopUpButton>,
+    caret_blink: Retained<NSSlider>,
     /// The frame's width, and the labels before and after it.
     frame_width: Retained<NSSlider>,
     width_label: Retained<NSTextField>,
@@ -152,11 +162,37 @@ struct HistoryControls {
     custom: Retained<NSButton>,
 }
 
-/// Show the modal Preferences dialog, then persist any change.
+/// The panel, from [`show`] on. It is kept once closed, since closing is
+/// still at work in it then, and replaced the next time it opens.
+struct Open {
+    panel: Retained<NSPanel>,
+    controls: Rc<Controls>,
+    /// The settings it was opened on.
+    current: Preferences,
+    /// Closed, and stored.
+    closed: bool,
+}
+
+thread_local! {
+    static OPEN: RefCell<Option<Open>> = const { RefCell::new(None) };
+}
+
+/// Open the Preferences panel on the current settings, or bring the open one
+/// to the front.
 pub(crate) fn show() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    let open = OPEN.with(|open| {
+        open.borrow()
+            .as_ref()
+            .filter(|open| !open.closed)
+            .map(|open| open.panel.clone())
+    });
+    if let Some(panel) = open {
+        panel.makeKeyAndOrderFront(None);
+        return;
+    }
     let Some((current, can_self_update, actions)) = with_state(|st| {
         (
             st.shell.preferences.clone(),
@@ -166,14 +202,72 @@ pub(crate) fn show() {
     }) else {
         return;
     };
+    let (panel, controls) = build_dialog(&current, can_self_update, &actions, mtm);
+    let open = Open {
+        panel: panel.clone(),
+        controls: Rc::new(controls),
+        current,
+        closed: false,
+    };
+    let previous = OPEN.with(|slot| slot.borrow_mut().replace(open));
+    drop(previous);
+    panel.makeKeyAndOrderFront(None);
+}
 
-    // A nested modal session services the GCD main-queue source, so it
-    // takes the same freeze every other modal on this backend does — a
-    // worker wake could otherwise drain the shell mid-dialog.
-    let _freeze = crate::DrainFreeze::new();
-    let (alert, controls) = build_dialog(&current, can_self_update, &actions, mtm);
-    alert.runModal();
+/// Whether `window` may close, if it is the open Preferences panel: once
+/// what it shows is stored. It stays open if that cannot be done now, so
+/// that nothing is lost.
+pub(crate) fn should_close(window: &NSWindow) -> Option<bool> {
+    let ours = OPEN.with(|open| {
+        open.borrow().as_ref().is_some_and(|open| {
+            !open.closed && std::ptr::eq(Retained::as_ptr(&open.panel).cast(), window)
+        })
+    });
+    ours.then(store_open)
+}
 
+/// Close the panel if it has the keyboard. Whether it had.
+pub(crate) fn close_if_key() -> bool {
+    let key = OPEN.with(|open| {
+        open.borrow()
+            .as_ref()
+            .filter(|open| !open.closed && open.panel.isKeyWindow())
+            .map(|open| open.panel.clone())
+    });
+    let Some(panel) = key else {
+        return false;
+    };
+    panel.performClose(None);
+    true
+}
+
+/// Store what the open panel shows, as it closes or Code++ quits. Whether
+/// there is nothing left to store.
+pub(crate) fn store_open() -> bool {
+    // Taken out of the cell first: what follows can send the panel messages.
+    let open = OPEN.with(|open| {
+        open.borrow()
+            .as_ref()
+            .filter(|open| !open.closed)
+            .map(|open| (open.controls.clone(), open.current.clone()))
+    });
+    let Some((controls, current)) = open else {
+        return true;
+    };
+    let stored = store(&controls, &current);
+    if stored {
+        OPEN.with(|open| {
+            if let Some(open) = open.borrow_mut().as_mut() {
+                open.closed = true;
+            }
+        });
+    }
+    stored
+}
+
+/// Read `controls` back and store what changed from `current`. `false` if
+/// the state could not be had.
+fn store(controls: &Controls, current: &Preferences) -> bool {
     let mut updated = current.clone();
     updated.recent_files_history = read_back(&controls.history, &current.recent_files_history);
     updated.editing = editing_of(&controls.editing);
@@ -193,17 +287,19 @@ pub(crate) fn show() {
         .edge
         .set_columns_text(&controls.edge_columns.stringValue().to_string());
     updated.edge.background_mode = controls.edge_background.state() != 0;
-    // The dialog previewed the edge and the current line's indicator without
-    // storing them: put the stored ones back, whatever is stored below.
-    let changed = updated != current;
+    let changed = updated != *current;
     let appearance = updated.dark_mode.appearance;
-    with_state(|st| {
+    let stored = with_state(|st| {
         let (shell, mut ui) = st.split();
         if changed {
             shell.set_preferences(&mut ui, updated);
         }
+        // The Editing 1 page's preview ends.
         shell.apply_editor_preferences(&mut ui);
     });
+    if stored.is_none() {
+        return false;
+    }
     crate::refresh_highlights();
     if changed {
         // "Enable" takes effect now, not at the next hour.
@@ -212,19 +308,18 @@ pub(crate) fn show() {
             // Every window follows at once. The editor follows from the
             // content view's appearance notification, and from this
             // check, which costs nothing when nothing changed.
-            crate::scheme::apply_appearance(appearance, mtm);
+            if let Some(mtm) = MainThreadMarker::new() {
+                crate::scheme::apply_appearance(appearance, mtm);
+            }
             crate::scheme::queue_check();
         }
     }
     // The recent-files region is rebuilt on the next File-menu open, so
     // nothing else has to be told. Matches `ui_gtk`.
+    true
 }
 
-/// Build the dialog and its controls.
-///
-/// Split from [`show`] so the wiring can be checked without entering a
-/// modal session — `runModal` cannot return without a human. Same
-/// reasoning, and the same split, as `search::build_goto_alert`.
+/// Build the panel and its controls.
 ///
 /// `can_self_update` is `Shell::can_self_update`: while it is false the
 /// "Auto-updater" pop-up is disabled, showing the stored choice.
@@ -233,11 +328,7 @@ pub(crate) fn build_dialog(
     can_self_update: bool,
     actions: &Actions,
     mtm: MainThreadMarker,
-) -> (Retained<NSAlert>, Controls) {
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str("Preferences"));
-    alert.addButtonWithTitle(&NSString::from_str("Close"));
-
+) -> (Retained<NSPanel>, Controls) {
     // The Security and MISC. pages' help texts decide their heights, so
     // they are measured before the tab view is sized: every page gets
     // the tallest of the three.
@@ -249,11 +340,11 @@ pub(crate) fn build_dialog(
     let tabs = NSTabView::initWithFrame(
         NSTabView::alloc(mtm),
         NSRect::new(
-            NSPoint::new(0.0, 0.0),
+            NSPoint::new(MARGIN, MARGIN + BUTTON_HEIGHT + MARGIN),
             NSSize::new(
                 WIDTH,
                 HISTORY_HEIGHT
-                    .max(EDITING_BOX_HEIGHT)
+                    .max(EDITING_BOX_HEIGHT + GAP + CARET_BOX_HEIGHT)
                     .max(EDGE_PAGE_HEIGHT)
                     .max(HIGHLIGHTING_PAGE_HEIGHT)
                     .max(required(&help))
@@ -327,9 +418,9 @@ pub(crate) fn build_dialog(
         mtm,
     );
 
-    alert.setAccessoryView(Some(&tabs));
+    let panel = build_panel(&tabs, actions, mtm);
     (
-        alert,
+        panel,
         Controls {
             editing,
             edge_columns,
@@ -356,19 +447,75 @@ fn updater_help_text(can_self_update: bool) -> &'static str {
 /// button and one for the frame's width.
 const EDITING_BOX_HEIGHT: f64 = checks_box_height(CURRENT_LINE_CHOICES.len() as u8 + 1);
 
+/// The height of the "Caret Settings" box: a row for the caret's width and
+/// one for its blink rate.
+const CARET_BOX_HEIGHT: f64 = checks_box_height(2);
+
+/// The width of the Editing 1 page's boxes.
+const EDITING_BOX_WIDTH: f64 = 260.0;
+
 /// The tags of the Editing 1 page's controls: the first radio button's, the
-/// others following, the slider's and its two labels'.
+/// others following, the frame width's slider's and its two labels', and the
+/// caret's pop-up's and slider's.
 const CURRENT_LINE_TAG: isize = 0x0E_D800;
 const FRAME_WIDTH_TAG: isize = 0x0E_D810;
 const FRAME_WIDTH_LABEL_TAG: isize = 0x0E_D811;
 const FRAME_WIDTH_VALUE_TAG: isize = 0x0E_D812;
+const CARET_TAG: isize = 0x0E_D813;
+const CARET_BLINK_TAG: isize = 0x0E_D814;
+
+/// The panel around `tabs`, with a Close button below them. A tool window
+/// like the Find panel: it floats above the editor, which keeps working
+/// beside it, and hides while Code++ is not in front.
+fn build_panel(tabs: &NSTabView, actions: &Actions, mtm: MainThreadMarker) -> Retained<NSPanel> {
+    let pages = tabs.frame();
+    let size = NSSize::new(
+        pages.size.width + 2.0 * MARGIN,
+        pages.origin.y + pages.size.height + MARGIN,
+    );
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), size),
+        NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::UtilityWindow,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    panel.setTitle(&NSString::from_str("Preferences"));
+    // SAFETY: `OPEN` owns the panel; without this, closing it would release
+    // it a second time.
+    unsafe { panel.setReleasedWhenClosed(false) };
+    // It asks `should_close` before every close. The state holds `actions`
+    // for the process's life, so the weak reference stays good.
+    panel.setDelegate(Some(ProtocolObject::from_ref(actions)));
+    // SAFETY: `performClose:` is a method of the target, which outlives the
+    // button in it.
+    let close = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            &NSString::from_str("Close"),
+            Some(&panel),
+            Some(sel!(performClose:)),
+            mtm,
+        )
+    };
+    close.setFrame(NSRect::new(
+        NSPoint::new(size.width - MARGIN - BUTTON_WIDTH, MARGIN),
+        NSSize::new(BUTTON_WIDTH, BUTTON_HEIGHT),
+    ));
+    if let Some(content) = panel.contentView() {
+        content.addSubview(tabs);
+        content.addSubview(&close);
+    }
+    panel.center();
+    panel
+}
 
 /// The Editing 1 page: a box with "Current Line Indicator" centred in its
 /// title, holding a radio button for each of [`CURRENT_LINE_CHOICES`] and the
 /// frame's width, a slider between its label and its value, enabled only
-/// while the frame is chosen. Each of them sends `actions`
-/// `codeppPrefsCurrentLine:`, which runs [`editing_clicked`]; that shared
-/// action is also what makes the radio buttons one group (see
+/// while the frame is chosen; and below it the "Caret Settings"
+/// ([`build_caret_box`]). Each control sends `actions`
+/// `codeppPrefsEditing:`, which runs [`editing_clicked`]; that shared action
+/// is also what makes the radio buttons one group (see
 /// [`build_history_page`]).
 fn build_editing_page(
     page: &NSView,
@@ -377,7 +524,6 @@ fn build_editing_page(
     actions: &Actions,
     mtm: MainThreadMarker,
 ) -> EditingControls {
-    const BOX_WIDTH: f64 = 260.0;
     const LABEL_X: f64 = 24.0;
     const LABEL_WIDTH: f64 = 50.0;
     const SLIDER_WIDTH: f64 = 110.0;
@@ -386,7 +532,7 @@ fn build_editing_page(
         page,
         NSRect::new(
             NSPoint::new(0.0, height - EDITING_BOX_HEIGHT),
-            NSSize::new(BOX_WIDTH, EDITING_BOX_HEIGHT),
+            NSSize::new(EDITING_BOX_WIDTH, EDITING_BOX_HEIGHT),
         ),
         mtm,
     );
@@ -401,7 +547,7 @@ fn build_editing_page(
         // on a target the state holds for the process's life.
         unsafe {
             radio.setTarget(Some(actions));
-            radio.setAction(Some(sel!(codeppPrefsCurrentLine:)));
+            radio.setAction(Some(sel!(codeppPrefsEditing:)));
         }
         inside.addSubview(&radio);
         radio
@@ -412,29 +558,29 @@ fn build_editing_page(
     width_label.setTag(FRAME_WIDTH_LABEL_TAG);
     inside.addSubview(&width_label);
     let slider_x = LABEL_X + LABEL_WIDTH;
-    let frame_width = NSSlider::initWithFrame(
-        NSSlider::alloc(mtm),
+    let frame_width = editing_slider(
         NSRect::new(
             NSPoint::new(slider_x, y),
             NSSize::new(SLIDER_WIDTH, ROW - GAP),
         ),
+        (MIN_CURRENT_LINE_FRAME_WIDTH, MAX_CURRENT_LINE_FRAME_WIDTH),
+        config.frame_width,
+        FRAME_WIDTH_TAG,
+        actions,
+        mtm,
     );
-    frame_width.setMinValue(f64::from(MIN_CURRENT_LINE_FRAME_WIDTH));
-    frame_width.setMaxValue(f64::from(MAX_CURRENT_LINE_FRAME_WIDTH));
-    frame_width.setDoubleValue(f64::from(config.frame_width));
-    frame_width.setTag(FRAME_WIDTH_TAG);
-    // SAFETY: as for the radio buttons.
-    unsafe {
-        frame_width.setTarget(Some(actions));
-        frame_width.setAction(Some(sel!(codeppPrefsCurrentLine:)));
-    }
     inside.addSubview(&frame_width);
     let width_value = label("", slider_x + SLIDER_WIDTH + GAP, y, 24.0, mtm);
     width_value.setTag(FRAME_WIDTH_VALUE_TAG);
     inside.addSubview(&width_value);
 
+    let caret_y = height - EDITING_BOX_HEIGHT - GAP - CARET_BOX_HEIGHT;
+    let (caret, caret_blink) = build_caret_box(page, caret_y, config, actions, mtm);
+
     let controls = EditingControls {
         current_line,
+        caret,
+        caret_blink,
         frame_width,
         width_label,
         width_value,
@@ -443,7 +589,100 @@ fn build_editing_page(
     controls
 }
 
-/// The settings `controls` show, the slider at the nearest whole width.
+/// A slider of the Editing 1 page over `range`, at `value`.
+fn editing_slider(
+    frame: NSRect,
+    range: (u32, u32),
+    value: u32,
+    tag: isize,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> Retained<NSSlider> {
+    let slider = NSSlider::initWithFrame(NSSlider::alloc(mtm), frame);
+    slider.setMinValue(f64::from(range.0));
+    slider.setMaxValue(f64::from(range.1));
+    slider.setDoubleValue(f64::from(value));
+    slider.setTag(tag);
+    // SAFETY: a compile-time `sel!` literal that `Actions` implements, on a
+    // target the state holds for the process's life.
+    unsafe {
+        slider.setTarget(Some(actions));
+        slider.setAction(Some(sel!(codeppPrefsEditing:)));
+    }
+    slider
+}
+
+/// The Editing 1 page's "Caret Settings" box, its bottom edge at `y`: a pop-up
+/// of [`CARET_CHOICES`], and the blink rate, a slider from "F" to "S".
+fn build_caret_box(
+    page: &NSView,
+    y: f64,
+    config: EditingConfig,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> (Retained<NSPopUpButton>, Retained<NSSlider>) {
+    /// Width of the labels ahead of the controls.
+    const LABEL_WIDTH: f64 = 70.0;
+    const CONTROL_X: f64 = GAP + LABEL_WIDTH + GAP;
+    /// Width of the "F" and the "S".
+    const END_WIDTH: f64 = 14.0;
+    const SLIDER_WIDTH: f64 = 110.0;
+    let inside = titled_box(
+        CARET_FRAME_TITLE,
+        page,
+        NSRect::new(
+            NSPoint::new(0.0, y),
+            NSSize::new(EDITING_BOX_WIDTH, CARET_BOX_HEIGHT),
+        ),
+        mtm,
+    );
+    let width_y = inside.frame().size.height - GAP - ROW;
+    let blink_y = width_y - ROW;
+    let text = |text, x, y, width| inside.addSubview(&label(text, x, y, width, mtm));
+
+    text(CARET_WIDTH_LABEL, GAP, width_y, LABEL_WIDTH);
+    let caret = NSPopUpButton::initWithFrame_pullsDown(
+        NSPopUpButton::alloc(mtm),
+        // Raised less than its label, as `build_popup_page` has it.
+        NSRect::new(
+            NSPoint::new(CONTROL_X, width_y - GAP / 2.0),
+            NSSize::new(SLIDER_WIDTH, ROW),
+        ),
+        false,
+    );
+    for (title, _) in CARET_CHOICES {
+        caret.addItemWithTitle(&NSString::from_str(title));
+    }
+    caret.selectItemAtIndex(isize::try_from(config.caret_row()).unwrap_or(0));
+    caret.setTag(CARET_TAG);
+    // SAFETY: as in `editing_slider`.
+    unsafe {
+        caret.setTarget(Some(actions));
+        caret.setAction(Some(sel!(codeppPrefsEditing:)));
+    }
+    inside.addSubview(&caret);
+
+    text(CARET_BLINK_LABEL, GAP, blink_y, LABEL_WIDTH);
+    text(CARET_BLINK_FAST_LABEL, CONTROL_X, blink_y, END_WIDTH);
+    let slider_x = CONTROL_X + END_WIDTH;
+    let caret_blink = editing_slider(
+        NSRect::new(
+            NSPoint::new(slider_x, blink_y),
+            NSSize::new(SLIDER_WIDTH, ROW - GAP),
+        ),
+        (FASTEST_CARET_BLINK_MS, SLOWEST_CARET_BLINK_MS),
+        config.caret_blink_slider(),
+        CARET_BLINK_TAG,
+        actions,
+        mtm,
+    );
+    inside.addSubview(&caret_blink);
+    let end_x = slider_x + SLIDER_WIDTH + GAP;
+    text(CARET_BLINK_SLOW_LABEL, end_x, blink_y, END_WIDTH);
+    (caret, caret_blink)
+}
+
+/// The settings `controls` show, the sliders at the nearest whole number.
 fn editing_of(controls: &EditingControls) -> EditingConfig {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     // the slider's range is 1 to 6
@@ -455,6 +694,13 @@ fn editing_of(controls: &EditingControls) -> EditingConfig {
     if let Some(row) = controls.current_line.iter().position(|r| r.state() != 0) {
         config.set_current_line_row(row);
     }
+    // No item selected is -1, which is no row.
+    if let Ok(row) = usize::try_from(controls.caret.indexOfSelectedItem()) {
+        config.set_caret_row(row);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // the slider's range is 50 to 2500
+    config.set_caret_blink_slider(controls.caret_blink.doubleValue().round() as u32);
     config.clamp();
     config
 }
@@ -482,10 +728,10 @@ fn show_frame_width(controls: &EditingControls) -> EditingConfig {
     config
 }
 
-/// A radio button of the Editing 1 page was clicked or its slider moved: show
-/// what that means on the page, and mark the editor's current line so at
-/// once, without storing it, as [`preview_edge`] does the edge. The controls
-/// are found in the dialog by their tags.
+/// A control of the Editing 1 page was changed: show what that means on the
+/// page, and give the editor the settings at once, without storing them, as
+/// [`preview_edge`] does the edge. The controls are found in the dialog by
+/// their tags.
 pub(crate) fn editing_clicked(control: &NSControl) {
     let Some(root) = control.window().and_then(|window| window.contentView()) else {
         return;
@@ -495,26 +741,39 @@ pub(crate) fn editing_clicked(control: &NSControl) {
         .filter_map(|tag| root.viewWithTag(tag)?.downcast::<NSButton>().ok())
         .collect();
     let text = |tag| root.viewWithTag(tag)?.downcast::<NSTextField>().ok();
-    let slider = root
-        .viewWithTag(FRAME_WIDTH_TAG)
-        .and_then(|view| view.downcast::<NSSlider>().ok());
-    let (Ok(current_line), Some(frame_width), Some(width_label), Some(width_value)) = (
+    let slider = |tag| root.viewWithTag(tag)?.downcast::<NSSlider>().ok();
+    let caret = root
+        .viewWithTag(CARET_TAG)
+        .and_then(|view| view.downcast::<NSPopUpButton>().ok());
+    let (
+        Ok(current_line),
+        Some(caret),
+        Some(caret_blink),
+        Some(frame_width),
+        Some(width_label),
+        Some(width_value),
+    ) = (
         <[_; CURRENT_LINE_CHOICES.len()]>::try_from(radios),
-        slider,
+        caret,
+        slider(CARET_BLINK_TAG),
+        slider(FRAME_WIDTH_TAG),
         text(FRAME_WIDTH_LABEL_TAG),
         text(FRAME_WIDTH_VALUE_TAG),
-    ) else {
+    )
+    else {
         return;
     };
     let config = show_frame_width(&EditingControls {
         current_line,
+        caret,
+        caret_blink,
         frame_width,
         width_label,
         width_value,
     });
     with_state(|st| {
         let (shell, mut ui) = st.split();
-        shell.preview_current_line(&mut ui, config);
+        shell.preview_editing(&mut ui, config);
     });
 }
 
@@ -797,7 +1056,7 @@ pub(crate) fn is_edge_field(control: &NSControl) -> bool {
 /// "Background mode" was clicked: show the edge the page now holds.
 pub(crate) fn edge_background_clicked(checkbox: &NSButton) {
     // SAFETY: as in `edge_field_changed`: the box's content view outlives
-    // the modal session the click arrives in.
+    // the click.
     let parent = unsafe { checkbox.superview() };
     let field = parent
         .and_then(|v| v.viewWithTag(EDGE_COLUMNS_TAG))
@@ -807,9 +1066,8 @@ pub(crate) fn edge_background_clicked(checkbox: &NSButton) {
     }
 }
 
-/// Show `columns` and `background_mode` on the editor at once, without
-/// storing them: Close stores them, through `Shell::set_preferences`. The
-/// alert's modal session holds no borrow of the state, so it can be had.
+/// Show `columns` and `background_mode` on the editor at once; closing the
+/// panel stores them.
 fn preview_edge(columns: &str, background_mode: bool) {
     let mut edge = EdgeConfig::default();
     edge.set_columns_text(columns);
@@ -852,9 +1110,8 @@ pub(crate) fn edge_field_changed(notification: &NSNotification) {
         }
     }
     // SAFETY: `superview` is unsafe because the parent is not retained by
-    // the child. The field is in the edge box's content view, which the
-    // alert's accessory view holds for the whole modal session this
-    // notification arrives in, and the result is retained on return.
+    // the child. The field is in the edge box's content view, which
+    // holds it while it sends this notification, and the result is retained on return.
     let parent = unsafe { field.superview() };
     let checkbox = parent
         .and_then(|v| v.viewWithTag(EDGE_BACKGROUND_TAG))

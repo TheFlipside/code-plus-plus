@@ -127,7 +127,7 @@ pub(crate) fn show() {
 ///
 /// Split from [`show`] so the wiring can be checked without entering a
 /// modal session — `runModal` cannot return without a human. Same split
-/// as `search::build_goto_alert` and `preferences::build_dialog`.
+/// as `search::build_goto_alert`.
 ///
 /// The two colour wells are `scheme`'s pair, the scheme the editor is
 /// drawn in now, and their labels say which.

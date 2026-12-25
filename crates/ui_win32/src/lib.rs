@@ -2868,15 +2868,12 @@ impl UiPlatform for Win32Ui {
         }
     }
 
-    fn apply_current_line(
-        &mut self,
-        editing: codepp_core::preferences::EditingConfig,
-        preview: bool,
-    ) {
+    fn apply_editing(&mut self, editing: codepp_core::preferences::EditingConfig, preview: bool) {
         // The same views as the edge.
         let colour = codepp_editor::theme::palette(scheme::current()).current_line;
         for view in self.editor_views() {
             codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
+            codepp_editor::theme::apply_caret(&view, editing);
         }
     }
 
@@ -10074,14 +10071,9 @@ unsafe fn refresh_highlights(hwnd: HWND) {
     }
 }
 
-/// Settings → Preferences. Snapshot the current Preferences
-/// under a brief borrow, drop the borrow (the modal dialog's
-/// pump re-enters this `wnd_proc`, same borrow discipline as
-/// every other modal handler), show the dialog, and on Close
-/// hand the updated Preferences back to Shell so
-/// `set_preferences` can persist them + take side-effect
-/// actions (e.g. clearing the recent-files list when the user
-/// disables the feature).
+/// Settings → Preferences: open the dialog on the current settings, or
+/// bring the open one to the front. The borrow ends first, since creating
+/// the dialog sends this window messages.
 fn handle_preferences_menu(hwnd: HWND) {
     let current = unsafe {
         state_from_hwnd(hwnd).map(|s| (s.shell.preferences.clone(), s.shell.can_self_update()))
@@ -10089,65 +10081,54 @@ fn handle_preferences_menu(hwnd: HWND) {
     let Some((current, can_self_update)) = current else {
         return;
     };
-    let updated = {
-        // The dialog's modal pump would otherwise drain the shell under it,
-        // the close prompt's reason too. Released before the borrow below,
-        // so a wake it held back is re-posted behind this handler.
-        let _freeze = DrainFreeze::new(hwnd);
-        preferences::show_preferences_dialog(hwnd, current, can_self_update)
-    };
-    // The dialog previewed the edge and the current line's indicator without
-    // storing them: put the stored ones back, whatever is stored below.
-    if updated.is_none() {
-        // SAFETY: on the UI thread, with no borrow of the state live.
-        if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
-            let (shell, mut ui) = state.split();
-            shell.apply_editor_preferences(&mut ui);
-        }
-    }
-    if let Some(new) = updated {
-        let appearance = new.dark_mode.appearance;
-        let appearance_changed = unsafe {
-            let Some(state) = state_from_hwnd(hwnd) else {
-                return;
-            };
-            let (shell, mut ui) = state.split();
-            let changed = shell.preferences.dark_mode.appearance != appearance;
-            shell.set_preferences(&mut ui, new);
-            shell.apply_editor_preferences(&mut ui);
-            changed
-        };
-        // SAFETY: the main window, on the UI thread, with the borrow ended.
-        unsafe { refresh_highlights(hwnd) };
-        if appearance_changed {
-            // With the borrow ended: a change of scheme tells the plugins,
-            // which may call back into the host.
-            unsafe { scheme::check(hwnd) };
-        }
+    preferences::show_preferences_dialog(hwnd, current, can_self_update);
+}
+
+/// Store the settings the Preferences dialog shows, and give them to the
+/// editor: as it closes, and as Code++ quits with it open. Whether the
+/// appearance changed, or `None` if the state is out of reach and nothing
+/// was stored.
+pub(crate) fn store_preferences(
+    hwnd: HWND,
+    new: codepp_core::preferences::Preferences,
+) -> Option<bool> {
+    // SAFETY: on the UI thread, from the dialog's procedure or the
+    // top-level loop, neither of which holds a borrow of the state.
+    let state = (unsafe { state_from_hwnd(hwnd) })?;
+    let (shell, mut ui) = state.split();
+    let changed = shell.preferences.dark_mode.appearance != new.dark_mode.appearance;
+    shell.set_preferences(&mut ui, new);
+    shell.apply_editor_preferences(&mut ui);
+    Some(changed)
+}
+
+/// What follows once the settings are stored and the dialog has gone.
+pub(crate) fn preferences_closed(hwnd: HWND, appearance_changed: bool) {
+    // SAFETY: the main window, on the UI thread, with no borrow live.
+    unsafe { refresh_highlights(hwnd) };
+    if appearance_changed {
+        // With the borrow ended: a change of scheme tells the plugins,
+        // which may call back into the host.
+        unsafe { scheme::check(hwnd) };
     }
 }
 
-/// Show the current line marked as `editing` asks for on the main window's
-/// editor without storing it, as [`preview_vertical_edge`] does the edge.
-pub(crate) fn preview_current_line(
-    main_hwnd: HWND,
-    editing: codepp_core::preferences::EditingConfig,
-) {
+/// Give the main window's editor what `editing` asks for, as
+/// [`preview_vertical_edge`] does the edge.
+pub(crate) fn preview_editing(main_hwnd: HWND, editing: codepp_core::preferences::EditingConfig) {
     // SAFETY: as in `preview_vertical_edge`.
     let Some(state) = (unsafe { state_from_hwnd(main_hwnd) }) else {
         return;
     };
     let (shell, mut ui) = state.split();
-    shell.preview_current_line(&mut ui, editing);
+    shell.preview_editing(&mut ui, editing);
 }
 
-/// Show `edge` on the main window's editor without storing it: the
-/// Preferences dialog's live preview (`preferences::preview_edge`). The
-/// dialog is modal and `handle_preferences_menu` holds no borrow of the
-/// state while it runs, so the state can be had here.
+/// Show `edge` on the main window's editor: the Preferences dialog's live
+/// preview (`preferences::preview_edge`), stored as the dialog closes.
 pub(crate) fn preview_vertical_edge(main_hwnd: HWND, edge: &codepp_core::preferences::EdgeConfig) {
-    // SAFETY: on the UI thread, from the dialog's procedure; no borrow of
-    // the main window's state is live (see above).
+    // SAFETY: on the UI thread, from the dialog's procedure, which runs
+    // from a message loop: no borrow of the main window's state is live.
     let Some(state) = (unsafe { state_from_hwnd(main_hwnd) }) else {
         return;
     };
@@ -20031,6 +20012,12 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
                             }
                         }
                     }
+                    // The Preferences dialog, open beside the editor.
+                    if !handled {
+                        if let Some(dlg) = preferences::open_dialog() {
+                            handled = IsDialogMessageW(dlg, &raw const msg).as_bool();
+                        }
+                    }
                     // Plugin-registered modeless dialogs after
                     // the host's Find/Replace dialog so a plugin
                     // can't shadow the host's keyboard handling
@@ -24958,6 +24945,9 @@ unsafe fn quit(hwnd: HWND) {
     if quitting() {
         return;
     }
+    // The Preferences dialog can be open: it goes with the window, and what
+    // it shows is stored first, as closing it would.
+    preferences::store_open();
     if (unsafe { state_from_hwnd(hwnd) }).is_some_and(|s| !s.shell.notify_targets().is_empty()) {
         unsafe { save_session_now(hwnd) };
     }
@@ -35523,13 +35513,14 @@ mod quit_guards {
     }
 
     /// The whole body, so nothing can be added before the flag or
-    /// between the notification and the destroy.
+    /// between the notification and the destroy. What an open Preferences
+    /// dialog shows is stored first.
     #[test]
     fn the_quit_raises_its_flag_then_notifies_then_destroys() {
         let body = squashed(&code_without_strings(&fn_body(production_src(), "quit")));
         assert_eq!(
             body,
-            "{ifquitting(){return;}\
+            "{ifquitting(){return;}preferences::store_open();\
              if(unsafe{state_from_hwnd(hwnd)})\
              .is_some_and(|s|!s.shell.notify_targets().is_empty()){\
              unsafe{save_session_now(hwnd)};}QUITTING.with(|q|q.set(true));unsafe{notify_plugins_of_shutdown(hwnd)};\
@@ -38109,6 +38100,7 @@ mod current_line_tests {
             let editing = EditingConfig {
                 current_line,
                 frame_width: 4,
+                ..EditingConfig::default()
             };
             apply_current_line(editor, editing, colour, preview);
             shown(editor)
@@ -38133,6 +38125,54 @@ mod current_line_tests {
             (1, light as isize, 0, 0),
             "and back"
         );
+    }
+}
+
+#[cfg(test)]
+mod caret_settings_tests {
+    //! The caret (Preferences → Editing 1), against a real Scintilla control:
+    //! `codepp_editor::theme::apply_caret`, which every backend uses.
+
+    use codepp_core::preferences::{CaretShape, EditingConfig};
+    use codepp_editor::theme::apply_caret;
+    use codepp_scintilla_sys::{
+        CARETSTYLE_BLOCK, CARETSTYLE_BLOCK_AFTER, CARETSTYLE_LINE, SCI_GETCARETPERIOD,
+        SCI_GETCARETSTYLE, SCI_GETCARETWIDTH, SCI_SETDOCPOINTER, SCI_STYLECLEARALL,
+    };
+
+    use super::view_position_tests::scintilla;
+
+    #[test]
+    fn the_caret_is_as_the_settings_ask() {
+        let control = scintilla(400, 300, b"one\r\ntwo\r\n");
+        let editor = &control.editor;
+        let shown = || {
+            (
+                editor.send(SCI_GETCARETSTYLE, 0, 0) as usize,
+                editor.send(SCI_GETCARETWIDTH, 0, 0),
+                editor.send(SCI_GETCARETPERIOD, 0, 0),
+            )
+        };
+        let set = |caret, caret_blink_ms| {
+            let editing = EditingConfig {
+                caret,
+                caret_blink_ms,
+                ..EditingConfig::default()
+            };
+            apply_caret(editor, editing);
+            shown()
+        };
+        let block_after = CARETSTYLE_BLOCK | CARETSTYLE_BLOCK_AFTER;
+        assert_eq!(set(CaretShape::Hidden, 600), (CARETSTYLE_LINE, 0, 600));
+        assert_eq!(set(CaretShape::Block, 50), (CARETSTYLE_BLOCK, 1, 50));
+        assert_eq!(set(CaretShape::BlockAfter, 0), (block_after, 1, 0));
+        // View state: a style reset and a document swap leave it.
+        editor.send(SCI_STYLECLEARALL, 0, 0);
+        editor.send(SCI_SETDOCPOINTER, 0, 0);
+        assert_eq!(shown(), (block_after, 1, 0));
+        assert_eq!(set(CaretShape::Three, 2499), (CARETSTYLE_LINE, 3, 2499));
+        assert_eq!(set(CaretShape::Two, 2499), (CARETSTYLE_LINE, 2, 2499));
+        assert_eq!(set(CaretShape::One, 600), (CARETSTYLE_LINE, 1, 600));
     }
 }
 
@@ -40581,8 +40621,8 @@ mod plugin_scintilla_tests {
         assert_eq!(second.send(codepp_scintilla_sys::SCI_GETZOOM, 0, 0), 0);
     }
 
-    /// Styles, the vertical edge and the current line's indicator reach both
-    /// views; `use_pane` makes the other methods act on the view asked for,
+    /// Styles, the vertical edge, the current line's indicator and the caret
+    /// reach both views; `use_pane` makes the other methods act on the view asked for,
     /// and answers that there is no second one before it is made.
     #[test]
     fn the_second_view_is_styled_with_the_main_one_and_used_in_its_place() {
@@ -40602,10 +40642,12 @@ mod plugin_scintilla_tests {
             columns: vec![72],
             background_mode: true,
         });
-        ui.apply_current_line(
+        ui.apply_editing(
             codepp_core::preferences::EditingConfig {
                 current_line: codepp_core::preferences::CurrentLineIndicator::Frame,
                 frame_width: 3,
+                caret_blink_ms: 700,
+                ..codepp_core::preferences::EditingConfig::default()
             },
             false,
         );
@@ -40613,6 +40655,11 @@ mod plugin_scintilla_tests {
             assert_eq!(
                 view.send(codepp_scintilla_sys::SCI_GETCARETLINEFRAME, 0, 0),
                 3,
+                "{what}"
+            );
+            assert_eq!(
+                view.send(codepp_scintilla_sys::SCI_GETCARETPERIOD, 0, 0),
+                700,
                 "{what}"
             );
             assert_eq!(

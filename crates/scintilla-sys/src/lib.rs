@@ -624,12 +624,20 @@ pub const CARETSTYLE_INVISIBLE: usize = 0;
 pub const SCI_GETCARETSTYLE: u32 = 2513;
 /// The line caret, Scintilla's default insert-mode shape.
 pub const CARETSTYLE_LINE: usize = 1;
+/// A block caret over a character.
+pub const CARETSTYLE_BLOCK: usize = 2;
+/// Flag: the block is over the character after the caret also at the end of
+/// a selection, where it is over the last one selected without it.
+pub const CARETSTYLE_BLOCK_AFTER: usize = 0x100;
 /// The bits of a caret style that give the insert-mode shape.
 pub const CARETSTYLE_INS_MASK: usize = 0xF;
 /// `SCI_SETCARETPERIOD(ms)` — the caret's blink period; 0 stops the blink.
 pub const SCI_SETCARETPERIOD: u32 = 2076;
 /// `SCI_GETCARETPERIOD` — the blink period set by [`SCI_SETCARETPERIOD`].
 pub const SCI_GETCARETPERIOD: u32 = 2075;
+/// `SCI_SETCARETWIDTH(pixels)` — the line caret's width, 0 to 20. With 0 no
+/// caret of any style is drawn.
+pub const SCI_SETCARETWIDTH: u32 = 2188;
 /// `SCI_GETCARETWIDTH` — the line caret's width in pixels.
 pub const SCI_GETCARETWIDTH: u32 = 2189;
 /// `SCI_GETFOCUS` — whether Scintilla takes itself to have the focus,
@@ -10627,7 +10635,16 @@ mod tests {
             ("SCI_POSITIONFROMPOINT", i64::from(SCI_POSITIONFROMPOINT)),
             ("SC_MOD_CHANGEINDICATOR", i64::from(SC_MOD_CHANGEINDICATOR)),
             ("SC_UPDATE_TEXT", i64::from(SC_UPDATE_TEXT)),
-            // The caret messages (`ui_cocoa::caret`).
+            // The caret messages.
+            (
+                "CARETSTYLE_BLOCK",
+                i64::try_from(CARETSTYLE_BLOCK).expect("a small value"),
+            ),
+            (
+                "CARETSTYLE_BLOCK_AFTER",
+                i64::try_from(CARETSTYLE_BLOCK_AFTER).expect("a small value"),
+            ),
+            ("SCI_SETCARETWIDTH", i64::from(SCI_SETCARETWIDTH)),
             ("SCI_SETCARETSTYLE", i64::from(SCI_SETCARETSTYLE)),
             ("SCI_GETCARETSTYLE", i64::from(SCI_GETCARETSTYLE)),
             (

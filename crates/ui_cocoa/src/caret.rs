@@ -39,7 +39,11 @@
 //! `SCN_FOCUSIN` and `SCN_FOCUSOUT` of the main view, and on every
 //! blink tick, which is what notices a mouse button let go.
 //!
-//! # Plugins
+//! # The settings, and plugins
+//!
+//! Preferences → Editing 1 sets the caret through [`apply`], which gives
+//! Scintilla its values back first, so the layer follows them: a line of any
+//! width is drawn here, a block and a width of 0 are left to Scintilla.
 //!
 //! A plugin's `SCI_SETCARETSTYLE` / `SCI_SETCARETPERIOD` to the main
 //! view, and their getters, are answered here ([`intercept`]), so a
@@ -282,18 +286,27 @@ pub(crate) fn intercept(view: *mut c_void, msg: u32, wparam: uptr_t) -> Option<s
             SCI_GETCARETSTYLE => c.style as sptr_t,
             SCI_GETCARETPERIOD => c.period,
             _ => {
-                // Give Scintilla its own values back, let it take the
-                // new one as it would (it validates the style), adopt
-                // what it kept, and decide again.
-                c.release();
-                c.editor.send(msg, wparam, 0);
-                c.adopt();
-                c.restart_blink();
-                c.sync();
+                c.change(&[(msg, wparam)]);
                 0
             }
         })
     })
+}
+
+/// Give `view` the caret `editing` asks for (Preferences → Editing 1). Only
+/// the main view's is drawn here; the second view's is Scintilla's own.
+pub(crate) fn apply(view: &EditorHandle, editing: codepp_core::preferences::EditingConfig) {
+    let direct = view.send(SCI_GETDIRECTPOINTER, 0, 0) as *mut c_void;
+    let mut done = false;
+    with_caret(|c| {
+        if c.direct == direct {
+            c.change(&codepp_editor::theme::caret_messages(editing));
+            done = true;
+        }
+    });
+    if !done {
+        codepp_editor::theme::apply_caret(view, editing);
+    }
 }
 
 /// Run `f` on the caret, unless there is none or it is in use. A sync
@@ -346,6 +359,19 @@ impl Caret {
             // two did not change: give it its own for both.
             self.release();
         }
+    }
+
+    /// Send Scintilla `messages`, each with its `wparam`, that set its caret:
+    /// give it its own values back, let it take the new ones as it would (it
+    /// validates the style), adopt what it kept, and decide again.
+    fn change(&mut self, messages: &[(u32, uptr_t)]) {
+        self.release();
+        for &(message, wparam) in messages {
+            self.editor.send(message, wparam, 0);
+        }
+        self.adopt();
+        self.restart_blink();
+        self.sync();
     }
 
     /// Hand the caret back to Scintilla, with its own style and period.
@@ -701,6 +727,33 @@ mod tests {
             asked, 2,
             "a send to Scintilla in plugin.rs does not ask the caret first"
         );
+    }
+
+    /// The settings reach the main view through this module, and nothing in
+    /// the backend sends them past it: Scintilla would be given a blink while
+    /// the layer draws the caret, and a period of 0 would not be noticed.
+    #[test]
+    fn the_settings_ask_the_caret_first() {
+        let platform = code(include_str!("platform.rs"));
+        assert!(platform.contains("crate::caret::apply(&view,editing);"));
+        for (name, src) in [
+            ("platform.rs", platform),
+            ("lib.rs", code(include_str!("lib.rs"))),
+            ("plugin.rs", code(include_str!("plugin.rs"))),
+            ("preferences.rs", code(include_str!("preferences.rs"))),
+        ] {
+            for past in ["apply_caret(", "SCI_SETCARETPERIOD", "SCI_SETCARETSTYLE"] {
+                assert!(!src.contains(past), "{name} uses {past}");
+            }
+        }
+        let caret = code(include_str!("caret.rs"));
+        assert!(caret.contains(
+            "ifc.direct==direct{c.change(&codepp_editor::theme::caret_messages(editing));done=true;}"
+        ));
+        assert!(caret.contains(
+            "self.release();for&(message,wparam)inmessages{self.editor.send(message,wparam,0);}\
+             self.adopt();self.restart_blink();self.sync();"
+        ));
     }
 
     /// The caret is installed with the view, and synced from the main

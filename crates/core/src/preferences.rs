@@ -24,6 +24,8 @@
 //!   <editing>
 //!     <current-line-indicator>highlight-background</current-line-indicator>
 //!     <current-line-frame-width>1</current-line-frame-width>
+//!     <caret-width>1</caret-width>
+//!     <caret-blink-rate>600</caret-blink-rate>
 //!   </editing>
 //!   <edge>
 //!     <columns>80 100</columns>
@@ -83,13 +85,14 @@ pub struct Preferences {
     #[serde(default)]
     pub edge: EdgeConfig,
     /// Preferences → Editing 1 panel. A `config.xml` written before it
-    /// existed gets the default: the current line's background highlighted.
+    /// existed gets the defaults: the current line's background
+    /// highlighted, and a blinking line caret one pixel wide.
     #[serde(default)]
     pub editing: EditingConfig,
 }
 
-/// The Preferences → Editing 1 panel. So far its "Current Line Indicator":
-/// how the line the caret is in is marked.
+/// The Preferences → Editing 1 panel. So far its "Current Line Indicator",
+/// how the line the caret is in is marked, and its "Caret Settings".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditingConfig {
@@ -106,6 +109,40 @@ pub struct EditingConfig {
         deserialize_with = "frame_width_from_text"
     )]
     pub frame_width: u32,
+    /// What the caret looks like.
+    #[serde(rename = "caret-width")]
+    pub caret: CaretShape,
+    /// How long the caret is shown and then hidden, in milliseconds,
+    /// [`FASTEST_CARET_BLINK_MS`] up to, but not including,
+    /// [`SLOWEST_CARET_BLINK_MS`], or 0 for a caret that does not blink.
+    /// Read as [`Self::frame_width`] is, a number from the slowest up as 0.
+    #[serde(rename = "caret-blink-rate", deserialize_with = "blink_from_text")]
+    pub caret_blink_ms: u32,
+}
+
+/// The caret in the editor, as [`CARET_CHOICES`] offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaretShape {
+    /// None is shown.
+    #[serde(rename = "0")]
+    Hidden,
+    /// A line two pixels wide.
+    #[serde(rename = "2")]
+    Two,
+    /// A line three pixels wide.
+    #[serde(rename = "3")]
+    Three,
+    /// A block over a character. With a selection made forwards, over the
+    /// last one selected.
+    #[serde(rename = "block")]
+    Block,
+    /// A block that is always over the character after the caret.
+    #[serde(rename = "block-after")]
+    BlockAfter,
+    /// A line one pixel wide. Also what a value no choice has reads as.
+    #[default]
+    #[serde(rename = "1", other)]
+    One,
 }
 
 /// How the editor marks the line the caret is in.
@@ -146,6 +183,42 @@ pub const CURRENT_LINE_CHOICES: [(&str, CurrentLineIndicator); 3] = [
     ("Frame", CurrentLineIndicator::Frame),
 ];
 
+/// The fastest the caret blinks: [`EditingConfig::caret_blink_ms`]'s least,
+/// besides 0, and the left end of its slider.
+pub const FASTEST_CARET_BLINK_MS: u32 = 50;
+
+/// The right end of the blink rate's slider, where the caret does not blink.
+pub const SLOWEST_CARET_BLINK_MS: u32 = 2500;
+
+/// How far a click beside the blink rate's slider, or Page Up and Down,
+/// moves it.
+pub const CARET_BLINK_PAGE_MS: u32 = 50;
+
+/// The caption of the frame the caret's controls sit in.
+pub const CARET_FRAME_TITLE: &str = "Caret Settings";
+
+/// The label ahead of the drop-down of [`CARET_CHOICES`].
+pub const CARET_WIDTH_LABEL: &str = "Width:";
+
+/// The drop-down's rows: a line's width in pixels, or a block.
+pub const CARET_CHOICES: [(&str, CaretShape); 6] = [
+    ("0", CaretShape::Hidden),
+    ("1", CaretShape::One),
+    ("2", CaretShape::Two),
+    ("3", CaretShape::Three),
+    ("Block", CaretShape::Block),
+    ("Block After", CaretShape::BlockAfter),
+];
+
+/// The label ahead of the blink rate's slider.
+pub const CARET_BLINK_LABEL: &str = "Blink rate:";
+
+/// The label at the slider's fast end.
+pub const CARET_BLINK_FAST_LABEL: &str = "F";
+
+/// The label at the slider's slow end.
+pub const CARET_BLINK_SLOW_LABEL: &str = "S";
+
 /// The label ahead of the frame width's slider.
 pub const CURRENT_LINE_WIDTH_LABEL: &str = "Width:";
 
@@ -154,6 +227,9 @@ impl Default for EditingConfig {
         Self {
             current_line: CurrentLineIndicator::default(),
             frame_width: MIN_CURRENT_LINE_FRAME_WIDTH,
+            caret: CaretShape::default(),
+            // Notepad++'s.
+            caret_blink_ms: 600,
         }
     }
 }
@@ -182,23 +258,77 @@ impl EditingConfig {
         self.current_line == CurrentLineIndicator::Frame
     }
 
-    /// Hold the frame's width to its bounds.
+    /// The row of [`CARET_CHOICES`] that stands for these settings.
+    #[must_use]
+    pub fn caret_row(self) -> usize {
+        CARET_CHOICES
+            .iter()
+            .position(|&(_, choice)| choice == self.caret)
+            .unwrap_or(0)
+    }
+
+    /// Take the choice of row `row` of [`CARET_CHOICES`]. A row the table
+    /// does not have changes nothing.
+    pub fn set_caret_row(&mut self, row: usize) {
+        if let Some(&(_, choice)) = CARET_CHOICES.get(row) {
+            self.caret = choice;
+        }
+    }
+
+    /// Where the blink rate's slider stands, from
+    /// [`FASTEST_CARET_BLINK_MS`] to [`SLOWEST_CARET_BLINK_MS`].
+    #[must_use]
+    pub fn caret_blink_slider(self) -> u32 {
+        match self.caret_blink_ms {
+            0 => SLOWEST_CARET_BLINK_MS,
+            ms => ms.clamp(FASTEST_CARET_BLINK_MS, SLOWEST_CARET_BLINK_MS),
+        }
+    }
+
+    /// Take the blink rate the slider shows. Its slow end stops the blink.
+    pub fn set_caret_blink_slider(&mut self, position: u32) {
+        self.caret_blink_ms = if position >= SLOWEST_CARET_BLINK_MS {
+            0
+        } else {
+            position.max(FASTEST_CARET_BLINK_MS)
+        };
+    }
+
+    /// Hold the frame's width and the blink rate to their bounds.
     pub fn clamp(&mut self) {
         self.frame_width = self
             .frame_width
             .clamp(MIN_CURRENT_LINE_FRAME_WIDTH, MAX_CURRENT_LINE_FRAME_WIDTH);
+        self.set_caret_blink_slider(self.caret_blink_slider());
     }
 }
 
 /// [`EditingConfig::frame_width`] as `config.xml` has it.
 fn frame_width_from_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    let text = String::deserialize(d)?;
     let mut config = EditingConfig::default();
-    if let Ok(width) = text.trim().parse::<i64>() {
+    if let Some(width) = whole_number(&String::deserialize(d)?) {
         config.frame_width = u32::try_from(width.max(0)).unwrap_or(u32::MAX);
         config.clamp();
     }
     Ok(config.frame_width)
+}
+
+/// [`EditingConfig::caret_blink_ms`] as `config.xml` has it.
+fn blink_from_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let mut config = EditingConfig::default();
+    match whole_number(&String::deserialize(d)?) {
+        Some(0) => config.caret_blink_ms = 0,
+        Some(ms) => {
+            config.set_caret_blink_slider(u32::try_from(ms.max(0)).unwrap_or(u32::MAX));
+        }
+        None => {}
+    }
+    Ok(config.caret_blink_ms)
+}
+
+/// The whole number `text` is, if it is one.
+fn whole_number(text: &str) -> Option<i64> {
+    text.trim().parse().ok()
 }
 
 /// The Preferences → Highlighting panel, with Notepad++'s fields and
@@ -1205,6 +1335,7 @@ mod tests {
                 editing: EditingConfig {
                     current_line: indicator,
                     frame_width: 4,
+                    ..EditingConfig::default()
                 },
                 ..Preferences::default()
             };
@@ -1253,6 +1384,95 @@ mod tests {
         let before = config;
         config.set_current_line_row(CURRENT_LINE_CHOICES.len());
         assert_eq!(config, before, "no such row");
+    }
+
+    /// A line one pixel wide that blinks as Notepad++'s does by default,
+    /// also with a `config.xml` from before the settings existed; each choice
+    /// round-trips; and a hand edit costs only the field it breaks.
+    #[test]
+    fn the_caret_settings_are_kept_in_config_xml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.xml");
+        let load = |inside: &str| {
+            let xml = format!(
+                "<?xml version=\"1.0\"?><preferences><editing>{inside}</editing></preferences>"
+            );
+            std::fs::write(&path, xml).expect("write");
+            let got = Preferences::load(&path).expect("load").editing;
+            (got.caret, got.caret_blink_ms)
+        };
+        let before = "<current-line-indicator>none</current-line-indicator>";
+        assert_eq!(load(before), (CaretShape::One, 600));
+
+        for (&(_, caret), word) in
+            CARET_CHOICES
+                .iter()
+                .zip(["0", "1", "2", "3", "block", "block-after"])
+        {
+            let p = Preferences {
+                editing: EditingConfig {
+                    caret,
+                    caret_blink_ms: 51,
+                    ..EditingConfig::default()
+                },
+                ..Preferences::default()
+            };
+            p.save(&path).expect("save");
+            let xml = std::fs::read_to_string(&path).expect("read");
+            assert!(xml.contains(&format!("<caret-width>{word}</caret-width>")));
+            assert_eq!(Preferences::load(&path).expect("load"), p);
+        }
+
+        for (shape, read) in [
+            ("4", CaretShape::One),
+            ("sparkles", CaretShape::One),
+            ("", CaretShape::One),
+            ("block", CaretShape::Block),
+        ] {
+            let xml = format!(
+                "<caret-width>{shape}</caret-width><caret-blink-rate>70</caret-blink-rate>"
+            );
+            assert_eq!(load(&xml), (read, 70), "{shape:?}");
+        }
+        for (rate, read) in [
+            ("0", 0),
+            (" 700 ", 700),
+            ("1", 50),
+            ("-3", 50),
+            ("2499", 2499),
+            ("2500", 0),
+            ("99999999999", 0),
+            ("slow", 600),
+            ("", 600),
+        ] {
+            let xml =
+                format!("<caret-width>3</caret-width><caret-blink-rate>{rate}</caret-blink-rate>");
+            assert_eq!(load(&xml), (CaretShape::Three, read), "{rate:?}");
+        }
+    }
+
+    /// Each row of the drop-down stands for its choice, and the slider's slow
+    /// end for a caret that does not blink.
+    #[test]
+    fn the_caret_controls_map_both_ways() {
+        let mut config = EditingConfig::default();
+        for (row, &(_, choice)) in CARET_CHOICES.iter().enumerate() {
+            config.set_caret_row(row);
+            assert_eq!((config.caret, config.caret_row()), (choice, row));
+        }
+        config.set_caret_row(CARET_CHOICES.len());
+        assert_eq!(config.caret, CaretShape::BlockAfter, "no such row");
+
+        for (position, ms, shown) in [(50, 50, 50), (2499, 2499, 2499), (2500, 0, 2500)] {
+            config.set_caret_blink_slider(position);
+            assert_eq!(config.caret_blink_ms, ms);
+            assert_eq!(config.caret_blink_slider(), shown);
+            config.clamp();
+            assert_eq!(config.caret_blink_ms, ms, "within its bounds");
+        }
+        config.caret_blink_ms = 7;
+        config.clamp();
+        assert_eq!(config.caret_blink_ms, 50);
     }
 
     /// No vertical edge by default, and a `config.xml` from before the
@@ -1475,6 +1695,8 @@ mod tests {
             editing: EditingConfig {
                 current_line: CurrentLineIndicator::Frame,
                 frame_width: 6,
+                caret: CaretShape::BlockAfter,
+                caret_blink_ms: 0,
             },
             edge: EdgeConfig {
                 columns: vec![72, 80],

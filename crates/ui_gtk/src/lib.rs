@@ -3739,6 +3739,8 @@ pub(crate) fn quit() {
     if QUITTING.with(|q| q.replace(true)) {
         return;
     }
+    // It can be open, and what it shows is stored as closing it would.
+    crate::at_callback_boundary("lib:quit:preferences", (), preferences::close);
     crate::at_callback_boundary("lib:quit:capture", (), capture_ui_state_to_shell);
     // Outside the capture's boundary, so it holds even if the capture
     // panicked: either way a plugin's shutdown handler must not get to
@@ -3809,6 +3811,7 @@ mod quit_guard {
         );
         let end_loop = "if gtk::main_level() > 0 {";
         let steps = [
+            "preferences::close);",
             "capture_ui_state_to_shell);",
             "dock::freeze_session();",
             "plugin::notify_shutdown);",
