@@ -344,7 +344,8 @@ A plain `cargo test` reports it as ignored in the summary line rather
 than skipping it silently, so a runner without a window session cannot
 drop the coverage while still looking green.
 
-It runs nine scenarios from one `main` — the direct-call round trip,
+It runs ten scenarios from one `main` — the direct-call round trip,
+a line copied and pasted (your clipboard is put back afterwards),
 notification delivery, the cross-thread `SCI_*` marshal (a plugin
 worker thread's message hopping onto the main queue), plugin dock
 panels hosted by a real dock (a plugin's `NSView` adopted, refused,
@@ -830,9 +831,9 @@ repository housekeeping files.
 
 The build stops if upstream changed something Code++ replaces: a function of
 `Editor.cxx`, a line `stage_include`, `CORE_PATCHES`,
-`GTK_PATCH` or `LEXER_PATCHES` rewrites or, in the macOS build only, `QuartzTextLayout.h`. Port the change, then update the fingerprint in
+`GTK_PATCHES`, `COCOA_PATCHES` or `LEXER_PATCHES` rewrites or, in the macOS build only, `QuartzTextLayout.h`. Port the change, then update the fingerprint in
 `build.rs` if it has one. A bump is therefore not checked until it has built on
-macOS too, there or in CI.
+Linux and macOS too, there or in CI.
 
 Commit the submodule pointer bumps in the same commit that adapts any code to API changes.
 

@@ -60,12 +60,14 @@ mod smoke {
     use codepp_editor::EditorHandle;
     use codepp_scintilla_sys::{
         scintilla_cocoa_new, scintilla_cocoa_set_notify_callback, sptr_t, Sci_NotifyHeader,
-        COCOA_WM_NOTIFY, SCI_CANUNDO, SCI_GETLENGTH, SCI_GETSELECTIONEND, SCI_GETSELECTIONSTART,
-        SCI_REDO, SCI_SELECTALL, SCI_SETTEXT, SCI_UNDO, SCN_SAVEPOINTLEFT, SCN_UPDATEUI,
+        COCOA_WM_NOTIFY, SCI_CANUNDO, SCI_COPYALLOWLINE, SCI_GETLENGTH, SCI_GETSELECTIONEND,
+        SCI_GETSELECTIONSTART, SCI_GETTEXT, SCI_PASTE, SCI_REDO, SCI_SELECTALL, SCI_SETEOLMODE,
+        SCI_SETSEL, SCI_SETTEXT, SCI_UNDO, SCN_SAVEPOINTLEFT, SCN_UPDATEUI, SC_EOL_LF,
     };
-    use objc2_app_kit::NSApplication;
-    use objc2_foundation::MainThreadMarker;
-    use std::ffi::CString;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString};
+    use objc2_foundation::{ns_string, MainThreadMarker, NSArray};
+    use std::ffi::{CStr, CString};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const TEST_TEXT: &str = "hello from cocoa";
@@ -82,7 +84,7 @@ mod smoke {
             return;
         }
 
-        println!("\nrunning 9 tests");
+        println!("\nrunning 10 tests");
 
         // Hard failure rather than a skip: with `harness = false` this *is*
         // the main thread, so `None` here would mean cargo changed how it
@@ -98,6 +100,9 @@ mod smoke {
 
         notifications_are_delivered();
         println!("test cocoa_smoke::notifications_are_delivered ... ok");
+
+        a_copied_line_is_pasted_as_one();
+        println!("test cocoa_smoke::a_copied_line_is_pasted_as_one ... ok");
 
         // The last seven scenarios need `codepp_ui_cocoa::smoke_support`,
         // which is compiled out of release builds because it can rewrite
@@ -131,7 +136,7 @@ mod smoke {
             println!("test cocoa_smoke::a_right_click_finds_its_word ... ok");
             codepp_ui_cocoa::smoke_support::every_preferences_category_can_be_read();
             println!("test cocoa_smoke::every_preferences_category_can_be_read ... ok");
-            println!("\ntest result: ok. 9 passed; 0 failed; 0 ignored\n");
+            println!("\ntest result: ok. 10 passed; 0 failed; 0 ignored\n");
         }
         #[cfg(not(debug_assertions))]
         {
@@ -145,7 +150,7 @@ mod smoke {
             println!("test cocoa_smoke::a_right_click_finds_its_word ... ignored");
             println!("test cocoa_smoke::every_preferences_category_can_be_read ... ignored");
             println!(
-                "\ntest result: ok. 2 passed; 0 failed; 7 ignored\n\n\
+                "\ntest result: ok. 3 passed; 0 failed; 7 ignored\n\n\
                  note: the marshal and plugin scenarios need a debug build \
                  (`smoke_support` is compiled out of release).\n"
             );
@@ -252,6 +257,58 @@ mod smoke {
             }
             _ => {}
         }
+    }
+
+    /// A line copied with nothing selected is pasted above the caret's line,
+    /// from inside it, and at the caret over a selection or once something
+    /// else is on the pasteboard. Puts back what the user had there.
+    fn a_copied_line_is_pasted_as_one() {
+        // SAFETY: as in `direct_call_round_trip`.
+        let editor = unsafe { EditorHandle::from_cocoa_view(scintilla_cocoa_new()) }
+            .expect("Scintilla did not surrender its direct-call pair");
+        // SAFETY: an immutable AppKit constant.
+        let string = unsafe { NSPasteboardTypeString };
+        let board = NSPasteboard::generalPasteboard();
+        // Every type of it, so that a password is still marked as one. An
+        // item belongs to the pasteboard it is on, hence the copies.
+        let users: Vec<_> = board
+            .pasteboardItems()
+            .iter()
+            .flat_map(|items| items.iter())
+            .map(|item| {
+                let copy = NSPasteboardItem::new();
+                for kind in item.types() {
+                    if let Some(data) = item.dataForType(&kind) {
+                        copy.setData_forType(&data, &kind);
+                    }
+                }
+                ProtocolObject::from_retained(copy)
+            })
+            .collect();
+
+        let paste_into = |from: usize, to: sptr_t| {
+            editor.send(SCI_SETTEXT, 0, c"one\ntwo".as_ptr() as sptr_t);
+            editor.send(SCI_SETSEL, from, to);
+            editor.send(SCI_PASTE, 0, 0);
+            let mut text = [0u8; 64];
+            editor.send(SCI_GETTEXT, text.len() - 1, text.as_mut_ptr() as sptr_t);
+            let text = CStr::from_bytes_until_nul(&text).expect("a NUL");
+            text.to_str().expect("ASCII").to_owned()
+        };
+        editor.send(SCI_SETEOLMODE, SC_EOL_LF, 0);
+        editor.send(SCI_SETTEXT, 0, c"line".as_ptr() as sptr_t);
+        editor.send(SCI_COPYALLOWLINE, 0, 0);
+        let inside = paste_into(5, 5);
+        let over = paste_into(5, 6);
+        board.clearContents();
+        board.setString_forType(ns_string!("x\n"), string);
+        let other = paste_into(5, 5);
+
+        board.clearContents();
+        board.writeObjects(&NSArray::from_retained_slice(&users));
+        assert_eq!(inside, "one\nline\ntwo");
+        assert_eq!(over, "one\ntline\no");
+        assert_eq!(other, "one\ntx\nwo");
     }
 
     /// Prove Scintilla's notifications actually reach Rust.

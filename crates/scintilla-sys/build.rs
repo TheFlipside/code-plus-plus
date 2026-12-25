@@ -426,7 +426,7 @@ fn core_source_files(scintilla: &Path, staged: &Path) -> Vec<PathBuf> {
 
 /// A few lines of a vendored source file that Code++ changes.
 struct SourcePatch {
-    /// The file, without its `.cxx`.
+    /// The file, without its extension.
     file: &'static str,
     /// Upstream's text, which must occur exactly once.
     upstream: &'static str,
@@ -445,12 +445,20 @@ impl SourcePatch {
         } = self;
         assert!(
             text.matches(upstream).count() == 1,
-            "vendored {file}.cxx no longer holds this text exactly once:\n{upstream}\
+            "vendored {file} no longer holds this text exactly once:\n{upstream}\
              Code++ changes it; see the SourcePatch for {file} in this file. Drop the\n\
              change if upstream makes it needless now, and port it otherwise.\n{AFTER_A_PULL}"
         );
         text.replace(upstream, ours)
     }
+}
+
+/// The vendored source file at `path` with the changes `patches` has for it.
+fn patched_source(path: &Path, patches: &[SourcePatch]) -> String {
+    patches
+        .iter()
+        .filter(|patch| path.file_stem().is_some_and(|stem| stem == patch.file))
+        .fold(read_source(path), |text, patch| patch.apply(&text))
 }
 
 /// What [`stage_patched_editor`] changes beside the functions it
@@ -591,18 +599,99 @@ const CORE_PATCHES: [SourcePatch; 11] = [
     },
 ];
 
-/// What [`build_scintilla_gtk`] changes in `gtk/PlatGTK.cxx`: the picture
-/// beside an entry of an autocompletion list is made into a surface for
-/// each entry, and the list takes a reference of its own, so Scintilla's
-/// was never given back.
-const GTK_PATCH: SourcePatch = SourcePatch {
-    file: "PlatGTK",
-    upstream: "\t\t\t\t\t   PIXBUF_COLUMN, surface,\n\
-               \t\t\t\t\t   TEXT_COLUMN, s, -1);\n",
-    ours: "\t\t\t\t\t   PIXBUF_COLUMN, surface,\n\
-           \t\t\t\t\t   TEXT_COLUMN, s, -1);\n\
-           \t\t\tcairo_surface_destroy(surface); // Code++: see build.rs\n",
-};
+/// What [`build_scintilla_gtk`] changes in `gtk/`.
+///
+/// * The picture beside an entry of an autocompletion list is made into a
+///   surface for each entry, and the list takes a reference of its own, so
+///   Scintilla's was never given back.
+/// * A line copied with nothing selected is pasted above the caret's line,
+///   as on Windows, and not into the middle of it. Only the Win32 backend
+///   tells such a copy from any other.
+const GTK_PATCHES: [SourcePatch; 6] = [
+    SourcePatch {
+        file: "PlatGTK",
+        upstream: "\t\t\t\t\t   PIXBUF_COLUMN, surface,\n\
+                   \t\t\t\t\t   TEXT_COLUMN, s, -1);\n",
+        ours: "\t\t\t\t\t   PIXBUF_COLUMN, surface,\n\
+               \t\t\t\t\t   TEXT_COLUMN, s, -1);\n\
+               \t\t\tcairo_surface_destroy(surface); // Code++: see build.rs\n",
+    },
+    SourcePatch {
+        file: "ScintillaGTK",
+        upstream: "constexpr gint nClipboardPasteTargets = static_cast<gint>(std::size(clipboardPasteTargets));\n",
+        ours: "constexpr gint nClipboardPasteTargets = static_cast<gint>(std::size(clipboardPasteTargets));\n\
+               \n\
+               // Code++: see build.rs. Whether this process owns the clipboard with a whole line on it.\n\
+               // shortcut: a line from another Code++ process pastes at the caret, use a clipboard target if that matters.\n\
+               bool lineOnClipboard = false;\n",
+    },
+    SourcePatch {
+        file: "ScintillaGTK",
+        upstream: "\t\tUndoGroup ug(pdoc);\n\
+                   \t\tif (selection == GDK_SELECTION_CLIPBOARD) {\n",
+        ours: "\t\tconst bool isLine = lineOnClipboard && selection == GDK_SELECTION_CLIPBOARD && SelectionEmpty();\n\
+               \t\tUndoGroup ug(pdoc);\n\
+               \t\tif (selection == GDK_SELECTION_CLIPBOARD) {\n",
+    },
+    SourcePatch {
+        file: "ScintillaGTK",
+        upstream: "selText.rectangular ? PasteShape::rectangular : PasteShape::stream);\n",
+        ours: "selText.rectangular ? PasteShape::rectangular : (isLine ? PasteShape::line : PasteShape::stream));\n",
+    },
+    SourcePatch {
+        file: "ScintillaGTK",
+        upstream: "\t\tgtk_clipboard_set_can_store(clipBoard, clipboardCopyTargets, nClipboardCopyTargets);\n",
+        ours: "\t\tgtk_clipboard_set_can_store(clipBoard, clipboardCopyTargets, nClipboardCopyTargets);\n\
+               \t\tlineOnClipboard = clipText->lineCopy; // after the last owner's ClipboardClearSelection\n",
+    },
+    SourcePatch {
+        file: "ScintillaGTK",
+        upstream: "\tSelectionText *obj = static_cast<SelectionText *>(data);\n\
+                   \tdelete obj;\n",
+        ours: "\tlineOnClipboard = false;\n\
+               \tSelectionText *obj = static_cast<SelectionText *>(data);\n\
+               \tdelete obj;\n",
+    },
+];
+
+/// What [`stage_cocoa_sources`] changes in `cocoa/ScintillaCocoa.mm`: a
+/// copied line is pasted as one, as [`GTK_PATCHES`] has it, by a type of
+/// its own on the pasteboard, as a rectangle has.
+const COCOA_PATCHES: [SourcePatch; 4] = [
+    SourcePatch {
+        file: "ScintillaCocoa",
+        upstream: "NSString *ScintillaRecPboardType = @\"com.scintilla.utf16-plain-text.rectangular\";\n",
+        ours: "NSString *ScintillaRecPboardType = @\"com.scintilla.utf16-plain-text.rectangular\";\n\
+               static NSString *const LinePboardType = @\"org.code-plus-plus.codepp.line\"; // Code++: see build.rs\n",
+    },
+    SourcePatch {
+        file: "ScintillaCocoa",
+        upstream: "\t\tUndoGroup ug(pdoc);\n\
+                   \t\tClearSelection(false);\n\
+                   \t\tInsertPasteShape(selectedText.AsView(),\n\
+                   \t\t\t\t selectedText.rectangular ? PasteShape::rectangular : PasteShape::stream);\n",
+        ours: "\t\tconst bool isLine = selectedText.lineCopy && SelectionEmpty();\n\
+               \t\tUndoGroup ug(pdoc);\n\
+               \t\tClearSelection(false);\n\
+               \t\tInsertPasteShape(selectedText.AsView(),\n\
+               \t\t\t\t selectedText.rectangular ? PasteShape::rectangular : (isLine ? PasteShape::line : PasteShape::stream));\n",
+    },
+    SourcePatch {
+        file: "ScintillaCocoa",
+        upstream: "\t[board setString: (__bridge NSString *)cfsVal forType: NSPasteboardTypeString];\n",
+        ours: "\t[board setString: (__bridge NSString *)cfsVal forType: NSPasteboardTypeString];\n\
+               \tif (selectedText.lineCopy) {\n\
+               \t\t[board addTypes: @[LinePboardType] owner: nil];\n\
+               \t\t[board setString: @\"\" forType: LinePboardType];\n\
+               \t}\n",
+    },
+    SourcePatch {
+        file: "ScintillaCocoa",
+        upstream: "vs.styles[StyleDefault].characterSet, rectangular, false);\n",
+        ours: "vs.styles[StyleDefault].characterSet, rectangular,\n\
+               \t\t\t\t\t   [board availableTypeFromArray: @[LinePboardType]] != nil);\n",
+    },
+];
 
 /// What [`stage_patched_lexers`] changes: two things Lexilla 5.5 and
 /// 5.6 added with no bound, which a crafted file turns into a hang. Code++
@@ -717,13 +806,14 @@ fn build_scintilla_gtk(scintilla: &Path) {
     }
     // GTK backend. ScintillaGTKAccessible.cxx is required — ScintillaGTK.cxx
     // references `ScintillaGTKAccessible::` symbols directly.
-    let plat = staged.join("PlatGTK.cxx");
-    let text = read_source(&scintilla.join("gtk").join("PlatGTK.cxx"));
-    std::fs::write(&plat, GTK_PATCH.apply(&text)).expect("stage the patched PlatGTK.cxx");
-    build.file(plat);
-    for f in &["ScintillaGTK", "ScintillaGTKAccessible"] {
-        build.file(scintilla.join("gtk").join(format!("{f}.cxx")));
+    let gtk_dir = scintilla.join("gtk");
+    for name in ["PlatGTK.cxx", "ScintillaGTK.cxx"] {
+        let to = staged.join(name);
+        std::fs::write(&to, patched_source(&gtk_dir.join(name), &GTK_PATCHES))
+            .expect("stage a patched GTK source");
+        build.file(to);
     }
+    build.file(gtk_dir.join("ScintillaGTKAccessible.cxx"));
     build.compile("scintilla");
 
     // `scintilla-marshal.c` is plain C (GObject signal marshallers), so
@@ -834,6 +924,10 @@ fn stage_cocoa_sources(scintilla: &Path) -> PathBuf {
     std::fs::copy(format!("cxx/{replaced}"), staged.join(replaced))
         .expect("stage the replacement header");
     println!("cargo:rerun-if-changed=cxx/{replaced}");
+
+    let name = "ScintillaCocoa.mm";
+    let text = patched_source(&cocoa.join(name), &COCOA_PATCHES);
+    std::fs::write(staged.join(name), text).expect("stage the patched ScintillaCocoa.mm");
 
     staged
 }

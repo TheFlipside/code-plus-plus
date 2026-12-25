@@ -599,7 +599,8 @@ pub(crate) mod display_tests {
     use std::sync::Arc;
 
     use codepp_scintilla_sys::{
-        scintilla_new, SCI_GETLENGTH, SCI_GETWRAPMODE, SCI_INSERTTEXT, SCI_SETSAVEPOINT,
+        scintilla_new, SCI_GETLENGTH, SCI_GETWRAPMODE, SCI_INSERTTEXT, SCI_SETEOLMODE,
+        SCI_SETSAVEPOINT, SCI_SETSEL, SCI_SETTEXT, SC_EOL_LF,
     };
     use codepp_shell::UiPlatform;
     use gtk::glib::translate::FromGlibPtrNone;
@@ -810,6 +811,7 @@ pub(crate) mod display_tests {
         assert_eq!(seen(), ([Some(3), None], Pane::Main, MAIN));
         clones_on_screen();
         cut_takes_the_line_of_a_focused_view_only();
+        a_copied_line_is_pasted_as_one();
         crate::state::uninstall();
     }
 
@@ -843,6 +845,27 @@ pub(crate) mod display_tests {
         view.grab_focus();
         crate::menu::on_cut();
         assert!(length() < start, "the editor has it");
+    }
+
+    /// A line copied with nothing selected is pasted above the caret's line,
+    /// from inside it, and at the caret over a selection or once something
+    /// else is on the clipboard.
+    fn a_copied_line_is_pasted_as_one() {
+        let text = with_state(|st| st.editor()).expect("the state");
+        let paste_into = |from: usize, to: isize| {
+            text.send(SCI_SETTEXT, 0, c"one\ntwo".as_ptr() as isize);
+            text.send(SCI_SETSEL, from, to);
+            crate::menu::on_paste();
+            pump();
+            with_state(|st| st.split().1.get_buffer_text()).expect("the state")
+        };
+        text.send(SCI_SETEOLMODE, SC_EOL_LF, 0);
+        text.send(SCI_SETTEXT, 0, c"line".as_ptr() as isize);
+        crate::menu::on_copy();
+        assert_eq!(paste_into(5, 5), "one\nline\ntwo");
+        assert_eq!(paste_into(5, 6), "one\ntline\no");
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text("x\n");
+        assert_eq!(paste_into(5, 5), "one\ntx\nwo");
     }
 
     /// With both views shown: the splitter in the middle is nothing to keep,
