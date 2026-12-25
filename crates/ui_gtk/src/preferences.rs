@@ -325,7 +325,7 @@ fn category_list(stack: &gtk::Stack) -> (gtk::ScrolledWindow, gtk::ListBox) {
 /// top line, holding a radio button for each of [`CURRENT_LINE_CHOICES`] and
 /// the frame's width, a slider with its value beside it, sensitive only while
 /// the frame is chosen. Every change is shown on the editor at once
-/// ([`editing_changed`]). Returns the page and its controls.
+/// ([`preview_current_line`]). Returns the page and its controls.
 fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
     let section = section_box();
     let first = gtk::RadioButton::with_label(CURRENT_LINE_CHOICES[0].0);
