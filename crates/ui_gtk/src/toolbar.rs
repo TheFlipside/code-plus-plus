@@ -22,8 +22,7 @@
 //! whose pressed state must track the live editor. They register into
 //! [`crate::menu`]'s view-indicator registry so one `refresh_view_indicators`
 //! keeps the toolbar toggles and the View-menu check items in agreement,
-//! from either surface, guarded against re-entrancy. (Show Indent Guide is
-//! toolbar-only — it has no View-menu check, matching Win32.)
+//! from either surface, guarded against re-entrancy.
 //!
 //! # Plugin buttons
 //!
@@ -145,8 +144,8 @@ pub fn build_toolbar(scale: i32) -> gtk::Toolbar {
     let (word_wrap, show_all_chars, indent_guide) = add_view_tools_macros(&toolbar, scale);
 
     // Hand the functional toggles to the view-indicator registry so one
-    // refresh keeps them in agreement with the editor (and, for the first
-    // two, the View-menu checks). Indent Guide is toolbar-only.
+    // refresh keeps them in agreement with the editor and the View-menu
+    // checks.
     menu::register_toolbar_view_toggles(word_wrap, show_all_chars, indent_guide);
 
     toolbar

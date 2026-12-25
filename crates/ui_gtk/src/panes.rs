@@ -778,6 +778,7 @@ pub(crate) mod display_tests {
             Pane::BOTH.map(|p| st.view(p).map(|v| v.send(SCI_GETWRAPMODE, 0, 0) != 0))
         });
         assert_eq!(wrap, Some([Some(true); 2]));
+        crate::menu::symbol_display_tests::show_symbol_and_the_toolbar_agree();
 
         // A tab of the main view made with that one in front.
         focus_other_view();

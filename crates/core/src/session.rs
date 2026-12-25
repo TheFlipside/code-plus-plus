@@ -635,7 +635,7 @@ pub struct DockRememberSession {
 pub struct ViewSettings {
     /// True iff the indent-guide mode is on (Scintilla's
     /// `SC_IV_LOOKBOTH`). False maps to `SC_IV_NONE`. Toggled by
-    /// the toolbar's `ID_VIEW_SHOW_INDENT_GUIDE` and persisted on
+    /// View → Show Symbol and the toolbar, and persisted on
     /// the next session save so the next launch reopens with the
     /// user's chosen state instead of Scintilla's default (off).
     #[serde(rename = "@indent_guide", default, skip_serializing_if = "is_false")]
@@ -650,7 +650,7 @@ pub struct ViewSettings {
     pub word_wrap: bool,
     /// True iff whitespace glyphs are visible (Scintilla's
     /// `SCWS_VISIBLEALWAYS`). False maps to `SCWS_INVISIBLE`.
-    /// Toggled by the `View → Show Whitespace` menu, the
+    /// Toggled by the `View → Show Symbol → Show Whitespace` menu, the
     /// individual `ID_VIEW_SHOWWS` toggle, AND the composite
     /// toolbar `Show All Chars` button (which flips this in
     /// lockstep with `show_eol` — see the handler comments).

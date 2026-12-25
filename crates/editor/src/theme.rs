@@ -891,8 +891,8 @@ pub fn apply_brace_styles(editor: &EditorHandle, palette: &Palette) {
 /// [`apply_default_styles`] so every per-language re-style
 /// preserves the guide's grey. The `SCI_SETINDENTATIONGUIDES`
 /// mode itself is view state (not a style-index), so it doesn't
-/// need re-application here — its toggle is handled entirely by
-/// the toolbar's `ID_VIEW_SHOW_INDENT_GUIDE` handler.
+/// need re-application here — each backend's Show Indent Guide
+/// toggle sets it.
 pub fn apply_indent_guide_style(editor: &EditorHandle, palette: &Palette) {
     editor.style_set_fore(STYLE_INDENTGUIDE, palette.indent_guide);
 }

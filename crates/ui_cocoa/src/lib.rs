@@ -2733,16 +2733,17 @@ pub(crate) fn reorder_tab_in(pane: Pane, id: i32, target: usize) {
 ///
 /// A table rather than four selectors so the menu, the tag→setting
 /// mapping and the mark refresh all read from one place. `ui_win32` and
-/// `ui_gtk` expose the same four; Show Indent Guide has no View-menu
-/// entry on those two (it is toolbar-only there), and is included here
-/// because this backend has no toolbar yet — leaving it out would make
-/// it unreachable rather than merely elsewhere.
+/// `ui_gtk` expose the same four. Those from [`FIRST_SYMBOL_TOGGLE`] on are
+/// in the menu's Show Symbol submenu.
 pub(crate) const VIEW_TOGGLES: [&str; 4] = [
     "Word Wrap",
     "Show Whitespace",
     "Show End of Line",
     "Show Indent Guide",
 ];
+
+/// The first of [`VIEW_TOGGLES`] that View → Show Symbol holds.
+pub(crate) const FIRST_SYMBOL_TOGGLE: usize = 1;
 
 /// The persisted View settings, or `None` when the state is
 /// unreachable. The toolbar's toggle refresh needs the whole struct

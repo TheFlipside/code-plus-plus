@@ -5,8 +5,9 @@
 //! Rename, Close, Close All, Close Multiple Documents, Move to Recycle Bin,
 //! Load/Save Session, Print, recent files, Exit), Edit (Undo/Redo,
 //! Cut/Copy/Paste/Delete, Select All),
-//! Search (Find, Replace, Find Next/Previous, Go to), View (zoom, Word
-//! Wrap, Show Whitespace, Show EOL), Encoding (UTF-8 / UTF-8 BOM / UTF-16
+//! Search (Find, Replace, Find Next/Previous, Go to), View (Show Symbol
+//! with Whitespace, End of Line and Indent Guide, zoom, Word Wrap, the
+//! panels, the other view, folding), Encoding (UTF-8 / UTF-8 BOM / UTF-16
 //! LE·BE BOM, ANSI greyed), Language (Normal Text + the ~88
 //! Lexilla-backed languages, letter-grouped, plus the User-Defined
 //! language submenu) and ? (About). Still to come, tracked against the
@@ -2103,6 +2104,34 @@ fn unfold_key(keyval: u32) -> Option<codepp_shell::FoldTarget> {
     }
 }
 
+/// View → Show Symbol, at the top of the menu and so above the zoom entries.
+fn add_show_symbol(menu: &gtk::Menu, view: codepp_core::session::ViewSettings) {
+    let symbols = gtk::Menu::new();
+    let whitespace = add_check(
+        &symbols,
+        "Show White_space",
+        view.show_whitespace,
+        on_show_whitespace,
+    );
+    let eol = add_check(&symbols, "Show _End of Line", view.show_eol, on_show_eol);
+    let guides = add_check(
+        &symbols,
+        "Show _Indent Guide",
+        view.indent_guide,
+        on_indent_guide,
+    );
+    let parent = gtk::MenuItem::with_mnemonic("Show S_ymbol");
+    parent.set_submenu(Some(&symbols));
+    menu.insert(&parent, 0);
+    menu.insert(&gtk::SeparatorMenuItem::new(), 1);
+    VIEW_INDICATORS.with(|reg| {
+        let mut reg = reg.borrow_mut();
+        reg.menu_show_whitespace = Some(whitespace);
+        reg.menu_show_eol = Some(eol);
+        reg.menu_indent_guide = Some(guides);
+    });
+}
+
 /// View → the folding commands, on Notepad++'s keys.
 fn add_fold_commands(menu: &gtk::Menu, accel: &gtk::AccelGroup) {
     use codepp_editor::folding::{FoldTarget, FOLD_LEVELS};
@@ -2192,22 +2221,11 @@ fn build_view_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
     // (see `crate::run`), which is why nothing is pushed to the editor here.
     let view = with_state(|st| st.shell.saved_view_settings()).unwrap_or_default();
     let ww = add_check(&menu, "_Word Wrap", view.word_wrap, on_word_wrap);
-    let ws = add_check(
-        &menu,
-        "Show White_space",
-        view.show_whitespace,
-        on_show_whitespace,
-    );
-    let eol = add_check(&menu, "Show _End of Line", view.show_eol, on_show_eol);
     // Register the checks so `refresh_view_indicators` can keep them in
     // step with the toolbar toggles, and re-sync every time the menu opens
     // (a toolbar toggle may have changed a setting since it last showed).
-    VIEW_INDICATORS.with(|reg| {
-        let mut reg = reg.borrow_mut();
-        reg.menu_word_wrap = Some(ww);
-        reg.menu_show_whitespace = Some(ws);
-        reg.menu_show_eol = Some(eol);
-    });
+    VIEW_INDICATORS.with(|reg| reg.borrow_mut().menu_word_wrap = Some(ww));
+    add_show_symbol(&menu, view);
 
     // Folder as Workspace toggle. Unlike the three checks above it does
     // not track editor state, so it stays out of `VIEW_INDICATORS`; the
@@ -2266,6 +2284,64 @@ fn build_view_menu(bar: &gtk::MenuBar, accel: &gtk::AccelGroup) {
     menu.show_all();
 }
 
+/// View → Show Symbol, over the state `panes`' display scenario installs.
+#[cfg(test)]
+pub(crate) mod symbol_display_tests {
+    use codepp_scintilla_sys::{SCI_GETINDENTATIONGUIDES, SC_IV_NONE};
+    use codepp_shell::Pane;
+
+    use super::*;
+
+    pub(crate) fn show_symbol_and_the_toolbar_agree() {
+        let accel = gtk::AccelGroup::new();
+        let bar = with_state(|st| {
+            // The window keeps the group for as long as the items need it.
+            st.window.add_accel_group(&accel);
+            st.menu_bar.clone()
+        });
+        let bar = bar.expect("the state");
+        build_view_menu(&bar, &accel);
+        let rows = submenu_at(&bar, 3, "View")
+            .expect("the View menu")
+            .children();
+        let row = |at: usize| rows[at].clone().downcast::<gtk::MenuItem>().expect("a row");
+        assert_eq!(row(0).label().as_deref(), Some("Show S_ymbol"));
+        assert_eq!(row(2).label().as_deref(), Some("Zoom _In"));
+        let symbols = row(0).submenu().and_downcast::<gtk::Menu>();
+        let checks = symbols.expect("its submenu").children().into_iter();
+        let checks: Vec<_> = checks
+            .map(|c| c.downcast::<gtk::CheckMenuItem>().expect("a check"))
+            .collect();
+        let [whitespace, eol, guides] = &checks[..] else {
+            panic!("{} entries", checks.len());
+        };
+        whitespace.activate();
+        let view = || with_state(|st| st.shell.saved_view_settings()).expect("the state");
+        assert!(view().show_whitespace && !view().show_eol);
+        eol.activate();
+        assert!(view().show_whitespace && view().show_eol);
+        on_show_all_chars(false);
+        assert!(!whitespace.is_active() && !eol.is_active());
+        let button = gtk::ToggleToolButton::new();
+        button.connect_toggled(|b| on_indent_guide(b.is_active()));
+        VIEW_INDICATORS.with(|reg| reg.borrow_mut().tb_indent_guide = Some(button.clone()));
+
+        let shown = || {
+            let of = |st: &crate::state::GtkUiState, pane| {
+                let view = st.view(pane).expect("a view");
+                view.send(SCI_GETINDENTATIONGUIDES, 0, 0) != SC_IV_NONE.cast_signed()
+            };
+            with_state(|st| Pane::BOTH.map(|pane| of(st, pane))).expect("the state")
+        };
+        assert_eq!((shown(), guides.is_active()), ([false; 2], false));
+        guides.activate();
+        assert_eq!((shown(), button.is_active()), ([true; 2], true));
+        button.set_active(false);
+        assert_eq!((shown(), guides.is_active()), ([false; 2], false));
+        VIEW_INDICATORS.with(|reg| reg.borrow_mut().tb_indent_guide = None);
+    }
+}
+
 // --- Encoding menu ----------------------------------------------------
 
 thread_local! {
@@ -2281,11 +2357,11 @@ thread_local! {
     static REFRESHING_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     /// The View-toggle indicators that must agree with the live editor:
-    /// the three View-menu check items and the two toolbar toggle buttons.
+    /// the View menu's check items and the toolbar's toggle buttons.
     /// One [`refresh_view_indicators`] reads the editor and sets all of
-    /// them, so Word Wrap and Show All Characters read the same whether the
-    /// user toggled from the menu or the toolbar. Populated as the View
-    /// menu and the toolbar are built; empty until then.
+    /// them, so a setting reads the same whether the user toggled it from
+    /// the menu or the toolbar. Populated as the View menu and the toolbar
+    /// are built; empty until then.
     static VIEW_INDICATORS: std::cell::RefCell<ViewIndicators> =
         const { std::cell::RefCell::new(ViewIndicators::new()) };
 }
@@ -2296,12 +2372,11 @@ struct ViewIndicators {
     menu_word_wrap: Option<gtk::CheckMenuItem>,
     menu_show_whitespace: Option<gtk::CheckMenuItem>,
     menu_show_eol: Option<gtk::CheckMenuItem>,
+    menu_indent_guide: Option<gtk::CheckMenuItem>,
     /// Focus on Another View, live while there is another view to go to.
     menu_focus_other: Option<gtk::MenuItem>,
     tb_word_wrap: Option<gtk::ToggleToolButton>,
     tb_show_all_chars: Option<gtk::ToggleToolButton>,
-    /// Toolbar-only — Show Indent Guide has no View-menu check (Win32
-    /// parity), so this is the sole surface that reflects the setting.
     tb_indent_guide: Option<gtk::ToggleToolButton>,
 }
 
@@ -2311,6 +2386,7 @@ impl ViewIndicators {
             menu_word_wrap: None,
             menu_show_whitespace: None,
             menu_show_eol: None,
+            menu_indent_guide: None,
             menu_focus_other: None,
             tb_word_wrap: None,
             tb_show_all_chars: None,
@@ -2320,10 +2396,8 @@ impl ViewIndicators {
 }
 
 /// Register the toolbar's functional view-toggle buttons so
-/// [`refresh_view_indicators`] can keep them in step with the editor (and,
-/// for the first two, the menu checks). `indent_guide` has no menu check —
-/// it is toolbar-only, matching Win32. Called by
-/// [`crate::toolbar::build_toolbar`].
+/// [`refresh_view_indicators`] can keep them in step with the editor and
+/// the menu checks. Called by [`crate::toolbar::build_toolbar`].
 pub(crate) fn register_toolbar_view_toggles(
     word_wrap: gtk::ToggleToolButton,
     show_all_chars: gtk::ToggleToolButton,
@@ -2384,6 +2458,9 @@ pub(crate) fn refresh_view_indicators() {
         }
         if let Some(i) = &reg.menu_show_eol {
             i.set_active(eol);
+        }
+        if let Some(i) = &reg.menu_indent_guide {
+            i.set_active(indent);
         }
         if let Some(b) = &reg.tb_word_wrap {
             b.set_active(wrap);
@@ -3823,10 +3900,10 @@ pub(crate) fn on_show_all_chars(active: bool) {
     });
 }
 
-/// The toolbar's "Show Indent Guide" toggle — the vertical guide lines
-/// drawn through leading whitespace. Toolbar-only, matching Win32 (there is
-/// no View-menu counterpart on either backend). Persisted on `ViewSettings`
-/// so the choice survives to the next launch, exactly like the siblings.
+/// View → Show Symbol → Show Indent Guide and the toolbar's toggle — the
+/// vertical guide lines drawn through leading whitespace. Persisted on
+/// `ViewSettings` so the choice survives to the next launch, exactly like
+/// the siblings.
 pub(crate) fn on_indent_guide(active: bool) {
     toggle_view_setting(|v| v.indent_guide = active);
 }

@@ -499,13 +499,14 @@ const ID_VIEW_SHOWEOL: u16 = 1302;
 const ID_VIEW_ZOOMIN: u16 = 1303;
 const ID_VIEW_ZOOMOUT: u16 = 1304;
 const ID_VIEW_ZOOMRESET: u16 = 1305;
-// Toolbar-only View entries — no menu items in M2; clicking these
-// fires `WM_COMMAND` that falls through to the default arm until
-// a future commit wires the underlying feature.
+/// Toolbar only, with no menu item.
 const ID_VIEW_SHOW_ALL_CHARS: u16 = 1306;
+/// View → Show Symbol → Show Indent Guide, and the toolbar's button.
 const ID_VIEW_SHOW_INDENT_GUIDE: u16 = 1307;
+// Toolbar only; clicking these does nothing yet.
 const ID_VIEW_SYNC_V_SCROLL: u16 = 1308;
 const ID_VIEW_SYNC_H_SCROLL: u16 = 1309;
+
 const ID_VIEW_DOCMAP: u16 = 1310;
 const ID_VIEW_DOCLIST: u16 = 1311;
 const ID_VIEW_FUNCLIST: u16 = 1312;
@@ -1093,8 +1094,8 @@ fn configure_editor_view(editor: &EditorHandle) {
 
     // Indent-guide visual: initialise STYLE_INDENTGUIDE (37) with
     // N++'s light-grey (`#BEBEBE`) so the vertical dotted guide
-    // lines are readable when the user toggles them on via the
-    // toolbar. STYLE_INDENTGUIDE lives in the 32-39 predefined
+    // lines are readable when the user toggles them on.
+    // STYLE_INDENTGUIDE lives in the 32-39 predefined
     // range that `SCI_STYLECLEARALL` resets, so this must also
     // fire from the tail of `apply_default_styles` — same
     // re-application pattern as line-number and brace styles.
@@ -6932,17 +6933,30 @@ fn build_main_menu() -> windows::core::Result<BuiltMenuBar> {
             ID_VIEW_WORDWRAP as usize,
             w!("&Word Wrap"),
         )?;
+        let symbol_menu = CreatePopupMenu()?;
         AppendMenuW(
-            view_menu,
+            symbol_menu,
             MF_STRING,
             ID_VIEW_SHOWWS as usize,
             w!("Show White&space"),
         )?;
         AppendMenuW(
-            view_menu,
+            symbol_menu,
             MF_STRING,
             ID_VIEW_SHOWEOL as usize,
             w!("Show End of &Line"),
+        )?;
+        AppendMenuW(
+            symbol_menu,
+            MF_STRING,
+            ID_VIEW_SHOW_INDENT_GUIDE as usize,
+            w!("Show &Indent Guide"),
+        )?;
+        AppendMenuW(
+            view_menu,
+            MF_POPUP,
+            symbol_menu.0 as usize,
+            w!("Show S&ymbol"),
         )?;
         AppendMenuW(view_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         AppendMenuW(
@@ -7378,8 +7392,10 @@ unsafe fn handle_begin_end_select(hwnd: HWND, column: bool) {
 
 /// Refresh check marks on the View menu so they reflect the live
 /// Scintilla state (`SCI_GETWRAPMODE`, `SCI_GETVIEWWS`,
-/// `SCI_GETVIEWEOL`). Cheap to call on every `WM_INITMENUPOPUP` —
-/// three direct-call queries plus three `CheckMenuItem` calls.
+/// `SCI_GETVIEWEOL`, `SCI_GETINDENTATIONGUIDES`), those in its Show Symbol
+/// submenu included: `MF_BYCOMMAND` reaches them from the View menu. Cheap
+/// to call on every `WM_INITMENUPOPUP` — a direct-call query and a
+/// `CheckMenuItem` call for each.
 ///
 /// # Safety
 ///
@@ -7395,6 +7411,7 @@ unsafe fn refresh_view_menu(
     let wrap_on = editor.send(SCI_GETWRAPMODE, 0, 0) != 0;
     let ws_on = editor.send(SCI_GETVIEWWS, 0, 0) != 0;
     let eol_on = editor.send(SCI_GETVIEWEOL, 0, 0) != 0;
+    let guides_on = editor.send(SCI_GETINDENTATIONGUIDES, 0, 0).cast_unsigned() != SC_IV_NONE;
     let mark = |id: u16, on: bool| {
         let flags = MF_BYCOMMAND.0 | if on { MF_CHECKED.0 } else { MF_UNCHECKED.0 };
         // CheckMenuItem returns the previous state on success or
@@ -7408,6 +7425,7 @@ unsafe fn refresh_view_menu(
     mark(ID_VIEW_WORDWRAP, wrap_on);
     mark(ID_VIEW_SHOWWS, ws_on);
     mark(ID_VIEW_SHOWEOL, eol_on);
+    mark(ID_VIEW_SHOW_INDENT_GUIDE, guides_on);
     // Workspace + Docmap toggles — the caller passes
     // `DockLayout::is_visible` for each, so the check state stays
     // in lockstep with the dock model that owns panel visibility
@@ -28454,8 +28472,9 @@ extern "system" fn main_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             toolbar::refresh_state(toolbar_hwnd, &editor);
                         }
                     }
-                    // Toolbar-only "Show Indent Guide" — toggles
-                    // between SC_IV_NONE and SC_IV_LOOKBOTH (the
+                    // View → Show Symbol → Show Indent Guide and the
+                    // toolbar's button — toggles between
+                    // SC_IV_NONE and SC_IV_LOOKBOTH (the
                     // "guides through whitespace" mode that's most
                     // useful for indented code; matches what
                     // Notepad++ enables).
@@ -40704,6 +40723,69 @@ mod eol_conversion_menu_tests {
         // SAFETY: as above.
         unsafe { refresh_eol_conversion_menu(menus.eol_menu, &shell) };
         assert!(ids.iter().all(|&id| greyed(menus.eol_menu, id)));
+        // SAFETY: the bar owns every submenu; nothing uses them after this.
+        unsafe {
+            let _ = DestroyMenu(menus.bar);
+        }
+    }
+}
+
+/// View → Show Symbol, in the real menu and on a real Scintilla control.
+#[cfg(test)]
+mod show_symbol_menu_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetMenuState;
+
+    #[test]
+    fn show_symbol_is_above_the_zoom_entries_and_marks_what_is_shown() {
+        let menus = build_main_menu().expect("the menu builds");
+        let view = menus.view_menu;
+        // SAFETY: live menus this test built, until the end of it.
+        let rows = unsafe { 0..GetMenuItemCount(Some(view)) };
+        let (at, symbols) = rows
+            .clone()
+            .find_map(|pos| {
+                // SAFETY: as above.
+                let sub = unsafe { GetSubMenu(view, pos) };
+                // SAFETY: as above.
+                let first = unsafe { GetMenuItemID(sub, 0) };
+                (first == u32::from(ID_VIEW_SHOWWS)).then_some((pos, sub))
+            })
+            .expect("a submenu that starts with Show Whitespace");
+        let zoom = rows
+            .into_iter()
+            // SAFETY: as above.
+            .find(|&pos| unsafe { GetMenuItemID(view, pos) } == u32::from(ID_VIEW_ZOOMIN))
+            .expect("Zoom In");
+        assert!(at < zoom, "Show Symbol at {at}, Zoom In at {zoom}");
+
+        let control = view_position_tests::scintilla(200, 100, b"");
+        let toggles = [
+            (ID_VIEW_SHOWWS, SCI_SETVIEWWS, 1),
+            (ID_VIEW_SHOWEOL, SCI_SETVIEWEOL, 1),
+            (
+                ID_VIEW_SHOW_INDENT_GUIDE,
+                SCI_SETINDENTATIONGUIDES,
+                SC_IV_LOOKBOTH,
+            ),
+        ];
+        // The entries that are marked once the menu is refreshed.
+        let marked = || {
+            // SAFETY: as above, on this thread.
+            unsafe { refresh_view_menu(view, &control.editor, false, false, false) };
+            toggles.map(|(id, ..)| {
+                // SAFETY: as above.
+                let state = unsafe { GetMenuState(symbols, u32::from(id), MF_BYCOMMAND) };
+                assert_ne!(state, u32::MAX, "{id} is not in the submenu");
+                state & MF_CHECKED.0 != 0
+            })
+        };
+        assert_eq!(marked(), [false; 3]);
+        for (at, (_, set, on)) in toggles.into_iter().enumerate() {
+            control.editor.send(set, on, 0);
+            assert_eq!(marked(), [0, 1, 2].map(|i| i == at));
+            control.editor.send(set, 0, 0);
+        }
         // SAFETY: the bar owns every submenu; nothing uses them after this.
         unsafe {
             let _ = DestroyMenu(menus.bar);

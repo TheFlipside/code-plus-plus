@@ -1861,10 +1861,24 @@ pub(crate) fn fold(target: FoldTarget, contract: bool) {
     }
 }
 
-/// The View menu: zoom, the display toggles, the other view, the folding
-/// commands, and a window-size reset.
+/// The View menu: the Show Symbol submenu, zoom, the display toggles, the
+/// other view, the folding commands, and a window-size reset.
 fn build_view_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let (item, menu) = submenu("View", mtm);
+    // Tags index `crate::VIEW_TOGGLES`; the mark is written by
+    // `validateMenuItem:` from the live setting rather than tracked here.
+    let add_toggle = |menu: &NSMenu, tag: usize, label: &str| {
+        let action = sel!(codeppToggleView:);
+        let entry = add(menu, mtm, label, action, "", Some(actions));
+        entry.setTag(isize::try_from(tag).unwrap_or(0));
+    };
+    let toggles = crate::VIEW_TOGGLES.iter().enumerate();
+    let (symbol_item, symbols) = submenu("Show Symbol", mtm);
+    for (tag, label) in toggles.clone().skip(crate::FIRST_SYMBOL_TOGGLE) {
+        add_toggle(&symbols, tag, label);
+    }
+    menu.addItem(&symbol_item);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
     add(
         &menu,
         mtm,
@@ -1890,18 +1904,8 @@ fn build_view_menu(actions: &Actions, mtm: MainThreadMarker) -> Retained<NSMenuI
         Some(actions),
     );
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    // Tags index `crate::VIEW_TOGGLES`; the mark is written by
-    // `validateMenuItem:` from the live setting rather than tracked here.
-    for (tag, label) in crate::VIEW_TOGGLES.iter().enumerate() {
-        let entry = add(
-            &menu,
-            mtm,
-            label,
-            sel!(codeppToggleView:),
-            "",
-            Some(actions),
-        );
-        entry.setTag(isize::try_from(tag).unwrap_or(0));
+    for (tag, label) in toggles.take(crate::FIRST_SYMBOL_TOGGLE) {
+        add_toggle(&menu, tag, label);
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     // The Document Map's own check mark is resolved in
