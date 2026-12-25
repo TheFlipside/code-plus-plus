@@ -93,7 +93,7 @@ use codepp_shell::{Pane, PendingDialog, Shell, UiPlatform};
 use dispatch2::DispatchQueue;
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::MainThreadOnly as _;
 use objc2::Message as _;
 use objc2_app_kit::{
@@ -102,7 +102,10 @@ use objc2_app_kit::{
     NSOpenPanel, NSSavePanel, NSScreen, NSScroller, NSScrollerStyle, NSView, NSWindow,
     NSWindowStyleMask, NSWindowTabbingMode,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    MainThreadMarker, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
+    NSURL,
+};
 
 use crate::menu::Actions;
 use crate::state::{install, uninstall, with_state, CocoaUiState};
@@ -1063,6 +1066,7 @@ fn build_content(
     actions: &Retained<Actions>,
     mtm: MainThreadMarker,
 ) -> ContentViews {
+    shorten_tooltip_delay();
     // Content layout, bottom-up in Cocoa's unflipped coordinates: status
     // bar, then the dock area, then the toolbar at the top. The dock
     // area is the only flexible one; springs-and-struts express that
@@ -1472,6 +1476,29 @@ fn install_plugin_shortcut_monitor(
     // SAFETY: the block outlives the call — `RcBlock` is refcounted and
     // AppKit retains the handler for the monitor's lifetime.
     unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler) }
+}
+
+/// The user default `AppKit` reads for how long the pointer has to rest
+/// before a tooltip shows, in milliseconds. Apple does not document it: a
+/// macOS that ignored it would show tooltips after its own delay again.
+const TOOLTIP_DELAY_KEY: &str = "NSInitialToolTipDelay";
+
+/// Show tooltips after half a second, about as Windows and GTK do.
+/// `AppKit` waited 1.5 s (measured on macOS 27), long enough to pass for a
+/// tooltip that does not work. A registered default is the lowest one, so
+/// a delay the user has set still wins. It has to come before the first
+/// view with a tooltip is made: registered after that, it changed nothing.
+fn shorten_tooltip_delay() {
+    let delay = NSNumber::new_isize(500);
+    let defaults = NSDictionary::<NSString, AnyObject>::from_slices(
+        &[&*NSString::from_str(TOOLTIP_DELAY_KEY)],
+        &[&**delay],
+    );
+    // SAFETY: the dictionary holds a property-list value, an `NSNumber`,
+    // under a string key, as `registerDefaults:` requires.
+    unsafe {
+        NSUserDefaults::standardUserDefaults().registerDefaults(&defaults);
+    }
 }
 
 /// Order the main window front, focus the editor, and activate the app.
@@ -7579,6 +7606,28 @@ let msg = \"found scintilla_cocoa_new() calls\";
                  gesture"
             );
         }
+    }
+
+    /// What a lookup answers once the delay is registered, and that this
+    /// comes before the toolbar, the first view with a tooltip.
+    #[test]
+    fn the_tooltip_delay_is_shortened_at_launch() {
+        use objc2_foundation::{NSString, NSUserDefaults};
+        let key = NSString::from_str(super::TOOLTIP_DELAY_KEY);
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let expected = if defaults.objectForKey(&key).is_some() {
+            defaults.integerForKey(&key)
+        } else {
+            500
+        };
+        super::shorten_tooltip_delay();
+        assert_eq!(defaults.integerForKey(&key), expected);
+        let build = fn_body(include_str!("lib.rs"), "build_content");
+        let shortened = build.find("\n    shorten_tooltip_delay();");
+        assert!(
+            shortened.is_some() && shortened < build.find("Toolbar::new("),
+            "`build_content` no longer shortens the tooltip delay before it makes the toolbar"
+        );
     }
 
     #[test]

@@ -4340,7 +4340,7 @@ These are not blockers for the phase that surfaced them, but get addressed in Ph
   * **What stays.**
     * The light scheme's `#80FFFF` is faint as a line on white, as it is in Notepad++. The colour is not configurable: Notepad++ sets it in its Style Configurator, which Code++'s does not cover yet.
     * The rest of Notepad++'s Margins/Border/Edge page (margin widths, the border, line-number and bookmark margin switches) is not there.
-    * Hovering the "?" was not driven on any backend: the tooltip is checked to exist, not seen.
+    * Hovering the "?" was not driven on any backend: the tooltip is checked to exist, not seen. *(Since driven on macOS, after a report that it shows nothing: it did, but only after the pointer had rested for 1.5 s on a "?" 16 points wide. The "?" takes 48 points now, and every tooltip shows after half a second there unless the user has set a delay of their own, `ui_cocoa::shorten_tooltip_delay`.)*
     * The preview applies the field as it is typed, so typing `80` draws an edge at 8 for a moment first.
     * Win32's focus line sits under the edit's border rather than replacing it, and on macOS the focus is the system's ring, not a line.
     * Notepad++'s own page was not measured: its accepted range, whether it keeps a repeated number, and what it does with Background mode and several numbers were not tried.

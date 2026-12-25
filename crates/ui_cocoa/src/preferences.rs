@@ -680,8 +680,9 @@ const EDGE_FIELD_HEIGHT: f64 = 16.0 * EDGE_FIELD_LINES as f64 + 8.0;
 const EDGE_PAGE_HEIGHT: f64 =
     BOX_CHROME + 2.0 * BOX_PAD + 2.0 * ROW + EDGE_FIELD_HEIGHT + 2.0 * GAP;
 
-/// The "?"'s width on the Margins/Border/Edge page, centred in the box.
-const HELP_WIDTH: f64 = 16.0;
+/// The "?"'s width on the Margins/Border/Edge page, centred in the box:
+/// wider than the glyph, so that the pointer finds its tooltip.
+const HELP_WIDTH: f64 = 48.0;
 
 /// Tags of the Margins/Border/Edge page's field and checkbox, by which
 /// [`edge_field_changed`] tells its field from any other and finds the
