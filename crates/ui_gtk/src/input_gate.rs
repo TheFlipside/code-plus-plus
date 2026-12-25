@@ -269,17 +269,24 @@ pub(crate) mod display_tests {
         });
     }
 
+    /// ibus's `IBUS_IGNORED_MASK`: a key it has had already. Without it
+    /// ibus, where the session runs it, takes the key before GTK's widgets
+    /// see it and puts it back into the event queue only later.
+    const SEEN_BY_INPUT_METHOD: u32 = 1 << 25;
+
     /// Have GDK's handler given an event of `kind` for `widget`'s window.
     fn event(widget: &gtk::Widget, kind: gdk::ffi::GdkEventType) {
         let window = widget.window().expect("a realized widget");
         let seat = window.display().default_seat().expect("a seat");
         let (pointer, keyboard) = (seat.pointer().unwrap(), seat.keyboard().unwrap());
         // SAFETY: an event GDK allocates, zeroed but for its type, with a
-        // reference of its own to the window, which freeing it drops.
+        // reference of its own to the window, which freeing it drops. A
+        // key release is a `GdkEventKey`.
         unsafe {
             let event = gdk::ffi::gdk_event_new(kind);
             (*event.cast::<gdk::ffi::GdkEventAny>()).window = window.to_glib_full();
             let device = if kind == gdk::ffi::GDK_KEY_RELEASE {
+                (*event.cast::<gdk::ffi::GdkEventKey>()).state = SEEN_BY_INPUT_METHOD;
                 &keyboard
             } else {
                 &pointer
