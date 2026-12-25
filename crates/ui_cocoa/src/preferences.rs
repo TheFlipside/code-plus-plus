@@ -1,7 +1,9 @@
 //! The Preferences dialog for the Cocoa backend.
 //!
 //! Mirrors `ui_gtk::preferences` and the Win32 `preferences` module, and
-//! edits the same categories: **Margins/Border/Edge**
+//! edits the same categories: **Editing 1**
+//! ([`codepp_core::preferences::EditingConfig`]), the "Current Line
+//! Indicator" so far; **Margins/Border/Edge**
 //! ([`codepp_core::preferences::EdgeConfig`]), the "Vertical Edge
 //! Settings": the columns the editor marks, and "Background mode";
 //! **Recent Files History**
@@ -39,20 +41,22 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{sel, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSBox, NSButton, NSButtonType, NSControl, NSFont, NSPopUpButton, NSTabView,
-    NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSView,
+    NSAlert, NSBox, NSButton, NSButtonType, NSColor, NSControl, NSFont, NSPopUpButton, NSSlider,
+    NSTabView, NSTextAlignment, NSTextField, NSTextFieldBezelStyle, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use codepp_core::preferences::{
-    edge_background_mode_applies, filter_edge_text, EdgeConfig, HighlightingConfig,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
     HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
     APPEARANCE_CHOICES, APPEARANCE_HELP, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
-    AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
-    EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
-    HIGHLIGHTING_CHECK_COUNT, MAX_ENTRIES_LIMIT,
+    AUTO_UPDATER_UNAVAILABLE, CURRENT_LINE_CHOICES, CURRENT_LINE_FRAME_TITLE,
+    CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT, EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY,
+    EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, HIGHLIGHTING_CATEGORY,
+    HIGHLIGHTING_CHECKS, HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH,
 };
 
 use crate::menu::Actions;
@@ -107,6 +111,7 @@ With this off, every saved command runs, as in Notepad++.";
 /// The controls the read-back needs, every page's. Held only for the
 /// life of one modal session.
 pub(crate) struct Controls {
+    editing: EditingControls,
     /// The Margins/Border/Edge page's column field.
     edge_columns: Retained<NSTextField>,
     /// The Margins/Border/Edge page's "Background mode" checkbox.
@@ -121,6 +126,17 @@ pub(crate) struct Controls {
     /// The Dark Mode page's "Appearance" pop-up, one item for each row of
     /// [`APPEARANCE_CHOICES`].
     appearance: Retained<NSPopUpButton>,
+}
+
+/// The Editing 1 page's controls.
+struct EditingControls {
+    /// The "Current Line Indicator" radio buttons, in
+    /// [`CURRENT_LINE_CHOICES`]' order.
+    current_line: [Retained<NSButton>; CURRENT_LINE_CHOICES.len()],
+    /// The frame's width, and the labels before and after it.
+    frame_width: Retained<NSSlider>,
+    width_label: Retained<NSTextField>,
+    width_value: Retained<NSTextField>,
 }
 
 /// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
@@ -160,6 +176,7 @@ pub(crate) fn show() {
 
     let mut updated = current.clone();
     updated.recent_files_history = read_back(&controls.history, &current.recent_files_history);
+    updated.editing = editing_of(&controls.editing);
     updated.highlighting = highlighting_of(&controls.highlighting);
     updated.security.verify_panel_commands = controls.verify_panel_commands.state() != 0;
     // No item selected (-1) is no choice, and changes nothing.
@@ -176,8 +193,8 @@ pub(crate) fn show() {
         .edge
         .set_columns_text(&controls.edge_columns.stringValue().to_string());
     updated.edge.background_mode = controls.edge_background.state() != 0;
-    // The dialog previewed the edge without storing it: put the stored one
-    // back, whatever is stored below.
+    // The dialog previewed the edge and the current line's indicator without
+    // storing them: put the stored ones back, whatever is stored below.
     let changed = updated != current;
     let appearance = updated.dark_mode.appearance;
     with_state(|st| {
@@ -185,7 +202,7 @@ pub(crate) fn show() {
         if changed {
             shell.set_preferences(&mut ui, updated);
         }
-        shell.apply_vertical_edge(&mut ui);
+        shell.apply_editor_preferences(&mut ui);
     });
     crate::refresh_highlights();
     if changed {
@@ -236,6 +253,7 @@ pub(crate) fn build_dialog(
             NSSize::new(
                 WIDTH,
                 HISTORY_HEIGHT
+                    .max(EDITING_BOX_HEIGHT)
                     .max(EDGE_PAGE_HEIGHT)
                     .max(HIGHLIGHTING_PAGE_HEIGHT)
                     .max(required(&help))
@@ -245,6 +263,9 @@ pub(crate) fn build_dialog(
             ),
         ),
     );
+
+    let (editing_page, editing_height) = crate::search::tab_page(EDITING_CATEGORY, &tabs, mtm);
+    let editing = build_editing_page(&editing_page, editing_height, prefs.editing, actions, mtm);
 
     let (edge_page, edge_height) = crate::search::tab_page(EDGE_CATEGORY, &tabs, mtm);
     let (edge_columns, edge_background) =
@@ -310,6 +331,7 @@ pub(crate) fn build_dialog(
     (
         alert,
         Controls {
+            editing,
             edge_columns,
             edge_background,
             history,
@@ -328,6 +350,172 @@ fn updater_help_text(can_self_update: bool) -> &'static str {
     } else {
         AUTO_UPDATER_UNAVAILABLE
     }
+}
+
+/// The height of the "Current Line Indicator" box: a row for each radio
+/// button and one for the frame's width.
+const EDITING_BOX_HEIGHT: f64 = checks_box_height(CURRENT_LINE_CHOICES.len() as u8 + 1);
+
+/// The tags of the Editing 1 page's controls: the first radio button's, the
+/// others following, the slider's and its two labels'.
+const CURRENT_LINE_TAG: isize = 0x0E_D800;
+const FRAME_WIDTH_TAG: isize = 0x0E_D810;
+const FRAME_WIDTH_LABEL_TAG: isize = 0x0E_D811;
+const FRAME_WIDTH_VALUE_TAG: isize = 0x0E_D812;
+
+/// The Editing 1 page: a box with "Current Line Indicator" centred in its
+/// title, holding a radio button for each of [`CURRENT_LINE_CHOICES`] and the
+/// frame's width, a slider between its label and its value, enabled only
+/// while the frame is chosen. Each of them sends `actions`
+/// `codeppPrefsCurrentLine:`, which runs [`editing_clicked`]; that shared
+/// action is also what makes the radio buttons one group (see
+/// [`build_history_page`]).
+fn build_editing_page(
+    page: &NSView,
+    height: f64,
+    config: EditingConfig,
+    actions: &Actions,
+    mtm: MainThreadMarker,
+) -> EditingControls {
+    const BOX_WIDTH: f64 = 260.0;
+    const LABEL_X: f64 = 24.0;
+    const LABEL_WIDTH: f64 = 50.0;
+    const SLIDER_WIDTH: f64 = 110.0;
+    let inside = titled_box(
+        CURRENT_LINE_FRAME_TITLE,
+        page,
+        NSRect::new(
+            NSPoint::new(0.0, height - EDITING_BOX_HEIGHT),
+            NSSize::new(BOX_WIDTH, EDITING_BOX_HEIGHT),
+        ),
+        mtm,
+    );
+    #[allow(clippy::cast_precision_loss)] // a row of four
+    let row_y = |row: usize| inside.frame().size.height - GAP - ROW * (row + 1) as f64;
+
+    let current_line = std::array::from_fn(|row| {
+        let radio = radio(CURRENT_LINE_CHOICES[row].0, GAP, row_y(row), mtm);
+        radio.setState(isize::from(row == config.current_line_row()));
+        radio.setTag(CURRENT_LINE_TAG + isize::try_from(row).unwrap_or(0));
+        // SAFETY: a compile-time `sel!` literal that `Actions` implements,
+        // on a target the state holds for the process's life.
+        unsafe {
+            radio.setTarget(Some(actions));
+            radio.setAction(Some(sel!(codeppPrefsCurrentLine:)));
+        }
+        inside.addSubview(&radio);
+        radio
+    });
+
+    let y = row_y(CURRENT_LINE_CHOICES.len());
+    let width_label = label(CURRENT_LINE_WIDTH_LABEL, LABEL_X, y, LABEL_WIDTH, mtm);
+    width_label.setTag(FRAME_WIDTH_LABEL_TAG);
+    inside.addSubview(&width_label);
+    let slider_x = LABEL_X + LABEL_WIDTH;
+    let frame_width = NSSlider::initWithFrame(
+        NSSlider::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(slider_x, y),
+            NSSize::new(SLIDER_WIDTH, ROW - GAP),
+        ),
+    );
+    frame_width.setMinValue(f64::from(MIN_CURRENT_LINE_FRAME_WIDTH));
+    frame_width.setMaxValue(f64::from(MAX_CURRENT_LINE_FRAME_WIDTH));
+    frame_width.setDoubleValue(f64::from(config.frame_width));
+    frame_width.setTag(FRAME_WIDTH_TAG);
+    // SAFETY: as for the radio buttons.
+    unsafe {
+        frame_width.setTarget(Some(actions));
+        frame_width.setAction(Some(sel!(codeppPrefsCurrentLine:)));
+    }
+    inside.addSubview(&frame_width);
+    let width_value = label("", slider_x + SLIDER_WIDTH + GAP, y, 24.0, mtm);
+    width_value.setTag(FRAME_WIDTH_VALUE_TAG);
+    inside.addSubview(&width_value);
+
+    let controls = EditingControls {
+        current_line,
+        frame_width,
+        width_label,
+        width_value,
+    };
+    show_frame_width(&controls);
+    controls
+}
+
+/// The settings `controls` show, the slider at the nearest whole width.
+fn editing_of(controls: &EditingControls) -> EditingConfig {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // the slider's range is 1 to 6
+    let frame_width = controls.frame_width.doubleValue().round() as u32;
+    let mut config = EditingConfig {
+        frame_width,
+        ..EditingConfig::default()
+    };
+    if let Some(row) = controls.current_line.iter().position(|r| r.state() != 0) {
+        config.set_current_line_row(row);
+    }
+    config.clamp();
+    config
+}
+
+/// Show the frame's width beside its slider, the slider on that whole number,
+/// all of it greyed while the frame is not chosen.
+fn show_frame_width(controls: &EditingControls) -> EditingConfig {
+    let config = editing_of(controls);
+    let applies = config.frame_width_applies();
+    controls
+        .frame_width
+        .setDoubleValue(f64::from(config.frame_width));
+    controls.frame_width.setEnabled(applies);
+    controls
+        .width_value
+        .setStringValue(&NSString::from_str(&config.frame_width.to_string()));
+    let colour = if applies {
+        NSColor::controlTextColor()
+    } else {
+        NSColor::disabledControlTextColor()
+    };
+    for text in [&controls.width_label, &controls.width_value] {
+        text.setTextColor(Some(&colour));
+    }
+    config
+}
+
+/// A radio button of the Editing 1 page was clicked or its slider moved: show
+/// what that means on the page, and mark the editor's current line so at
+/// once, without storing it, as [`preview_edge`] does the edge. The controls
+/// are found in the dialog by their tags.
+pub(crate) fn editing_clicked(control: &NSControl) {
+    let Some(root) = control.window().and_then(|window| window.contentView()) else {
+        return;
+    };
+    let radios: Vec<Retained<NSButton>> = (CURRENT_LINE_TAG..)
+        .take(CURRENT_LINE_CHOICES.len())
+        .filter_map(|tag| root.viewWithTag(tag)?.downcast::<NSButton>().ok())
+        .collect();
+    let text = |tag| root.viewWithTag(tag)?.downcast::<NSTextField>().ok();
+    let slider = root
+        .viewWithTag(FRAME_WIDTH_TAG)
+        .and_then(|view| view.downcast::<NSSlider>().ok());
+    let (Ok(current_line), Some(frame_width), Some(width_label), Some(width_value)) = (
+        <[_; CURRENT_LINE_CHOICES.len()]>::try_from(radios),
+        slider,
+        text(FRAME_WIDTH_LABEL_TAG),
+        text(FRAME_WIDTH_VALUE_TAG),
+    ) else {
+        return;
+    };
+    let config = show_frame_width(&EditingControls {
+        current_line,
+        frame_width,
+        width_label,
+        width_value,
+    });
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        shell.preview_current_line(&mut ui, config);
+    });
 }
 
 /// The height of a box with `rows` checkboxes on the Highlighting page.

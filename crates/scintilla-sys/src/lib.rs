@@ -1399,6 +1399,20 @@ pub const SCI_SETCARETLINEVISIBLE: u32 = 2096;
 /// `wparam` is a `COLORREF` (`0x00BBGGRR`) — same encoding as
 /// `SCI_STYLESETBACK`.
 pub const SCI_SETCARETLINEBACK: u32 = 2098;
+/// Draw the caret line as a frame `wparam` pixels wide instead of a
+/// background, or as a background again with 0.
+pub const SCI_SETCARETLINEFRAME: u32 = 2705;
+/// The width `SCI_SETCARETLINEFRAME` set.
+pub const SCI_GETCARETLINEFRAME: u32 = 2704;
+/// Show the caret line in a view without the keyboard focus too, with
+/// `wparam` 1. Off by default.
+pub const SCI_SETCARETLINEVISIBLEALWAYS: u32 = 2655;
+/// What `SCI_SETCARETLINEVISIBLEALWAYS` set.
+pub const SCI_GETCARETLINEVISIBLEALWAYS: u32 = 2654;
+/// Whether the caret line is marked at all.
+pub const SCI_GETCARETLINEVISIBLE: u32 = 2095;
+/// The colour it is marked in.
+pub const SCI_GETCARETLINEBACK: u32 = 2097;
 /// Read the foreground colour for a Scintilla style. Returns the
 /// colour in the same `0x00BBGGRR` Win32 `COLORREF` layout
 /// `STYLESETFORE` writes — the bit pattern is symmetric, so a
@@ -10497,6 +10511,26 @@ mod tests {
             ("SCI_MULTIEDGEADDLINE", i64::from(SCI_MULTIEDGEADDLINE)),
             ("SCI_MULTIEDGECLEARALL", i64::from(SCI_MULTIEDGECLEARALL)),
             ("SCI_GETMULTIEDGECOLUMN", i64::from(SCI_GETMULTIEDGECOLUMN)),
+            (
+                "SCI_SETCARETLINEVISIBLE",
+                i64::from(SCI_SETCARETLINEVISIBLE),
+            ),
+            (
+                "SCI_GETCARETLINEVISIBLE",
+                i64::from(SCI_GETCARETLINEVISIBLE),
+            ),
+            ("SCI_SETCARETLINEBACK", i64::from(SCI_SETCARETLINEBACK)),
+            ("SCI_GETCARETLINEBACK", i64::from(SCI_GETCARETLINEBACK)),
+            ("SCI_SETCARETLINEFRAME", i64::from(SCI_SETCARETLINEFRAME)),
+            ("SCI_GETCARETLINEFRAME", i64::from(SCI_GETCARETLINEFRAME)),
+            (
+                "SCI_SETCARETLINEVISIBLEALWAYS",
+                i64::from(SCI_SETCARETLINEVISIBLEALWAYS),
+            ),
+            (
+                "SCI_GETCARETLINEVISIBLEALWAYS",
+                i64::from(SCI_GETCARETLINEVISIBLEALWAYS),
+            ),
         ] {
             assert_eq!(defined(name), value, "{name}");
         }

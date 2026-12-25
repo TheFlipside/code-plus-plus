@@ -1983,7 +1983,7 @@ fn apply_startup_styles() {
         // omission had nothing to lose; with the Style Configurator it
         // would have meant every setting silently reverting on relaunch.
         codepp_shell::UiPlatform::apply_default_style(&mut ui, &styles);
-        shell.apply_vertical_edge(&mut ui);
+        shell.apply_editor_preferences(&mut ui);
     });
 }
 

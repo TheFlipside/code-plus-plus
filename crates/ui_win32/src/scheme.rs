@@ -351,7 +351,7 @@ mod guards {
         for needle in [
             "entry.colours(scheme)",
             "apply_caret_and_selection(&view,palette)",
-            "apply_view_colours(&view,view_colours(scheme))",
+            "apply_fold_colours(&view,fold_colours(scheme))",
             "forviewinself.editor_views(){",
             "self.docmap_editor.style_set_back(STYLE_DEFAULT,bg_cref)",
         ] {

@@ -5,7 +5,9 @@
 //! N++'s Preferences box: left-side category listbox + right-side
 //! per-category panel + bottom Close button.
 //!
-//! Six categories today: **Margins/Border/Edge**, which holds the
+//! Seven categories today: **Editing 1**
+//! (`codepp_core::preferences::EditingConfig`), which holds the "Current
+//! Line Indicator" so far; **Margins/Border/Edge**, which holds the
 //! "Vertical Edge Settings" (`codepp_core::preferences::EdgeConfig`): the
 //! columns the editor marks with a line, and "Background mode", which
 //! colours the text past a single column instead; **Recent Files
@@ -18,7 +20,8 @@
 //! (DESIGN.md §11.5); and **Dark Mode**, which holds the "Appearance"
 //! drop-down: light, dark, or the system's (DESIGN.md §7.4, the
 //! dark-mode entry). Every other N++ Preferences pane (General,
-//! Toolbar, Tab Bar, Editing 1/2, the rest of Margins/Border/Edge, New
+//! Toolbar, Tab Bar, the rest of Editing 1, Editing 2, the rest of
+//! Margins/Border/Edge, New
 //! Document, Default Directory, File Association, Language,
 //! Indentation, Print, Searching, Backup,
 //! Auto-Completion, Multi-Instance & Date, Delimiter, Performance,
@@ -42,15 +45,15 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Foundation::{LRESULT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DeleteObject, GetDC, GetStockObject, GetSysColor, GetTextExtentPoint32W,
-    GetTextMetricsW, ReleaseDC, SelectObject, SetBkColor, COLOR_3DFACE, DEFAULT_GUI_FONT, HBRUSH,
-    HDC, HFONT, TEXTMETRICW,
+    GetTextMetricsW, ReleaseDC, SelectObject, SetBkColor, SetTextColor, COLOR_3DFACE,
+    COLOR_GRAYTEXT, DEFAULT_GUI_FONT, HBRUSH, HDC, HFONT, TEXTMETRICW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETDELAYTIME,
-    TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    TBS_BOTH, TBS_NOTICKS, TOOLTIPS_CLASSW, TTDT_AUTOPOP, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
+    TTM_SETDELAYTIME, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_TAB};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -60,18 +63,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, DLGC_WANTALLKEYS, DLGC_WANTTAB, GWLP_USERDATA, HMENU,
     IDCANCEL, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOTIFY, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
     MSG, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
-    WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT,
-    WM_SETTEXT, WS_BORDER, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_GROUP, WS_POPUP,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_CTLCOLORSTATIC, WM_GETDLGCODE, WM_HSCROLL, WM_INITDIALOG, WM_KEYDOWN, WM_NCDESTROY,
+    WM_SETFONT, WM_SETTEXT, WS_BORDER, WS_CHILD, WS_EX_CONTROLPARENT, WS_EX_TOPMOST, WS_GROUP,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use codepp_core::preferences::{
-    edge_background_mode_applies, filter_edge_text, EdgeConfig, HighlightingConfig,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
     HighlightingFrame, Preferences, RecentFileDisplayMode, APPEARANCE_CHOICES, APPEARANCE_HELP,
-    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
+    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CURRENT_LINE_CHOICES,
+    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
     EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
-    EDGE_FRAME_TITLE, EDGE_HELP, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
-    HIGHLIGHTING_CHECK_COUNT, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
+    HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH,
 };
 
 use crate::{dialog_face_brush, dlgtemplate, SS_CENTERIMAGE, SS_ETCHEDFRAME};
@@ -101,15 +106,23 @@ const IDC_PREFS_EDGE_COLUMNS: u16 = 912;
 const IDC_PREFS_EDGE_BACKGROUND: u16 = 913;
 const IDC_PREFS_EDGE_HELP: u16 = 914;
 const IDC_PREFS_EDGE_UNDERLINE: u16 = 915;
+const IDC_PREFS_FRAME_WIDTH_LABEL: u16 = 916;
+const IDC_PREFS_FRAME_WIDTH: u16 = 917;
+const IDC_PREFS_FRAME_WIDTH_VALUE: u16 = 918;
+/// The "Current Line Indicator" radio buttons, in [`CURRENT_LINE_CHOICES`]'
+/// order.
+const IDC_PREFS_CURRENT_LINE_FIRST: u16 = 940;
+const IDC_PREFS_CURRENT_LINE_LAST: u16 =
+    IDC_PREFS_CURRENT_LINE_FIRST + CURRENT_LINE_CHOICES.len() as u16 - 1;
 /// The Highlighting page's checkboxes, in [`HIGHLIGHTING_CHECKS`]' order.
 const IDC_PREFS_HIGHLIGHTING_FIRST: u16 = 920;
 const IDC_PREFS_HIGHLIGHTING_LAST: u16 =
     IDC_PREFS_HIGHLIGHTING_FIRST + HIGHLIGHTING_CHECK_COUNT as u16 - 1;
 
 /// The category list's rows, in order. A row's index is its page's
-/// index in [`PrefsState::pages`]. Margins/Border/Edge is first, so the
-/// dialog opens on it.
-const CATEGORIES: [&str; 6] = [
+/// index in [`PrefsState::pages`]. The dialog opens on the first.
+const CATEGORIES: [&str; 7] = [
+    EDITING_CATEGORY,
     EDGE_CATEGORY,
     "Recent Files History",
     HIGHLIGHTING_CATEGORY,
@@ -183,7 +196,7 @@ struct PrefsState {
     /// [`CATEGORIES`]. Only the selected page's are shown; the dialog
     /// manager skips hidden controls when tabbing, so the others are
     /// out of the way entirely.
-    pages: [Vec<HWND>; 6],
+    pages: [Vec<HWND>; CATEGORIES.len()],
 }
 
 /// Show the Preferences dialog modally. On close returns the
@@ -357,7 +370,21 @@ unsafe extern "system" fn prefs_dlg_proc(
                 // not match what the theme drew.
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let _ = SetBkColor(hdc, COLORREF(GetSysColor(COLOR_3DFACE)));
+                // The frame width's label and value are greyed with its
+                // slider. Greyed here and not disabled, since Windows
+                // embosses a disabled static on the dark face.
+                if frame_width_is_greyed(hwnd, HWND(lparam.0 as *mut c_void)) {
+                    SetTextColor(hdc, COLORREF(GetSysColor(COLOR_GRAYTEXT)));
+                }
                 dialog_face_brush().0 as isize
+            }
+            WM_HSCROLL => {
+                let slider = GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_FRAME_WIDTH));
+                if slider.is_ok_and(|slider| slider.0 as isize == lparam.0) {
+                    current_line_changed(hwnd);
+                    return 1;
+                }
+                0
             }
             WM_COMMAND => {
                 // wparam packs (notify_code, cmd_id); lparam is
@@ -419,6 +446,9 @@ const SS_NOTIFY: u32 = 0x0100;
 /// `SS_CENTER`: a static control centres its text.
 const SS_CENTER: u32 = 0x0001;
 
+/// `SS_RIGHT`: a static control's text ends at its right edge.
+const SS_RIGHT: u32 = 0x0002;
+
 /// `CBN_SELCHANGE`: a combo box's selection changed. Spelled out for the
 /// reason [`EN_KILLFOCUS`] is.
 const CBN_SELCHANGE: u16 = 1;
@@ -470,6 +500,11 @@ unsafe fn handle_command(hwnd: HWND, effective: u16, notify: u16) {
             IDC_PREFS_EDGE_BACKGROUND if u32::from(notify) == BN_CLICKED => {
                 sync_state_from_controls(hwnd);
                 preview_edge(hwnd);
+            }
+            IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST
+                if u32::from(notify) == BN_CLICKED =>
+            {
+                current_line_changed(hwnd);
             }
             IDC_PREFS_HIGHLIGHTING_FIRST..=IDC_PREFS_HIGHLIGHTING_LAST
                 if u32::from(notify) == BN_CLICKED =>
@@ -570,6 +605,66 @@ unsafe fn sync_state_from_controls(hwnd: HWND) {
             state.prefs.edge.set_columns_text(&text);
             state.prefs.edge.background_mode = is_checked(state.hwnd_edge_background);
         }
+        read_editing(hwnd, &mut state.prefs.editing);
+    }
+}
+
+/// Take what the "Current Line Indicator" controls show into `editing`. A
+/// control that is not there changes nothing.
+unsafe fn read_editing(hwnd: HWND, editing: &mut EditingConfig) {
+    unsafe {
+        for (row, id) in (IDC_PREFS_CURRENT_LINE_FIRST..=IDC_PREFS_CURRENT_LINE_LAST).enumerate() {
+            if GetDlgItem(Some(hwnd), i32::from(id)).is_ok_and(|radio| is_checked(radio)) {
+                editing.set_current_line_row(row);
+            }
+        }
+        if let Ok(slider) = GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_FRAME_WIDTH)) {
+            let width = SendMessageW(slider, crate::TBM_GETPOS, None, None).0;
+            editing.frame_width = u32::try_from(width).unwrap_or(editing.frame_width);
+            editing.clamp();
+        }
+    }
+}
+
+/// A "Current Line Indicator" radio button was clicked or the width's slider
+/// moved: take it, show the width and whether it applies, and mark the
+/// editor's line so at once, without storing it.
+unsafe fn current_line_changed(hwnd: HWND) {
+    unsafe {
+        sync_state_from_controls(hwnd);
+        let Some(state_ptr) = state_from(hwnd) else {
+            return;
+        };
+        // Copied out: the preview reaches the main window's state, not this.
+        let (owner, editing) = ((*state_ptr).owner_hwnd, (*state_ptr).prefs.editing);
+        show_frame_width(hwnd, editing);
+        crate::preview_current_line(owner, editing);
+    }
+}
+
+/// Show the frame's width beside its slider, and enable the slider only
+/// while the frame is chosen.
+unsafe fn show_frame_width(hwnd: HWND, editing: EditingConfig) {
+    unsafe {
+        let item = |id: u16| GetDlgItem(Some(hwnd), i32::from(id)).unwrap_or_default();
+        let _ = EnableWindow(item(IDC_PREFS_FRAME_WIDTH), editing.frame_width_applies());
+        // Setting a static's text paints it again, and with it its colour.
+        set_edit_text(item(IDC_PREFS_FRAME_WIDTH_LABEL), CURRENT_LINE_WIDTH_LABEL);
+        set_edit_text(
+            item(IDC_PREFS_FRAME_WIDTH_VALUE),
+            &editing.frame_width.to_string(),
+        );
+    }
+}
+
+/// Whether `control` is the frame width's label or value, and the width does
+/// not apply.
+unsafe fn frame_width_is_greyed(hwnd: HWND, control: HWND) -> bool {
+    unsafe {
+        let is = |id: u16| GetDlgItem(Some(hwnd), i32::from(id)).is_ok_and(|item| item == control);
+        (is(IDC_PREFS_FRAME_WIDTH_LABEL) || is(IDC_PREFS_FRAME_WIDTH_VALUE))
+            && GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_FRAME_WIDTH))
+                .is_ok_and(|slider| !IsWindowEnabled(slider).as_bool())
     }
 }
 
@@ -1007,7 +1102,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             RecentFileDisplayMode::FullPath => set_checked(full_path, true),
             RecentFileDisplayMode::CustomMaxLength => set_checked(custom_len_radio, true),
         }
-        state.pages[1] = vec![
+        state.pages[2] = vec![
             group_top,
             group_top_title,
             enabled,
@@ -1076,7 +1171,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(verify_help, font);
-        state.pages[3] = vec![group_security, group_security_title, verify, verify_help];
+        state.pages[4] = vec![group_security, group_security_title, verify, verify_help];
 
         // MISC. page, created hidden like the Security page.
         const MISC_H: i32 = GROUP_TOP_H + 36;
@@ -1157,7 +1252,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(updater_help, font);
-        state.pages[4] = vec![
+        state.pages[5] = vec![
             group_misc,
             group_misc_title,
             lbl_updater,
@@ -1236,7 +1331,7 @@ unsafe fn populate_controls(hwnd: HWND) {
             0,
         );
         set_font(appearance_help, font);
-        state.pages[5] = vec![
+        state.pages[6] = vec![
             group_dark,
             group_dark_title,
             lbl_appearance,
@@ -1248,7 +1343,7 @@ unsafe fn populate_controls(hwnd: HWND) {
         // the page while it is built. The field takes its first text as
         // it is created, which raises no `EN_CHANGE`.
         let edge = state.prefs.edge.clone();
-        state.pages[0] = build_edge_page(hwnd, &edge, font, PANEL_X, PANEL_Y);
+        state.pages[1] = build_edge_page(hwnd, &edge, font, PANEL_X, PANEL_Y);
         state.hwnd_edge_columns =
             GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_COLUMNS)).unwrap_or_default();
         state.hwnd_edge_background =
@@ -1256,8 +1351,11 @@ unsafe fn populate_controls(hwnd: HWND) {
         state.hwnd_edge_underline =
             GetDlgItem(Some(hwnd), i32::from(IDC_PREFS_EDGE_UNDERLINE)).unwrap_or_default();
 
+        let editing = state.prefs.editing;
+        state.pages[0] = build_editing_page(hwnd, editing, font, PANEL_X, PANEL_Y);
+
         let highlighting = state.prefs.highlighting;
-        state.pages[2] = build_highlighting_page(hwnd, highlighting, font, PANEL_X, PANEL_Y);
+        state.pages[3] = build_highlighting_page(hwnd, highlighting, font, PANEL_X, PANEL_Y);
 
         // 4. Bottom-centred Close button.
         const CLOSE_W: i32 = 96;
@@ -1280,6 +1378,130 @@ unsafe fn populate_controls(hwnd: HWND) {
         show_selected_page(hwnd);
     }
 }
+
+/// The Editing 1 page: a frame captioned "Current Line Indicator" holding a
+/// radio button for each of [`CURRENT_LINE_CHOICES`] and the frame's width, a
+/// slider with its label and value: Notepad++'s, pixel for pixel. Created
+/// hidden; returns its controls for [`PrefsState::pages`], which are found
+/// again by their ids.
+unsafe fn build_editing_page(
+    hwnd: HWND,
+    editing: EditingConfig,
+    font: HFONT,
+    panel_x: i32,
+    panel_y: i32,
+) -> Vec<HWND> {
+    const FRAME_W: i32 = 225;
+    const FRAME_H: i32 = 120;
+    const CAPTION_H: i32 = 18;
+    const RADIO_Y: i32 = 16;
+    const RADIO_H: i32 = 22;
+    const ROW_H: i32 = 25;
+    const WIDTH_Y: i32 = 92;
+    unsafe {
+        let caption = format!(" {CURRENT_LINE_FRAME_TITLE} ");
+        let caption_w = text_metrics(hwnd, font, &caption).0 + 2;
+        let mut page = vec![
+            create_child(
+                hwnd,
+                windows::core::w!("STATIC"),
+                None,
+                WS_CHILD | WINDOW_STYLE(SS_ETCHEDFRAME),
+                panel_x,
+                panel_y,
+                FRAME_W,
+                FRAME_H,
+                0,
+            ),
+            // As wide as its text, so the line shows on both sides of it.
+            create_child(
+                hwnd,
+                windows::core::w!("STATIC"),
+                Some(&caption),
+                WS_CHILD | WINDOW_STYLE(SS_CENTER | SS_CENTERIMAGE),
+                panel_x + (FRAME_W - caption_w) / 2,
+                panel_y - CAPTION_H / 2,
+                caption_w,
+                CAPTION_H,
+                0,
+            ),
+        ];
+        for (row, (label, _)) in CURRENT_LINE_CHOICES.iter().enumerate() {
+            // The first starts the group the arrow keys move in.
+            let group = if row == 0 { WS_GROUP } else { WINDOW_STYLE(0) };
+            let radio = create_child(
+                hwnd,
+                windows::core::w!("BUTTON"),
+                Some(label),
+                WS_CHILD | WS_TABSTOP | group | WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+                panel_x + 9,
+                panel_y + RADIO_Y + ROW_H * row as i32,
+                FRAME_W - 18,
+                RADIO_H,
+                IDC_PREFS_CURRENT_LINE_FIRST + row as u16,
+            );
+            set_checked(radio, row == editing.current_line_row());
+            page.push(radio);
+        }
+        // `WS_GROUP` ends the radio buttons' group before the label: as a
+        // member of it, the label would keep the arrow keys from wrapping.
+        page.push(create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            None,
+            WS_CHILD | WS_GROUP | WINDOW_STYLE(SS_RIGHT),
+            panel_x + 28,
+            panel_y + WIDTH_Y,
+            56,
+            16,
+            IDC_PREFS_FRAME_WIDTH_LABEL,
+        ));
+        let slider = create_child(
+            hwnd,
+            windows::core::w!("msctls_trackbar32"),
+            None,
+            WS_CHILD | WS_TABSTOP | WS_GROUP | WINDOW_STYLE(TBS_BOTH | TBS_NOTICKS),
+            panel_x + 86,
+            panel_y + WIDTH_Y - 3,
+            86,
+            22,
+            IDC_PREFS_FRAME_WIDTH,
+        );
+        let range = MIN_CURRENT_LINE_FRAME_WIDTH | (MAX_CURRENT_LINE_FRAME_WIDTH << 16);
+        for (msg, wparam, lparam) in [
+            (crate::TBM_SETRANGE, 1, range),
+            (TBM_SETPAGESIZE, 0, 1),
+            (crate::TBM_SETPOS, 1, editing.frame_width),
+        ] {
+            SendMessageW(
+                slider,
+                msg,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(lparam as isize)),
+            );
+        }
+        page.push(slider);
+        page.push(create_child(
+            hwnd,
+            windows::core::w!("STATIC"),
+            None,
+            WS_CHILD,
+            panel_x + 176,
+            panel_y + WIDTH_Y,
+            18,
+            16,
+            IDC_PREFS_FRAME_WIDTH_VALUE,
+        ));
+        for &control in &page {
+            set_font(control, font);
+        }
+        show_frame_width(hwnd, editing);
+        page
+    }
+}
+
+/// `TBM_SETPAGESIZE`: how far a click beside a trackbar's thumb moves it.
+const TBM_SETPAGESIZE: u32 = 0x0400 + 21;
 
 /// Where each frame of the Highlighting page sits in the panel, its width
 /// and its height: Notepad++'s page, pixel for pixel. "Matching" is in

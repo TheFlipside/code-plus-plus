@@ -9,7 +9,8 @@
 //! the schema can never lock the user out of the app.
 //!
 //! **Scope note.** Only the sections that back live UI are
-//! populated: [`EdgeConfig`], [`RecentFilesHistoryConfig`],
+//! populated: [`EditingConfig`], [`EdgeConfig`],
+//! [`RecentFilesHistoryConfig`], [`HighlightingConfig`],
 //! [`SecurityConfig`], [`MiscConfig`] and [`DarkModeConfig`].
 //! Other Preferences panes land one by one and each adds a new
 //! field with a `#[serde(default)]` attribute so downgrading a
@@ -20,6 +21,10 @@
 //! ```xml
 //! <?xml version="1.0" encoding="UTF-8"?>
 //! <preferences>
+//!   <editing>
+//!     <current-line-indicator>highlight-background</current-line-indicator>
+//!     <current-line-frame-width>1</current-line-frame-width>
+//!   </editing>
 //!   <edge>
 //!     <columns>80 100</columns>
 //!     <background-mode>false</background-mode>
@@ -77,6 +82,123 @@ pub struct Preferences {
     /// before it existed gets the default: no vertical edge.
     #[serde(default)]
     pub edge: EdgeConfig,
+    /// Preferences → Editing 1 panel. A `config.xml` written before it
+    /// existed gets the default: the current line's background highlighted.
+    #[serde(default)]
+    pub editing: EditingConfig,
+}
+
+/// The Preferences → Editing 1 panel. So far its "Current Line Indicator":
+/// how the line the caret is in is marked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditingConfig {
+    /// How the caret's line is marked.
+    #[serde(rename = "current-line-indicator")]
+    pub current_line: CurrentLineIndicator,
+    /// The frame's width in pixels, [`MIN_CURRENT_LINE_FRAME_WIDTH`] to
+    /// [`MAX_CURRENT_LINE_FRAME_WIDTH`]. Kept whatever the indicator is, so
+    /// it comes back with [`CurrentLineIndicator::Frame`]. A whole number
+    /// outside the range is read as the nearest in it, and any other text
+    /// as the default, so a mistyped value costs only this field.
+    #[serde(
+        rename = "current-line-frame-width",
+        deserialize_with = "frame_width_from_text"
+    )]
+    pub frame_width: u32,
+}
+
+/// How the editor marks the line the caret is in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CurrentLineIndicator {
+    /// Not at all.
+    None,
+    /// A frame around it, [`EditingConfig::frame_width`] wide.
+    Frame,
+    /// Its background in a colour of its own. Also what a value no choice
+    /// has reads as.
+    #[default]
+    #[serde(other)]
+    HighlightBackground,
+}
+
+/// The narrowest frame around the current line, and the default.
+pub const MIN_CURRENT_LINE_FRAME_WIDTH: u32 = 1;
+
+/// The widest frame around the current line. Scintilla draws none wider
+/// than a third of the line's height, so a small font shows less.
+pub const MAX_CURRENT_LINE_FRAME_WIDTH: u32 = 6;
+
+/// The category's row in the Preferences category list.
+pub const EDITING_CATEGORY: &str = "Editing 1";
+
+/// The caption of the frame the current line's controls sit in.
+pub const CURRENT_LINE_FRAME_TITLE: &str = "Current Line Indicator";
+
+/// The radio buttons of the "Current Line Indicator" frame, from its top.
+pub const CURRENT_LINE_CHOICES: [(&str, CurrentLineIndicator); 3] = [
+    ("None", CurrentLineIndicator::None),
+    (
+        "Highlight Background",
+        CurrentLineIndicator::HighlightBackground,
+    ),
+    ("Frame", CurrentLineIndicator::Frame),
+];
+
+/// The label ahead of the frame width's slider.
+pub const CURRENT_LINE_WIDTH_LABEL: &str = "Width:";
+
+impl Default for EditingConfig {
+    fn default() -> Self {
+        Self {
+            current_line: CurrentLineIndicator::default(),
+            frame_width: MIN_CURRENT_LINE_FRAME_WIDTH,
+        }
+    }
+}
+
+impl EditingConfig {
+    /// The row of [`CURRENT_LINE_CHOICES`] that stands for these settings.
+    #[must_use]
+    pub fn current_line_row(self) -> usize {
+        CURRENT_LINE_CHOICES
+            .iter()
+            .position(|&(_, choice)| choice == self.current_line)
+            .unwrap_or(0)
+    }
+
+    /// Take the choice of row `row` of [`CURRENT_LINE_CHOICES`]. A row the
+    /// table does not have changes nothing.
+    pub fn set_current_line_row(&mut self, row: usize) {
+        if let Some(&(_, choice)) = CURRENT_LINE_CHOICES.get(row) {
+            self.current_line = choice;
+        }
+    }
+
+    /// Whether the frame's width takes effect, and so can be changed.
+    #[must_use]
+    pub fn frame_width_applies(self) -> bool {
+        self.current_line == CurrentLineIndicator::Frame
+    }
+
+    /// Hold the frame's width to its bounds.
+    pub fn clamp(&mut self) {
+        self.frame_width = self
+            .frame_width
+            .clamp(MIN_CURRENT_LINE_FRAME_WIDTH, MAX_CURRENT_LINE_FRAME_WIDTH);
+    }
+}
+
+/// [`EditingConfig::frame_width`] as `config.xml` has it.
+fn frame_width_from_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let text = String::deserialize(d)?;
+    let mut config = EditingConfig::default();
+    if let Ok(width) = text.trim().parse::<i64>() {
+        config.frame_width = u32::try_from(width.max(0)).unwrap_or(u32::MAX);
+        config.clamp();
+    }
+    Ok(config.frame_width)
 }
 
 /// The Preferences → Highlighting panel, with Notepad++'s fields and
@@ -1051,6 +1173,88 @@ mod tests {
         }
     }
 
+    /// The current line's background is highlighted by default, also with a
+    /// `config.xml` from before the pane existed; the settings round-trip;
+    /// and a hand edit costs only the field it breaks.
+    #[test]
+    fn the_current_line_indicator_is_kept_in_config_xml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.xml");
+        let load = |inside: &str| {
+            let xml = format!("<?xml version=\"1.0\"?><preferences>{inside}</preferences>");
+            std::fs::write(&path, xml).expect("write");
+            Preferences::load(&path).expect("load").editing
+        };
+        let default = EditingConfig::default();
+        assert_eq!(
+            (default.current_line, default.frame_width),
+            (CurrentLineIndicator::HighlightBackground, 1)
+        );
+        assert_eq!(load("<misc/>"), default);
+        assert_eq!(load("<editing/>"), default);
+
+        for (indicator, word) in [
+            (CurrentLineIndicator::None, "none"),
+            (CurrentLineIndicator::Frame, "frame"),
+            (
+                CurrentLineIndicator::HighlightBackground,
+                "highlight-background",
+            ),
+        ] {
+            let p = Preferences {
+                editing: EditingConfig {
+                    current_line: indicator,
+                    frame_width: 4,
+                },
+                ..Preferences::default()
+            };
+            p.save(&path).expect("save");
+            let xml = std::fs::read_to_string(&path).expect("read");
+            assert!(xml.contains(&format!(">{word}</current-line-indicator>")));
+            assert_eq!(Preferences::load(&path).expect("load"), p);
+        }
+
+        let edited = |indicator: &str, width: &str| {
+            load(&format!(
+                "<editing><current-line-indicator>{indicator}</current-line-indicator>\
+                 <current-line-frame-width>{width}</current-line-frame-width></editing>"
+            ))
+        };
+        assert_eq!(
+            edited("sparkles", "3").current_line,
+            CurrentLineIndicator::HighlightBackground
+        );
+        for (width, read) in [
+            (" 5 ", 5),
+            ("0", 1),
+            ("7", 6),
+            ("4294967296", 6),
+            ("-2", 1),
+            ("wide", 1),
+            ("", 1),
+        ] {
+            let got = edited("frame", width);
+            assert_eq!(got.current_line, CurrentLineIndicator::Frame);
+            assert_eq!(got.frame_width, read, "{width:?}");
+        }
+    }
+
+    /// Each radio button stands for its choice, and the width applies to
+    /// the frame alone.
+    #[test]
+    fn the_current_line_choices_map_both_ways() {
+        let mut config = EditingConfig::default();
+        for (row, &(label, choice)) in CURRENT_LINE_CHOICES.iter().enumerate() {
+            config.set_current_line_row(row);
+            assert_eq!(config.current_line, choice);
+            assert_eq!(config.current_line_row(), row);
+            assert_eq!(config.frame_width_applies(), label == "Frame");
+        }
+        let before = config;
+        config.set_current_line_row(CURRENT_LINE_CHOICES.len());
+        assert_eq!(config, before, "no such row");
+    }
+
     /// No vertical edge by default, and a `config.xml` from before the
     /// pane existed reads the same.
     #[test]
@@ -1267,6 +1471,10 @@ mod tests {
             },
             dark_mode: DarkModeConfig {
                 appearance: Appearance::Dark,
+            },
+            editing: EditingConfig {
+                current_line: CurrentLineIndicator::Frame,
+                frame_width: 6,
             },
             edge: EdgeConfig {
                 columns: vec![72, 80],

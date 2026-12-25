@@ -1113,21 +1113,21 @@ mod tests {
             (
                 &win32,
                 [
-                    "shell.apply_vertical_edge(&mutui);changed};",
+                    "shell.apply_editor_preferences(&mutui);changed};",
                     "unsafe{refresh_highlights(hwnd)};",
                 ],
             ),
             (
                 &gtk_prefs,
                 [
-                    "shell.apply_vertical_edge(&mutui);});",
+                    "shell.apply_editor_preferences(&mutui);});",
                     "crate::menu::refresh_highlights();",
                 ],
             ),
             (
                 &cocoa_prefs,
                 [
-                    "shell.apply_vertical_edge(&mutui);});",
+                    "shell.apply_editor_preferences(&mutui);});",
                     "crate::refresh_highlights();",
                 ],
             ),

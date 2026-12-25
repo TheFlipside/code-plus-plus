@@ -2717,7 +2717,7 @@ fn apply_startup_styles() {
         let styles = st.shell.styles.clone();
         let (shell, mut ui) = st.split();
         codepp_shell::UiPlatform::apply_default_style(&mut ui, &styles);
-        shell.apply_vertical_edge(&mut ui);
+        shell.apply_editor_preferences(&mut ui);
     });
 }
 
@@ -5827,6 +5827,7 @@ mod display_tests {
         crate::preferences::dialog_tests::the_dialog_opens_with_focus_in_the_category_list();
         crate::preferences::dialog_tests::read_back_takes_every_page_as_the_user_left_it();
         crate::preferences::dialog_tests::the_auto_updater_field_follows_what_the_copy_can_do();
+        crate::preferences::dialog_tests::the_frame_width_applies_to_the_frame_alone();
         crate::preferences::dialog_tests::the_edge_field_takes_numbers_and_gates_background_mode();
         crate::dock::departure_tests::a_widget_moved_elsewhere_ends_its_registration();
         crate::dock::departure_tests::a_widget_put_back_keeps_its_registration();

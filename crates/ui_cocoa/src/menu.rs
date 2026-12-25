@@ -717,6 +717,17 @@ define_class!(
             });
         }
 
+        /// A "Current Line Indicator" radio button or the width's slider in
+        /// the Preferences dialog. Sharing it groups the radio buttons too.
+        #[unsafe(method(codeppPrefsCurrentLine:))]
+        fn prefs_current_line(&self, sender: Option<&NSControl>) {
+            crate::at_callback_boundary("menu:prefsCurrentLine", (), || {
+                if let Some(control) = sender {
+                    crate::preferences::editing_clicked(control);
+                }
+            });
+        }
+
         /// The Find panel's "Match case" or "Whole word".
         #[unsafe(method(codeppFindOption:))]
         fn find_option(&self, _sender: Option<&NSObject>) {

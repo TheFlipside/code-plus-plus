@@ -441,6 +441,18 @@ impl UiPlatform for CocoaUi {
         }
     }
 
+    fn apply_current_line(
+        &mut self,
+        editing: codepp_core::preferences::EditingConfig,
+        preview: bool,
+    ) {
+        // The same views as the edge.
+        let colour = codepp_editor::theme::palette(self.colour_scheme).current_line;
+        for view in self.editor_views() {
+            codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
+        }
+    }
+
     fn pane(&self) -> Pane {
         self.pane
     }

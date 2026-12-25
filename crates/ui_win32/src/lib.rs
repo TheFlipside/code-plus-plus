@@ -1067,14 +1067,6 @@ fn configure_editor_view(editor: &EditorHandle) {
     // each call and fitted again after every paint.
     apply_line_number_margin(editor, &LIGHT);
 
-    // Caret-line highlight: paints the line containing the
-    // caret in the scheme's colour (`ViewColours::caret_line`,
-    // the light scheme's until `apply_default_style`). Lives on
-    // view state, not on a style index, so one call here is
-    // enough — survives `SCI_STYLECLEARALL` and the per-language
-    // re-styling that `apply_default_styles` triggers.
-    apply_caret_line_highlight(editor);
-
     // Change-history strip: configure the dedicated narrow
     // margin (type/width/mask + the four `SC_MARKNUM_HISTORY_*`
     // markers' symbol + colour). Margin settings live on the
@@ -1261,7 +1253,7 @@ fn adopt_second_view(state: &mut WindowState, made: &SecondView) {
         ..ui
     };
     new_view.apply_default_style(&shell.styles);
-    shell.apply_vertical_edge(&mut new_view);
+    shell.apply_editor_preferences(&mut new_view);
     shell.reapply_other_view_lang(&mut ui);
     tracing::debug!("made the second view");
 }
@@ -2876,6 +2868,18 @@ impl UiPlatform for Win32Ui {
         }
     }
 
+    fn apply_current_line(
+        &mut self,
+        editing: codepp_core::preferences::EditingConfig,
+        preview: bool,
+    ) {
+        // The same views as the edge.
+        let colour = codepp_editor::theme::palette(scheme::current()).current_line;
+        for view in self.editor_views() {
+            codepp_editor::theme::apply_current_line(&view, editing, colour, preview);
+        }
+    }
+
     fn pane(&self) -> Pane {
         self.pane
     }
@@ -3000,12 +3004,12 @@ impl UiPlatform for Win32Ui {
             apply_line_number_margin(&view, palette);
             apply_brace_styles(&view, palette);
             apply_indent_guide_style(&view, palette);
-            // The caret, the selection, the caret line and the fold margin:
-            // view state, which `SCI_STYLECLEARALL` leaves, set here so the
-            // startup styling and every change of scheme both reach them.
+            // The caret, the selection and the fold margin: view state, which
+            // `SCI_STYLECLEARALL` leaves, set here so the startup styling and
+            // every change of scheme both reach them.
             codepp_editor::theme::apply_caret_and_selection(&view, palette);
             view.style_highlights(&palette.highlights);
-            apply_view_colours(&view, view_colours(scheme));
+            apply_fold_colours(&view, fold_colours(scheme));
         }
 
         // The Document Map's miniature takes the same pair, so in the dark
@@ -4631,33 +4635,20 @@ impl Win32Ui {
 /// must repeat at every doc creation for the same reason.
 const TAB_WIDTH_DEFAULT: usize = 4;
 
-/// Enable caret-line background highlighting. Its colour is the
-/// scheme's ([`ViewColours::caret_line`], set by
-/// [`apply_view_colours`]). The visibility flag is view state (not a
-/// style index), so unlike [`apply_line_number_margin`] this does not
-/// need to be re-applied after `SCI_STYLECLEARALL` — one call at editor
-/// creation is enough.
-fn apply_caret_line_highlight(editor: &EditorHandle) {
-    editor.set_caret_line_visible(true);
-}
-
 /// The colours of the main view that are this backend's own rather than
-/// the shared palette's: the caret line and the fold margin, which the
-/// other two backends do not draw. View state, so `SCI_STYLECLEARALL`
-/// leaves them; set at editor creation and on every change of scheme
-/// ([`apply_view_colours`]). COLORREF values (`0x00BBGGRR`).
+/// the shared palette's: the fold margin's, which the other two backends
+/// do not draw. View state, so `SCI_STYLECLEARALL` leaves them; set at
+/// editor creation and on every change of scheme
+/// ([`apply_fold_colours`]). COLORREF values (`0x00BBGGRR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ViewColours {
-    /// Behind the caret's line, so the user always sees which line is
-    /// active.
-    caret_line: u32,
+struct FoldColours {
     /// The fold markers' outline, fill and hover fill.
-    fold_marker_fg: u32,
-    fold_marker_bg: u32,
-    fold_marker_active: u32,
+    marker_fg: u32,
+    marker_bg: u32,
+    marker_active: u32,
     /// The fold margin's checkerboard, base and highlight.
-    fold_margin_bg: u32,
-    fold_margin_hi: u32,
+    margin_bg: u32,
+    margin_hi: u32,
 }
 
 // N++'s "Fold" and "Fold margin" entries in stylers.model.xml (verified
@@ -4670,42 +4661,36 @@ struct ViewColours {
 //   - margin strip base:     #E9E9E9 near-white
 //   - margin strip hover:    #FFFFFF pure white
 // Greys and white are palindromic in BBGGRR.
-/// The light scheme's: a soft pale blue caret line, RGB(214, 232, 250),
-/// clearly distinct from the white background without compromising the
-/// contrast of black text, and Notepad++'s fold colours.
-const LIGHT_VIEW: ViewColours = ViewColours {
-    caret_line: 0x00_FA_E8_D6,
-    fold_marker_fg: 0x00_F3_F3_F3,
-    fold_marker_bg: 0x00_80_80_80,
-    fold_marker_active: 0x00_00_00_FF,
-    fold_margin_bg: 0x00_E9_E9_E9,
-    fold_margin_hi: 0x00_FF_FF_FF,
+/// The light scheme's: Notepad++'s fold colours.
+const LIGHT_FOLD: FoldColours = FoldColours {
+    marker_fg: 0x00_F3_F3_F3,
+    marker_bg: 0x00_80_80_80,
+    marker_active: 0x00_00_00_FF,
+    margin_bg: 0x00_E9_E9_E9,
+    margin_hi: 0x00_FF_FF_FF,
 };
 
-/// The dark scheme's, on the dark palette's `#1E1E1E`: a caret line a
-/// step lighter, `#2A2D2E`, and a fold margin of the line numbers'
-/// `#252526` with grey markers and the dark palette's red for the one
-/// under the mouse.
-const DARK_VIEW: ViewColours = ViewColours {
-    caret_line: 0x00_2E_2D_2A,
-    fold_marker_fg: 0x00_26_25_25,
-    fold_marker_bg: 0x00_85_85_85,
-    fold_marker_active: 0x00_47_47_F4,
-    fold_margin_bg: 0x00_26_25_25,
-    fold_margin_hi: 0x00_2D_2D_2D,
+/// The dark scheme's, on the dark palette's `#1E1E1E`: a fold margin of
+/// the line numbers' `#252526` with grey markers and the dark palette's
+/// red for the one under the mouse.
+const DARK_FOLD: FoldColours = FoldColours {
+    marker_fg: 0x00_26_25_25,
+    marker_bg: 0x00_85_85_85,
+    marker_active: 0x00_47_47_F4,
+    margin_bg: 0x00_26_25_25,
+    margin_hi: 0x00_2D_2D_2D,
 };
 
-/// The view colours of `scheme`.
-const fn view_colours(scheme: codepp_core::colour::ColourScheme) -> &'static ViewColours {
+/// The fold margin's colours in `scheme`.
+const fn fold_colours(scheme: codepp_core::colour::ColourScheme) -> &'static FoldColours {
     match scheme {
-        codepp_core::colour::ColourScheme::Light => &LIGHT_VIEW,
-        codepp_core::colour::ColourScheme::Dark => &DARK_VIEW,
+        codepp_core::colour::ColourScheme::Light => &LIGHT_FOLD,
+        codepp_core::colour::ColourScheme::Dark => &DARK_FOLD,
     }
 }
 
-/// Set the caret line's and the fold margin's colours from `colours`.
-fn apply_view_colours(editor: &EditorHandle, colours: &ViewColours) {
-    editor.set_caret_line_back(colours.caret_line);
+/// Set the fold margin's colours from `colours`.
+fn apply_fold_colours(editor: &EditorHandle, colours: &FoldColours) {
     for marker in [
         SC_MARKNUM_FOLDEROPEN,
         SC_MARKNUM_FOLDER,
@@ -4715,12 +4700,12 @@ fn apply_view_colours(editor: &EditorHandle, colours: &ViewColours) {
         SC_MARKNUM_FOLDEROPENMID,
         SC_MARKNUM_FOLDERMIDTAIL,
     ] {
-        editor.marker_set_fore(marker, colours.fold_marker_fg);
-        editor.marker_set_back(marker, colours.fold_marker_bg);
-        editor.marker_set_back_selected(marker, colours.fold_marker_active);
+        editor.marker_set_fore(marker, colours.marker_fg);
+        editor.marker_set_back(marker, colours.marker_bg);
+        editor.marker_set_back_selected(marker, colours.marker_active);
     }
-    editor.set_fold_margin_colour(true, colours.fold_margin_bg);
-    editor.set_fold_margin_hi_colour(true, colours.fold_margin_hi);
+    editor.set_fold_margin_colour(true, colours.margin_bg);
+    editor.set_fold_margin_hi_colour(true, colours.margin_hi);
 }
 
 /// Margin index for the change-history strip — the narrow vertical
@@ -4744,7 +4729,7 @@ const CHANGE_HISTORY_MARGIN_PX: i32 = 4;
 // platforms. Only the placement constants (`CHANGE_HISTORY_MARGIN`,
 // `_PX`) stay here as the Win32 call's arguments.
 
-// --- Fold margin geometry (its colours are `ViewColours`') ----------
+// --- Fold margin geometry (its colours are `FoldColours`') ----------
 
 /// Margin index for the fold column. Sits between the line-number
 /// margin (index 0) and the change-history strip (index 4). N++
@@ -4886,7 +4871,7 @@ fn apply_fold_margin(editor: &EditorHandle) {
     editor.marker_enable_highlight(true);
     // The markers' and the margin's colours: the light scheme's until
     // the first `apply_default_style` puts the scheme's on.
-    apply_view_colours(editor, &LIGHT_VIEW);
+    apply_fold_colours(editor, &LIGHT_FOLD);
 
     // 0x10 = SC_FOLDFLAG_LINEAFTER_CONTRACTED — draws the horizontal
     // rule below a collapsed region so the user always sees a
@@ -10111,14 +10096,13 @@ fn handle_preferences_menu(hwnd: HWND) {
         let _freeze = DrainFreeze::new(hwnd);
         preferences::show_preferences_dialog(hwnd, current, can_self_update)
     };
-    // The dialog previewed the edge without storing it: put the stored one
-    // back, whatever is stored below. `set_preferences` applies a changed
-    // edge itself.
+    // The dialog previewed the edge and the current line's indicator without
+    // storing them: put the stored ones back, whatever is stored below.
     if updated.is_none() {
         // SAFETY: on the UI thread, with no borrow of the state live.
         if let Some(state) = unsafe { state_from_hwnd(hwnd) } {
             let (shell, mut ui) = state.split();
-            shell.apply_vertical_edge(&mut ui);
+            shell.apply_editor_preferences(&mut ui);
         }
     }
     if let Some(new) = updated {
@@ -10130,7 +10114,7 @@ fn handle_preferences_menu(hwnd: HWND) {
             let (shell, mut ui) = state.split();
             let changed = shell.preferences.dark_mode.appearance != appearance;
             shell.set_preferences(&mut ui, new);
-            shell.apply_vertical_edge(&mut ui);
+            shell.apply_editor_preferences(&mut ui);
             changed
         };
         // SAFETY: the main window, on the UI thread, with the borrow ended.
@@ -10141,6 +10125,20 @@ fn handle_preferences_menu(hwnd: HWND) {
             unsafe { scheme::check(hwnd) };
         }
     }
+}
+
+/// Show the current line marked as `editing` asks for on the main window's
+/// editor without storing it, as [`preview_vertical_edge`] does the edge.
+pub(crate) fn preview_current_line(
+    main_hwnd: HWND,
+    editing: codepp_core::preferences::EditingConfig,
+) {
+    // SAFETY: as in `preview_vertical_edge`.
+    let Some(state) = (unsafe { state_from_hwnd(main_hwnd) }) else {
+        return;
+    };
+    let (shell, mut ui) = state.split();
+    shell.preview_current_line(&mut ui, editing);
 }
 
 /// Show `edge` on the main window's editor without storing it: the
@@ -11166,9 +11164,9 @@ fn style_colour_label(base: &str, scheme: codepp_core::colour::ColourScheme) -> 
 /// dedicated windows-rs newtype the way listview / treeview
 /// do, so we use the documented `WM_USER + n` literals.
 const WM_USER_TBM: u32 = 0x0400;
-const TBM_GETPOS: u32 = WM_USER_TBM;
-const TBM_SETPOS: u32 = WM_USER_TBM + 5;
-const TBM_SETRANGE: u32 = WM_USER_TBM + 6;
+pub(crate) const TBM_GETPOS: u32 = WM_USER_TBM;
+pub(crate) const TBM_SETPOS: u32 = WM_USER_TBM + 5;
+pub(crate) const TBM_SETRANGE: u32 = WM_USER_TBM + 6;
 /// `TBS_AUTOTICKS` (1). `TBS_HORZ` is 0 so we just write the
 /// auto-ticks bit directly.
 const TBS_HORZ_AUTOTICKS: u32 = 0x0001;
@@ -19735,7 +19733,7 @@ pub fn run(initial_path: Option<PathBuf>, perf: codepp_core::perf::Perf) -> Resu
         {
             let (shell, mut ui) = state.split();
             // View state, which the binds below leave as it is.
-            shell.apply_vertical_edge(&mut ui);
+            shell.apply_editor_preferences(&mut ui);
             ui.apply_default_style(&shell.styles);
             if shell.active_tab.is_some() {
                 shell.bind_both_views(&mut ui);
@@ -32923,7 +32921,7 @@ mod brace_match_tests {
     // crate's; the brace *colours* and the fold *properties* moved to
     // `editor` with the lexer theme table.
     use super::{
-        is_brace, view_colours, ViewColours, DARK_VIEW, FOLD_MARGIN, FOLD_MARGIN_PX, LIGHT_VIEW,
+        fold_colours, is_brace, FoldColours, DARK_FOLD, FOLD_MARGIN, FOLD_MARGIN_PX, LIGHT_FOLD,
     };
     use codepp_core::lang::{
         L_BASH, L_BATCH, L_C, L_CPP, L_CS, L_JAVA, L_JAVASCRIPT, L_LISP, L_LUA, L_MAKEFILE, L_OBJC,
@@ -33005,14 +33003,13 @@ mod brace_match_tests {
         // COLORREF, so these values match N++'s RGB #F3F3F3 /
         // #808080 / #FF0000 / #E9E9E9 / #FFFFFF verbatim.
         assert_eq!(
-            LIGHT_VIEW,
-            ViewColours {
-                caret_line: 0x00_FA_E8_D6,
-                fold_marker_fg: 0x00_F3_F3_F3,
-                fold_marker_bg: 0x00_80_80_80,
-                fold_marker_active: 0x00_00_00_FF,
-                fold_margin_bg: 0x00_E9_E9_E9,
-                fold_margin_hi: 0x00_FF_FF_FF,
+            LIGHT_FOLD,
+            FoldColours {
+                marker_fg: 0x00_F3_F3_F3,
+                marker_bg: 0x00_80_80_80,
+                marker_active: 0x00_00_00_FF,
+                margin_bg: 0x00_E9_E9_E9,
+                margin_hi: 0x00_FF_FF_FF,
             }
         );
         // Margin index + width match N++'s ScintillaEditView.cpp
@@ -33022,20 +33019,12 @@ mod brace_match_tests {
         assert_eq!(FOLD_MARGIN_PX, 14);
     }
 
-    /// Each scheme's view colours are its own, and the dark caret line
-    /// keeps the dark default text readable, as the light one keeps black
-    /// text readable on it.
+    /// Each scheme's fold colours are its own.
     #[test]
-    fn each_scheme_has_its_view_colours() {
-        use codepp_core::colour::{contrast_ratio as contrast, ColourScheme, MIN_TEXT_CONTRAST};
-        assert_eq!(view_colours(ColourScheme::Light), &LIGHT_VIEW);
-        assert_eq!(view_colours(ColourScheme::Dark), &DARK_VIEW);
-        // COLORREF to 0xRRGGBB.
-        let rgb = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-        let (light_fg, _) = codepp_core::styles::StyleEntry::default().colours(ColourScheme::Light);
-        let (dark_fg, _) = codepp_core::styles::StyleEntry::default().colours(ColourScheme::Dark);
-        assert!(contrast(light_fg, rgb(LIGHT_VIEW.caret_line)) >= MIN_TEXT_CONTRAST);
-        assert!(contrast(dark_fg, rgb(DARK_VIEW.caret_line)) >= MIN_TEXT_CONTRAST);
+    fn each_scheme_has_its_fold_colours() {
+        use codepp_core::colour::ColourScheme;
+        assert_eq!(fold_colours(ColourScheme::Light), &LIGHT_FOLD);
+        assert_eq!(fold_colours(ColourScheme::Dark), &DARK_FOLD);
     }
 }
 
@@ -38086,6 +38075,68 @@ mod caret_and_selection_tests {
 }
 
 #[cfg(test)]
+mod current_line_tests {
+    //! The current line's indicator (Preferences → Editing 1), against a
+    //! real Scintilla control: `codepp_editor::theme::apply_current_line`,
+    //! which every backend calls.
+
+    use codepp_core::preferences::{CurrentLineIndicator, EditingConfig};
+    use codepp_editor::theme::{apply_current_line, DARK, LIGHT};
+    use codepp_scintilla_sys::{
+        SCI_GETCARETLINEBACK, SCI_GETCARETLINEFRAME, SCI_GETCARETLINEVISIBLE,
+        SCI_GETCARETLINEVISIBLEALWAYS, SCI_SETDOCPOINTER, SCI_STYLECLEARALL,
+    };
+
+    use super::view_position_tests::scintilla;
+
+    /// Whether it is marked, in which colour, with how wide a frame (0 is a
+    /// background), and whether without the focus too.
+    fn shown(editor: &codepp_editor::EditorHandle) -> (isize, isize, isize, isize) {
+        (
+            editor.send(SCI_GETCARETLINEVISIBLE, 0, 0),
+            editor.send(SCI_GETCARETLINEBACK, 0, 0),
+            editor.send(SCI_GETCARETLINEFRAME, 0, 0),
+            editor.send(SCI_GETCARETLINEVISIBLEALWAYS, 0, 0),
+        )
+    }
+
+    #[test]
+    fn the_current_line_is_marked_as_the_settings_ask() {
+        let control = scintilla(400, 300, b"one\r\ntwo\r\n");
+        let editor = &control.editor;
+        let (light, dark) = (LIGHT.current_line, DARK.current_line);
+        let set = |current_line, colour, preview| {
+            let editing = EditingConfig {
+                current_line,
+                frame_width: 4,
+            };
+            apply_current_line(editor, editing, colour, preview);
+            shown(editor)
+        };
+        assert_eq!(
+            set(CurrentLineIndicator::HighlightBackground, light, false),
+            (1, light as isize, 0, 0),
+            "the width is the frame's alone"
+        );
+        assert_eq!(
+            set(CurrentLineIndicator::Frame, dark, true),
+            (1, dark as isize, 4, 1)
+        );
+        // View state: a style reset and a document swap leave it.
+        editor.send(SCI_STYLECLEARALL, 0, 0);
+        editor.send(SCI_SETDOCPOINTER, 0, 0);
+        assert_eq!(shown(editor), (1, dark as isize, 4, 1));
+        let (visible, _, _, always) = set(CurrentLineIndicator::None, light, false);
+        assert_eq!((visible, always), (0, 0), "nothing, and no preview left");
+        assert_eq!(
+            set(CurrentLineIndicator::HighlightBackground, light, false),
+            (1, light as isize, 0, 0),
+            "and back"
+        );
+    }
+}
+
+#[cfg(test)]
 mod vertical_edge_tests {
     //! The vertical edge (Preferences → Margins/Border/Edge), against a
     //! real Scintilla control: `codepp_editor::theme::apply_vertical_edge`,
@@ -40530,9 +40581,9 @@ mod plugin_scintilla_tests {
         assert_eq!(second.send(codepp_scintilla_sys::SCI_GETZOOM, 0, 0), 0);
     }
 
-    /// Styles and the vertical edge reach both views; `use_pane` makes the
-    /// other methods act on the view asked for, and answers that there is no
-    /// second one before it is made.
+    /// Styles, the vertical edge and the current line's indicator reach both
+    /// views; `use_pane` makes the other methods act on the view asked for,
+    /// and answers that there is no second one before it is made.
     #[test]
     fn the_second_view_is_styled_with_the_main_one_and_used_in_its_place() {
         register_scintilla();
@@ -40551,7 +40602,19 @@ mod plugin_scintilla_tests {
             columns: vec![72],
             background_mode: true,
         });
+        ui.apply_current_line(
+            codepp_core::preferences::EditingConfig {
+                current_line: codepp_core::preferences::CurrentLineIndicator::Frame,
+                frame_width: 3,
+            },
+            false,
+        );
         for (what, view) in [("main", main), ("second", second)] {
+            assert_eq!(
+                view.send(codepp_scintilla_sys::SCI_GETCARETLINEFRAME, 0, 0),
+                3,
+                "{what}"
+            );
             assert_eq!(
                 view.send(
                     codepp_scintilla_sys::SCI_STYLEGETSIZE,
@@ -40668,7 +40731,7 @@ mod plugin_scintilla_tests {
             "state.view_splitter_hwnd=made.splitter;",
             "made.view.mirror_view_settings(&state.main_editor);",
             "new_view.apply_default_style(&shell.styles);",
-            "shell.apply_vertical_edge(&mutnew_view);",
+            "shell.apply_editor_preferences(&mutnew_view);",
             "shell.reapply_other_view_lang(&mutui);",
         ] {
             at += made[at..]

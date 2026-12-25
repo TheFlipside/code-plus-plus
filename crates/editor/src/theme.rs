@@ -462,6 +462,10 @@ pub struct Palette {
     /// background mode (Preferences → Margins/Border/Edge). Text in the
     /// default foreground reads on it.
     pub edge: u32,
+    /// The caret's line: its background, or the frame around it
+    /// (Preferences → Editing 1). Text in the default foreground reads on
+    /// it.
+    pub current_line: u32,
     /// Behind what [`crate::occurrences`] marks.
     pub highlights: Highlights,
 }
@@ -500,6 +504,7 @@ pub const LIGHT: Palette = Palette {
     caret: None,
     selection_back: None,
     edge: EDGE_LIGHT,
+    current_line: 0x00_FA_E8_D6, // #D6E8FA pale blue
     highlights: HIGHLIGHTS_LIGHT,
 };
 
@@ -531,6 +536,7 @@ pub const DARK: Palette = Palette {
     caret: Some(0x00_DC_DC_DC),
     selection_back: Some(0x00_78_4F_26), // #264F78
     edge: 0x00_60_5A_1F,                 // #1F5A60 dark cyan
+    current_line: 0x00_2E_2D_2A,         // #2A2D2E, a step above the background
     highlights: Highlights {
         occurrence: 0x00_3C_5C_2E,    // #2E5C3C dark green
         tag: 0x00_78_3A_4B,           // #4B3A78 dark violet
@@ -674,6 +680,36 @@ pub fn apply_vertical_edge(
             editor.send(SCI_SETEDGEMODE, EDGE_MULTILINE, 0);
         }
     }
+}
+
+/// Mark the line the caret is in as `editing` asks for (Preferences →
+/// Editing 1), in `colour`: not at all, by its background, or by a frame.
+/// Scintilla marks it only in the view with the keyboard focus. A `preview`
+/// is shown without it too, since the dialog has the focus then. View
+/// state, like the edge.
+pub fn apply_current_line(
+    editor: &EditorHandle,
+    editing: codepp_core::preferences::EditingConfig,
+    colour: u32,
+    preview: bool,
+) {
+    use codepp_core::preferences::CurrentLineIndicator;
+    use codepp_scintilla_sys::{
+        SCI_SETCARETLINEBACK, SCI_SETCARETLINEFRAME, SCI_SETCARETLINEVISIBLE,
+        SCI_SETCARETLINEVISIBLEALWAYS,
+    };
+    let frame = match editing.current_line {
+        CurrentLineIndicator::Frame => editing.frame_width,
+        CurrentLineIndicator::None | CurrentLineIndicator::HighlightBackground => 0,
+    };
+    editor.send(SCI_SETCARETLINEFRAME, frame as usize, 0);
+    if editing.current_line == CurrentLineIndicator::None {
+        editor.send(SCI_SETCARETLINEVISIBLE, 0, 0);
+    } else {
+        // Giving it a colour is what makes Scintilla draw it.
+        editor.send(SCI_SETCARETLINEBACK, colour as usize, 0);
+    }
+    editor.send(SCI_SETCARETLINEVISIBLEALWAYS, usize::from(preview), 0);
 }
 
 /// Margin index for line numbers. Scintilla exposes 5 margins;
@@ -31867,6 +31903,7 @@ mod palette_tests {
                 caret: None,
                 selection_back: None,
                 edge: super::EDGE_LIGHT,
+                current_line: 0x00_FA_E8_D6,
                 highlights: super::HIGHLIGHTS_LIGHT,
             }
         );
@@ -31983,16 +32020,19 @@ mod palette_tests {
     }
 
     /// Text in each scheme's default foreground reads on its edge colour,
-    /// which background mode draws the text past the column on.
+    /// which background mode draws the text past the column on, and on the
+    /// current line's.
     #[test]
-    fn default_text_reads_on_the_edge_colour() {
+    fn default_text_reads_on_the_edge_and_the_current_line() {
         assert_eq!(super::EDGE_LIGHT, 0x00_FF_FF_80, "#80FFFF, Notepad++'s");
-        for (name, fg, edge) in [
-            ("light", codepp_core::styles::LIGHT_DEFAULT_FG, LIGHT.edge),
-            ("dark", codepp_core::styles::DARK_DEFAULT_FG, DARK.edge),
+        for (name, fg, palette) in [
+            ("light", codepp_core::styles::LIGHT_DEFAULT_FG, LIGHT),
+            ("dark", codepp_core::styles::DARK_DEFAULT_FG, DARK),
         ] {
-            let ratio = contrast(to_colorref(fg), edge);
-            assert!(ratio >= MIN_TEXT_CONTRAST, "{name}: {ratio:.2}");
+            for back in [palette.edge, palette.current_line] {
+                let ratio = contrast(to_colorref(fg), back);
+                assert!(ratio >= MIN_TEXT_CONTRAST, "{name} {back:06x}: {ratio:.2}");
+            }
         }
     }
 }

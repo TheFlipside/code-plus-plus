@@ -3321,7 +3321,7 @@ pub(crate) fn ensure_second_view() -> *mut c_void {
         let main = std::mem::replace(&mut ui.main_editor, editor);
         ui.second_view = None;
         codepp_shell::UiPlatform::apply_default_style(&mut ui, &shell.styles);
-        shell.apply_vertical_edge(&mut ui);
+        shell.apply_editor_preferences(&mut ui);
         ui.main_editor = main;
         ui.second_view = Some(editor);
         shell.reapply_other_view_lang(&mut ui);
@@ -4765,7 +4765,7 @@ mod sci_relay_guards {
             "columns.add_second(&cell,&second_sci_view,mtm);",
             "editor.mirror_view_settings(&st.main_editor);",
             "apply_default_style(&mutui,&shell.styles);",
-            "shell.apply_vertical_edge(&mutui);",
+            "shell.apply_editor_preferences(&mutui);",
             "shell.reapply_other_view_lang(&mutui);",
         ] {
             at += made[at..]

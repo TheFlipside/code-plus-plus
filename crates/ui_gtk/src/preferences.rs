@@ -1,9 +1,10 @@
 //! Settings → Preferences… dialog for the GTK backend.
 //!
 //! Mirrors the Win32 `preferences` module, layout included: a category
-//! list on the left and the selected category's page on the right. Five
+//! list on the left and the selected category's page on the right. Six
 //! categories today, in the Win32 list's order and with its names —
-//! **Margins/Border/Edge** ([`codepp_core::preferences::EdgeConfig`]), the
+//! **Editing 1** ([`codepp_core::preferences::EditingConfig`]), the
+//! "Current Line Indicator" so far; **Margins/Border/Edge** ([`codepp_core::preferences::EdgeConfig`]), the
 //! "Vertical Edge Settings": the columns the editor marks, and
 //! "Background mode"; **Recent Files History**
 //! ([`codepp_core::preferences::RecentFilesHistoryConfig`]),
@@ -33,12 +34,14 @@
 //! including the negative-sense "Don't check at launch time" checkbox.
 
 use codepp_core::preferences::{
-    edge_background_mode_applies, filter_edge_text, EdgeConfig, HighlightingConfig,
+    edge_background_mode_applies, filter_edge_text, EdgeConfig, EditingConfig, HighlightingConfig,
     HighlightingFrame, Preferences, RecentFileDisplayMode, RecentFilesHistoryConfig,
-    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
+    AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CURRENT_LINE_CHOICES,
+    CURRENT_LINE_FRAME_TITLE, CURRENT_LINE_WIDTH_LABEL, CUSTOM_MAX_LENGTH_LIMIT,
     EDGE_BACKGROUND_MODE_LABEL, EDGE_CATEGORY, EDGE_FIELD_FOCUS_RGB, EDGE_FIELD_LINES,
-    EDGE_FRAME_TITLE, EDGE_HELP, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
-    HIGHLIGHTING_CHECK_COUNT, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    EDGE_FRAME_TITLE, EDGE_HELP, EDITING_CATEGORY, HIGHLIGHTING_CATEGORY, HIGHLIGHTING_CHECKS,
+    HIGHLIGHTING_CHECK_COUNT, MAX_CURRENT_LINE_FRAME_WIDTH, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+    MIN_CURRENT_LINE_FRAME_WIDTH,
 };
 use gtk::prelude::*;
 
@@ -88,6 +91,16 @@ struct HistoryControls {
     custom_length: gtk::SpinButton,
 }
 
+/// The Editing 1 page's controls.
+#[derive(Clone)]
+struct EditingControls {
+    /// The "Current Line Indicator" radio buttons, in
+    /// [`CURRENT_LINE_CHOICES`]' order.
+    current_line: [gtk::RadioButton; CURRENT_LINE_CHOICES.len()],
+    /// The frame's width.
+    frame_width: gtk::Scale,
+}
+
 /// The Margins/Border/Edge page's controls.
 struct EdgeControls {
     /// The column field, [`EDGE_FIELD_LINES`] lines tall, which takes
@@ -105,6 +118,7 @@ type HighlightingChecks = [gtk::CheckButton; HIGHLIGHTING_CHECK_COUNT];
 /// [`build_content`] can build the pages while [`read_back`] later reads
 /// them, keeping [`show`] short.
 struct Controls {
+    editing: EditingControls,
     /// The Margins/Border/Edge page's controls.
     edge: EdgeControls,
     history: HistoryControls,
@@ -156,9 +170,10 @@ pub(crate) fn show(window: &gtk::Window) {
         if updated != current {
             shell.set_preferences(&mut ui, updated);
         }
-        // The dialog previewed the edge without storing it: put the stored
-        // one back, whatever was stored.
-        shell.apply_vertical_edge(&mut ui);
+        // The dialog previewed the edge and the current line's indicator
+        // without storing them: put the stored ones back, whatever was
+        // stored.
+        shell.apply_editor_preferences(&mut ui);
     });
     crate::menu::refresh_highlights();
     // Unfrozen now: apply anything a worker completed while the modal
@@ -217,6 +232,7 @@ fn run_frozen(dialog: &gtk::Dialog) {
 /// `Shell::can_self_update`: while it is false the "Auto-updater"
 /// drop-down is greyed.
 fn build_content(current: &Preferences, can_self_update: bool) -> Body {
+    let (editing_page, editing) = editing_page(current.editing);
     let (edge_page, edge) = edge_page(&current.edge);
     let (recent_files, history) = recent_files_page(&current.recent_files_history);
     let (highlighting_page, highlighting) = highlighting_page(current.highlighting);
@@ -229,6 +245,7 @@ fn build_content(current: &Preferences, can_self_update: bool) -> Body {
     // title, since nothing looks a page up by name.
     let stack = gtk::Stack::new();
     for (page, title) in [
+        (&editing_page, EDITING_CATEGORY),
         (&edge_page, EDGE_CATEGORY),
         (&recent_files, "Recent Files History"),
         (&highlighting_page, HIGHLIGHTING_CATEGORY),
@@ -247,6 +264,7 @@ fn build_content(current: &Preferences, can_self_update: bool) -> Body {
         root,
         list,
         controls: Controls {
+            editing,
             edge,
             history,
             highlighting,
@@ -301,6 +319,127 @@ fn category_list(stack: &gtk::Stack) -> (gtk::ScrolledWindow, gtk::ListBox) {
     scroll.set_size_request(LIST_W, -1);
     scroll.add(&viewport);
     (scroll, list)
+}
+
+/// The Editing 1 page: a frame with "Current Line Indicator" centred in its
+/// top line, holding a radio button for each of [`CURRENT_LINE_CHOICES`] and
+/// the frame's width, a slider with its value beside it, sensitive only while
+/// the frame is chosen. Every change is shown on the editor at once
+/// ([`editing_changed`]). Returns the page and its controls.
+fn editing_page(config: EditingConfig) -> (gtk::Box, EditingControls) {
+    let section = section_box();
+    let first = gtk::RadioButton::with_label(CURRENT_LINE_CHOICES[0].0);
+    let current_line = std::array::from_fn(|row| {
+        let radio = if row == 0 {
+            first.clone()
+        } else {
+            gtk::RadioButton::with_label_from_widget(&first, CURRENT_LINE_CHOICES[row].0)
+        };
+        section.pack_start(&radio, false, false, 0);
+        radio
+    });
+    current_line[config.current_line_row()].set_active(true);
+
+    let frame_width = gtk::Scale::with_range(
+        gtk::Orientation::Horizontal,
+        f64::from(MIN_CURRENT_LINE_FRAME_WIDTH),
+        f64::from(MAX_CURRENT_LINE_FRAME_WIDTH),
+        1.0,
+    );
+    // The label beside it shows the value. Whole widths only, said last:
+    // `set_draw_value(false)` switches the rounding of a drag off again.
+    frame_width.set_draw_value(false);
+    frame_width.set_round_digits(0);
+    frame_width.set_size_request(100, -1);
+    frame_width.set_value(f64::from(config.frame_width));
+    let value = gtk::Label::new(Some(&config.frame_width.to_string()));
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.set_margin_start(24);
+    row.pack_start(
+        &gtk::Label::new(Some(CURRENT_LINE_WIDTH_LABEL)),
+        false,
+        false,
+        0,
+    );
+    row.pack_start(&frame_width, false, false, 0);
+    row.pack_start(&value, false, false, 0);
+    row.set_sensitive(config.frame_width_applies());
+    section.pack_start(&row, false, false, 0);
+
+    let controls = EditingControls {
+        current_line,
+        frame_width,
+    };
+    let radios = controls
+        .current_line
+        .each_ref()
+        .map(gtk::RadioButton::downgrade);
+    let scale = controls.frame_width.downgrade();
+    let changed = move || {
+        let radios: Vec<_> = radios
+            .iter()
+            .filter_map(gtk::glib::WeakRef::upgrade)
+            .collect();
+        if let (Ok(current_line), Some(frame_width)) = (
+            <[_; CURRENT_LINE_CHOICES.len()]>::try_from(radios),
+            scale.upgrade(),
+        ) {
+            let config = editing_of(&EditingControls {
+                current_line,
+                frame_width,
+            });
+            row.set_sensitive(config.frame_width_applies());
+            value.set_text(&config.frame_width.to_string());
+            preview_current_line(config);
+        }
+    };
+    for radio in &controls.current_line {
+        let changed = changed.clone();
+        radio.connect_toggled(move |radio| {
+            crate::at_callback_boundary("preferences:current-line:toggled", (), || {
+                // A choice toggles two buttons; the one switched on tells.
+                if radio.is_active() {
+                    changed();
+                }
+            });
+        });
+    }
+    controls.frame_width.connect_value_changed(move |_| {
+        crate::at_callback_boundary("preferences:current-line:width", (), &changed);
+    });
+
+    let frame = framed(CURRENT_LINE_FRAME_TITLE, &section);
+    frame.set_label_align(0.5, 0.5);
+    frame.set_halign(gtk::Align::Start);
+    let page = page_box();
+    page.pack_start(&frame, false, false, 0);
+    (page, controls)
+}
+
+/// The settings the Editing 1 page's controls show.
+fn editing_of(controls: &EditingControls) -> EditingConfig {
+    let mut config = EditingConfig {
+        // The scale's range holds it to the bounds.
+        frame_width: controls.frame_width.value().round() as u32,
+        ..EditingConfig::default()
+    };
+    if let Some(row) = controls
+        .current_line
+        .iter()
+        .position(ToggleButtonExt::is_active)
+    {
+        config.set_current_line_row(row);
+    }
+    config
+}
+
+/// Mark the editor's current line as `config` asks for at once, without
+/// storing it, as [`preview_edge`] does the edge.
+fn preview_current_line(config: EditingConfig) {
+    with_state(|st| {
+        let (shell, mut ui) = st.split();
+        shell.preview_current_line(&mut ui, config);
+    });
 }
 
 /// The Margins/Border/Edge page: a frame with "Vertical Edge Settings"
@@ -718,6 +857,7 @@ fn read_back(c: &Controls, prior: &Preferences) -> Preferences {
     } else {
         RecentFileDisplayMode::FullPath
     };
+    updated.editing = editing_of(&c.editing);
     updated.highlighting = highlighting_of(&c.highlighting);
     updated.security.verify_panel_commands = c.verify.is_active();
     // The checkbox keeps its state while it is greyed, so the choice comes
@@ -763,9 +903,9 @@ fn framed(title: &str, child: &impl IsA<gtk::Widget>) -> gtk::Frame {
 pub(crate) mod dialog_tests {
     use super::{build_content, build_dialog, read_back, Body};
     use codepp_core::preferences::{
-        Preferences, RecentFileDisplayMode, AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP,
-        AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT, EDGE_FIELD_LINES, EDGE_FRAME_TITLE,
-        EDGE_HELP, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
+        CurrentLineIndicator, EditingConfig, Preferences, RecentFileDisplayMode,
+        AUTO_UPDATER_CHOICES, AUTO_UPDATER_HELP, AUTO_UPDATER_UNAVAILABLE, CUSTOM_MAX_LENGTH_LIMIT,
+        EDGE_FIELD_LINES, EDGE_FRAME_TITLE, EDGE_HELP, MAX_EDGE_TEXT_CHARS, MAX_ENTRIES_LIMIT,
     };
     use gtk::prelude::*;
 
@@ -782,6 +922,7 @@ pub(crate) mod dialog_tests {
         assert_eq!(
             titles,
             [
+                "Editing 1",
                 "Margins/Border/Edge",
                 "Recent Files History",
                 "Highlighting",
@@ -795,23 +936,30 @@ pub(crate) mod dialog_tests {
         let guard = body.controls.verify.upcast_ref::<gtk::Widget>();
         let updater = body.controls.auto_updater.upcast_ref::<gtk::Widget>();
         assert_eq!(list.selected_row().map(|r| r.index()), Some(0));
-        assert!(showing(&stack, edge), "opens on Margins/Border/Edge");
+        let editing = body
+            .controls
+            .editing
+            .frame_width
+            .upcast_ref::<gtk::Widget>();
+        assert!(showing(&stack, editing), "opens on Editing 1");
         select(list, 1);
-        assert!(showing(&stack, history), "the second row shows the history");
+        assert!(showing(&stack, edge), "the second row shows the edge");
         select(list, 2);
+        assert!(showing(&stack, history), "the third row shows the history");
+        select(list, 3);
         let marks = body.controls.highlighting[0].upcast_ref::<gtk::Widget>();
         assert!(
             showing(&stack, marks),
             "the Highlighting row shows its page"
         );
-        select(list, 3);
-        assert!(showing(&stack, guard), "the Security row shows the guard");
         select(list, 4);
+        assert!(showing(&stack, guard), "the Security row shows the guard");
+        select(list, 5);
         assert!(showing(&stack, updater), "the MISC. row shows the updater");
         // Back to the first row as well, so its page is shown by the row and
         // not only by being where the dialog opens.
         select(list, 0);
-        assert!(showing(&stack, edge), "the first row shows its page");
+        assert!(showing(&stack, editing), "the first row shows its page");
     }
 
     /// The dialog opens with keyboard focus on the list's selected row,
@@ -859,7 +1007,7 @@ pub(crate) mod dialog_tests {
         let stack = stack_of(&body);
         let (c, list) = (&body.controls, &body.list);
         // Changed on the Security page, which is then left.
-        select(list, 3);
+        select(list, 4);
         c.verify.set_active(!prior.security.verify_panel_commands);
         // And on the Highlighting page, where switching a frame off greys
         // the rest of it.
@@ -872,14 +1020,18 @@ pub(crate) mod dialog_tests {
             .collect();
         assert_eq!(greyed, [6, 7, 8, 9]);
         // And on the MISC. page: the other row of the drop-down.
-        select(list, 4);
+        select(list, 5);
         let other_row = (prior.misc.auto_updater_row() + 1) % AUTO_UPDATER_CHOICES.len();
         c.auto_updater.set_active(u32::try_from(other_row).ok());
-        // And on the Margins/Border/Edge page.
+        // And on the Editing 1 page.
         select(list, 0);
+        c.editing.current_line[2].set_active(true);
+        c.editing.frame_width.set_value(5.0);
+        // And on the Margins/Border/Edge page.
+        select(list, 1);
         c.edge.columns.buffer().expect("a buffer").set_text("80");
         c.edge.background.set_active(true);
-        select(list, 1);
+        select(list, 2);
         assert!(
             !showing(&stack, c.verify.upcast_ref()),
             "the Security page must not be showing"
@@ -914,6 +1066,13 @@ pub(crate) mod dialog_tests {
         );
         assert_eq!(got.misc.auto_updater, !prior.misc.auto_updater);
         assert!(got.highlighting.style_all.match_case && !got.highlighting.smart.enabled);
+        assert_eq!(
+            got.editing,
+            EditingConfig {
+                current_line: CurrentLineIndicator::Frame,
+                frame_width: 5,
+            }
+        );
         assert_eq!(got.edge.columns, [80]);
         assert!(got.edge.background_mode);
 
@@ -962,6 +1121,40 @@ pub(crate) mod dialog_tests {
         }
     }
 
+    /// The frame's width can be changed only while the frame is chosen,
+    /// takes whole numbers in its range, and its value is shown beside it.
+    pub(crate) fn the_frame_width_applies_to_the_frame_alone() {
+        gtk::init().expect("gtk::init failed — no display?");
+        let mut prefs = Preferences::default();
+        prefs.editing.frame_width = 4;
+        let body = build_content(&prefs, true);
+        body.root.show_all();
+        let c = &body.controls.editing;
+        let active = |i: usize| c.current_line[i].is_active();
+        assert!(active(1) && !active(0) && !active(2));
+        assert!(!c.frame_width.is_sensitive(), "a background has no width");
+        assert_eq!(
+            c.frame_width.round_digits(),
+            0,
+            "a drag stops at whole widths"
+        );
+        c.current_line[2].set_active(true);
+        assert!(c.frame_width.is_sensitive());
+        for (set, got) in [(2.6, "3"), (9.0, "6"), (0.0, "1")] {
+            c.frame_width.set_value(set);
+            assert_eq!(super::editing_of(c).frame_width.to_string(), got);
+            let frame = c
+                .frame_width
+                .ancestor(gtk::Frame::static_type())
+                .expect("the slider is in a frame");
+            let mut texts = Vec::new();
+            labels_of(&frame, &mut texts);
+            assert!(texts.iter().any(|text| text == got), "{texts:?}");
+        }
+        c.current_line[0].set_active(true);
+        assert!(!c.frame_width.is_sensitive());
+    }
+
     /// The column field takes digits, spaces and line breaks only, typed
     /// or pasted, held to its length, and "Background mode" is sensitive
     /// only while it names one column. The title and the "?" are centred,
@@ -976,6 +1169,8 @@ pub(crate) mod dialog_tests {
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
         window.add(&body.root);
         window.show_all();
+        // On its own page, since a page not showing is not laid out.
+        select(&body.list, 1);
         while gtk::events_pending() {
             gtk::main_iteration();
         }
@@ -1131,6 +1326,8 @@ pub(crate) mod dialog_tests {
         h.custom_max_length = 1;
         flipped.security.verify_panel_commands = !flipped.security.verify_panel_commands;
         flipped.misc.auto_updater = !flipped.misc.auto_updater;
+        flipped.editing.current_line = CurrentLineIndicator::Frame;
+        flipped.editing.frame_width = 6;
         flipped.edge.set_columns_text("72 80 100");
         flipped.edge.background_mode = true;
 
@@ -1139,6 +1336,7 @@ pub(crate) mod dialog_tests {
         one_edge.edge.background_mode = true;
 
         let mut limits = Preferences::default();
+        limits.editing.current_line = CurrentLineIndicator::None;
         let h = &mut limits.recent_files_history;
         h.display_mode = RecentFileDisplayMode::CustomMaxLength;
         h.max_entries = MAX_ENTRIES_LIMIT;

@@ -802,9 +802,21 @@ pub trait UiPlatform {
     /// edge colour: through `codepp_editor::theme::apply_vertical_edge`.
     /// The Document Map and a plugin's own views get none. Called by
     /// [`Shell::set_preferences`], [`Shell::set_colour_scheme`] and, at
-    /// startup, through [`Shell::apply_vertical_edge`]. Required: a no-op default would
-    /// leave the setting saved and never drawn.
+    /// startup, through [`Shell::apply_editor_preferences`]. Required: a
+    /// no-op default would leave the setting saved and never drawn.
     fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig);
+
+    /// Mark the caret's line as `editing` asks for (Preferences →
+    /// Editing 1) in both editor views, in the current scheme's colour:
+    /// through `codepp_editor::theme::apply_current_line`, which explains
+    /// `preview`. Called through [`Shell::apply_editor_preferences`] and
+    /// [`Shell::preview_current_line`], and required for
+    /// [`Self::apply_vertical_edge`]'s reason.
+    fn apply_current_line(
+        &mut self,
+        editing: codepp_core::preferences::EditingConfig,
+        preview: bool,
+    );
 
     /// Write the colours the host draws its own chrome with in the dark
     /// scheme into `out`. Drives `NPPM_GETDARKMODECOLORS` while the scheme
@@ -3806,13 +3818,16 @@ impl Shell {
     /// hiding it.
     ///
     /// The vertical edge is applied to `ui` whenever it changed, so the
-    /// editor shows the new one as the dialog closes.
+    /// editor shows the new one as the dialog closes. The current line's
+    /// indicator is the caller's to apply, with
+    /// [`Self::apply_editor_preferences`], which it calls anyway.
     pub fn set_preferences<U: UiPlatform>(&mut self, ui: &mut U, mut prefs: Preferences) {
         prefs.recent_files_history.clamp();
         let was_enabled = self.preferences.recent_files_history.enabled;
         // The edge goes through `set_vertical_edge`, which applies it when
         // it changed; until then the stored one stays.
         let edge = std::mem::replace(&mut prefs.edge, self.preferences.edge.clone());
+        prefs.editing.clamp();
         self.preferences = prefs;
         self.set_vertical_edge(ui, edge);
         codepp_editor::occurrences::set_options(self.preferences.highlighting);
@@ -9538,8 +9553,8 @@ impl Shell {
         ui.set_colour_scheme(scheme);
         let styles = self.styles.clone();
         ui.apply_default_style(&styles);
-        // The edge's colour is the scheme's.
-        ui.apply_vertical_edge(&self.preferences.edge);
+        // Their colours are the scheme's.
+        self.apply_editor_preferences(ui);
         self.reapply_shown_langs(ui);
         self.pending_notifications
             .push(Notification::DarkModeChanged);
@@ -9568,7 +9583,7 @@ impl Shell {
     /// Closing the dialog stores what it shows through
     /// [`Self::set_preferences`], which applies it again only if it
     /// differs from the stored one. So every backend calls
-    /// [`Self::apply_vertical_edge`] once the dialog has closed, whatever
+    /// [`Self::apply_editor_preferences`] once the dialog has closed, whatever
     /// it stored, and the editor never keeps a preview the setting does
     /// not hold.
     pub fn preview_vertical_edge<U: UiPlatform>(
@@ -9581,13 +9596,25 @@ impl Shell {
         ui.apply_vertical_edge(&edge);
     }
 
-    /// Mark the vertical edge the preferences ask for on `ui`'s editor.
-    /// A backend calls this at startup, after the colour scheme is
-    /// recorded, and after the Preferences dialog closes, to replace its
-    /// preview; [`Self::set_preferences`] and [`Self::set_colour_scheme`]
-    /// apply it themselves when it or the scheme changes.
-    pub fn apply_vertical_edge<U: UiPlatform>(&self, ui: &mut U) {
+    /// Mark the current line as `editing` asks for on `ui`'s editor without
+    /// storing it, as [`Self::preview_vertical_edge`] does for the edge.
+    pub fn preview_current_line<U: UiPlatform>(
+        &self,
+        ui: &mut U,
+        mut editing: codepp_core::preferences::EditingConfig,
+    ) {
+        editing.clamp();
+        ui.apply_current_line(editing, true);
+    }
+
+    /// Give `ui`'s editor what the preferences ask of it: the vertical edge
+    /// and the current line's indicator. A backend calls this at startup,
+    /// after the colour scheme is recorded, for a second view as it is
+    /// made, and after the Preferences dialog closes, to replace its
+    /// previews; [`Self::set_colour_scheme`] calls it itself.
+    pub fn apply_editor_preferences<U: UiPlatform>(&self, ui: &mut U) {
         ui.apply_vertical_edge(&self.preferences.edge);
+        ui.apply_current_line(self.preferences.editing, false);
     }
 
     /// Set the active tab's display name — File → Rename on an *untitled*
@@ -15254,6 +15281,8 @@ mod tests {
         colour_scheme_calls: Vec<ColourScheme>,
         /// Every vertical edge the shell applied, in order.
         vertical_edge_calls: Vec<codepp_core::preferences::EdgeConfig>,
+        /// Each `apply_current_line`, with whether it was a preview.
+        current_line_calls: Vec<(codepp_core::preferences::EditingConfig, bool)>,
         /// What `dark_mode_colors` writes, or `None` for a backend that
         /// does not supply its colours.
         dark_mode_colors: Option<codepp_plugin_host::NppDarkModeColors>,
@@ -15967,6 +15996,13 @@ mod tests {
         fn apply_vertical_edge(&mut self, edge: &codepp_core::preferences::EdgeConfig) {
             self.vertical_edge_calls.push(edge.clone());
         }
+        fn apply_current_line(
+            &mut self,
+            editing: codepp_core::preferences::EditingConfig,
+            preview: bool,
+        ) {
+            self.current_line_calls.push((editing, preview));
+        }
         fn dark_mode_colors(&self, out: &mut codepp_plugin_host::NppDarkModeColors) -> bool {
             match self.dark_mode_colors {
                 Some(colours) => {
@@ -16403,7 +16439,7 @@ mod tests {
         // Whatever the config folder holds, start from no edge.
         shell.preferences.edge = EdgeConfig::default();
 
-        shell.apply_vertical_edge(&mut ui);
+        shell.apply_editor_preferences(&mut ui);
         assert_eq!(ui.vertical_edge_calls, [EdgeConfig::default()]);
 
         let wanted = EdgeConfig {
@@ -16438,6 +16474,29 @@ mod tests {
             })
         );
         assert_eq!(shell.preferences.edge, applied, "nothing stored");
+    }
+
+    /// The current line's indicator reaches the editor at startup and with
+    /// a change of scheme. A preview says it is one, is held to its bounds
+    /// and stores nothing.
+    #[test]
+    fn the_current_line_indicator_is_applied_and_previewed() {
+        use codepp_core::preferences::{CurrentLineIndicator, EditingConfig};
+        let mut shell = shell_with_synthetic_tabs(1, Some(0));
+        let mut ui = FakeUi::default();
+        let frame = |frame_width| EditingConfig {
+            current_line: CurrentLineIndicator::Frame,
+            frame_width,
+        };
+        shell.preferences.editing = frame(3);
+        shell.apply_editor_preferences(&mut ui);
+        assert!(shell.set_colour_scheme(&mut ui, ColourScheme::Dark));
+        shell.preview_current_line(&mut ui, frame(9));
+        assert_eq!(
+            ui.current_line_calls,
+            [(frame(3), false), (frame(3), false), (frame(6), true)]
+        );
+        assert_eq!(shell.preferences.editing, frame(3), "nothing stored");
     }
 
     /// The scheme found at startup is recorded without restyling or
