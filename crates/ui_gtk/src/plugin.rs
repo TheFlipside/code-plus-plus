@@ -3196,9 +3196,10 @@ pub(crate) fn on_plugin_command(cmd_id: i32) {
         );
         return;
     }
-    if codepp_plugin_host::calling_plugin().is_none() {
-        // The user's command, not one a plugin asked for in a row: a
-        // crash in it that ends the process costs nothing typed before.
+    if codepp_plugin_host::calling_plugin().is_none() && !crate::DrainFreeze::active() {
+        // The user's command, not one a plugin asked for in a row nor a
+        // restored panel's: a crash in it that ends the process costs
+        // nothing typed before.
         crate::save_session_now();
     }
     // SAFETY: `cmd` is a plugin `FuncItem.p_func`, invoked on the UI

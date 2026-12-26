@@ -137,7 +137,7 @@ pub fn disabled_plugins_path() -> Option<PathBuf> {
 
 /// Path to `plugin-crash.txt` under [`config_dir`]: where a crash that
 /// ends Code++ leaves the name of the plugin it came from, for the next
-/// start to ask about. Only the Linux build writes one.
+/// start to ask about. Only the Linux and macOS builds write one.
 #[must_use]
 pub fn plugin_crash_path() -> Option<PathBuf> {
     config_dir().map(|d| d.join("plugin-crash.txt"))

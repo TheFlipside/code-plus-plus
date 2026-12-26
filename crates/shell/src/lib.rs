@@ -2061,6 +2061,20 @@ pub fn tab_display_name(tab: &Tab) -> String {
     sanitize_filename_for_display(&owned)
 }
 
+/// The headline of the question about a plugin whose crash ended the
+/// last Code++ (`ui_gtk`'s and `ui_cocoa`'s `plugin_crash`).
+pub const PLUGIN_CRASHED_TITLE: &str = "A plugin crashed";
+
+/// The body of that question, for the plugin `filename`.
+#[must_use]
+pub fn plugin_crashed_text(filename: &str) -> String {
+    format!(
+        "Code++ was ended by a crash while the plugin {} was running.\n\n\
+         Disable this plugin? It can be enabled again in Plugins → Plugin Manager.",
+        sanitize_str_for_display(filename)
+    )
+}
+
 /// The headline of the warning a backend shows when Save As writes
 /// nothing because the tab its chooser was opened for is no longer in
 /// front (`ui_gtk`'s and `ui_cocoa`'s `report_save_as_refused`). A constant

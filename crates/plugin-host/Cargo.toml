@@ -27,8 +27,7 @@ codepp-platform = { workspace = true }
 tracing         = { workspace = true }
 
 [build-dependencies]
-# Compiles the calls into a plugin that catch a crash in it, on 64-bit
-# Windows only (build.rs).
+# Compiles what catches or names a plugin's crash (build.rs).
 cc = "1.2"
 
 [dev-dependencies]

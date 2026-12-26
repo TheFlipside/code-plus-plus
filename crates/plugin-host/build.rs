@@ -2,12 +2,14 @@
 //! targets they are written for (DESIGN.md §7.4): `native/plugin_guard.c`
 //! for 64-bit Windows with the MSVC toolchain, and
 //! `native/plugin_guard_linux.cxx` for x86-64 Linux with glibc. Elsewhere
-//! a plugin is called directly.
+//! a plugin is called directly. On macOS `native/plugin_crash_macos.c`
+//! names the plugin a crash came from, and catches nothing.
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(codepp_plugin_guard)");
     println!("cargo:rerun-if-changed=native/plugin_guard.c");
     println!("cargo:rerun-if-changed=native/plugin_guard_linux.cxx");
+    println!("cargo:rerun-if-changed=native/plugin_crash_macos.c");
     println!("cargo:rerun-if-env-changed=CODEPP_SKIP_NATIVE_BUILD");
     println!("cargo:rerun-if-env-changed=CI");
 
@@ -17,12 +19,15 @@ fn main() {
         var("CARGO_CFG_TARGET_ARCH"),
         var("CARGO_CFG_TARGET_ENV"),
     );
-    let linux = match (target.0.as_str(), target.1.as_str(), target.2.as_str()) {
-        ("windows", "x86_64", "msvc") => false,
-        ("linux", "x86_64", "gnu") => true,
+    let (source, catches) = match (target.0.as_str(), target.1.as_str(), target.2.as_str()) {
+        ("windows", "x86_64", "msvc") => ("native/plugin_guard.c", true),
+        ("linux", "x86_64", "gnu") => ("native/plugin_guard_linux.cxx", true),
+        ("macos", _, _) => ("native/plugin_crash_macos.c", false),
         _ => return,
     };
-    println!("cargo:rustc-cfg=codepp_plugin_guard");
+    if catches {
+        println!("cargo:rustc-cfg=codepp_plugin_guard");
+    }
 
     // A type check from another host, as `codepp-scintilla-sys` allows it
     // (DEVELOPMENT.md §5): the guard's Rust side is still checked, and
@@ -39,15 +44,11 @@ fn main() {
         return;
     }
     let mut build = cc::Build::new();
-    if linux {
-        build
-            .cpp(true)
-            .std("c++20")
-            .file("native/plugin_guard_linux.cxx");
-    } else {
-        build.file("native/plugin_guard.c");
+    if source == "native/plugin_guard_linux.cxx" {
+        build.cpp(true).std("c++20");
     }
     build
+        .file(source)
         .warnings(true)
         .warnings_into_errors(true)
         .compile("codepp_plugin_guard");

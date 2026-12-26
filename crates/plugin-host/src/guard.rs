@@ -36,9 +36,9 @@
 //! them, the calls are made directly and nothing is caught.
 //!
 //! A crash is logged, then handed to the reporter a backend installed
-//! ([`set_crash_reporter`]), which tells the user. On Linux a crash that
-//! does end the process can leave the plugin's name for the next start
-//! (`set_crash_marker`).
+//! ([`set_crash_reporter`]), which tells the user. On Linux and macOS a
+//! crash that does end the process can leave the plugin's name for the
+//! next start (`set_crash_marker`).
 
 use std::cell::{Cell, RefCell};
 
@@ -303,17 +303,31 @@ fn report(crash: &PluginCrash) {
 
 /// Have a crash that ends the process write which plugin it came from
 /// to `marker`: the name of the plugin's folder in `plugins_dir`, one
-/// line, no newline. Covers a crash no guard is around, in a GTK handler
-/// of the plugin's own say, and `abort()`. Nothing is written while
-/// Code++ runs. Called once, on the UI thread, before a plugin loads.
+/// line, no newline. Covers a crash no guard is around, in a handler of
+/// the plugin's own say, and `abort()`. Nothing is written while Code++
+/// runs. Called once, on the UI thread, before a plugin loads.
 ///
-/// Does nothing where the guard is not built, or for a path that cannot
-/// be kept (one holding a NUL, or of 4096 bytes and more).
-#[cfg(target_os = "linux")]
+/// On macOS, where no crash is caught, this is all there is
+/// (`native/plugin_crash_macos.c`).
+///
+/// Does nothing where neither is built, or for a path that cannot be
+/// kept (one holding a NUL, or of 4096 bytes and more).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn set_crash_marker(marker: &std::path::Path, plugins_dir: &std::path::Path) {
-    #[cfg(codepp_plugin_guard)]
+    #[cfg(any(codepp_plugin_guard, target_os = "macos"))]
     {
         use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn codepp_guard_set_marker(
+                marker: *const core::ffi::c_char,
+                plugins_dir: *const core::ffi::c_char,
+            );
+        }
+        // dyld names a library by its path with every link resolved.
+        #[cfg(target_os = "macos")]
+        let resolved = plugins_dir.canonicalize();
+        #[cfg(target_os = "macos")]
+        let plugins_dir = resolved.as_deref().unwrap_or(plugins_dir);
         let c_string = |bytes: &[u8]| std::ffi::CString::new(bytes).ok();
         let mut dir = plugins_dir.as_os_str().as_bytes().to_vec();
         if dir.last() != Some(&b'/') {
@@ -325,9 +339,9 @@ pub fn set_crash_marker(marker: &std::path::Path, plugins_dir: &std::path::Path)
             return;
         };
         // SAFETY: two NUL-terminated strings, copied by the call.
-        unsafe { native::codepp_guard_set_marker(marker.as_ptr(), dir.as_ptr()) };
+        unsafe { codepp_guard_set_marker(marker.as_ptr(), dir.as_ptr()) };
     }
-    #[cfg(not(codepp_plugin_guard))]
+    #[cfg(not(any(codepp_plugin_guard, target_os = "macos")))]
     let _ = (marker, plugins_dir);
 }
 
@@ -402,14 +416,6 @@ mod native {
                 what,
             }
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    unsafe extern "C" {
-        pub(super) fn codepp_guard_set_marker(
-            marker: *const core::ffi::c_char,
-            plugins_dir: *const core::ffi::c_char,
-        );
     }
 
     unsafe extern "C" {
@@ -1658,6 +1664,212 @@ const void *bad_name() { return reinterpret_cast<const void *>(0x10); }
         let (signal, marker) = run_child("recurse");
         assert!(matches!(signal, Some(SIGABRT | SIGSEGV)), "{signal:?}");
         assert_eq!(marker, probe());
+    }
+}
+
+/// Each crash in a child process of this test's own: it ends by the
+/// signal it would have ended by anyway, and names the plugin.
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::*;
+
+    const FIXTURE: &str = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <stdexcept>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int *volatile null_int = nullptr;
+char *volatile null_text = nullptr;
+volatile size_t sink;
+static void *on_a_thread(void *) { *null_int = 1; return nullptr; }
+static int crash_in_callback(const void *, const void *) { *null_int = 1; return 0; }
+struct AtLoad { AtLoad() { if (getenv("CODEPP_CRASH_AT_LOAD")) *null_int = 1; } } at_load;
+extern "C" {
+void write_null() { *null_int = 1; }
+void read_null_text() { sink = strlen(null_text); }
+void call_null() { void (*volatile f)() = nullptr; f(); sink = 1; }
+void trap() { __builtin_trap(); }
+void abort_it() { abort(); }
+/* Signals that returning from the handler does not repeat. */
+void crash_once() {
+#if defined(__arm64__)
+    raise(SIGFPE);
+#else
+    __builtin_debugtrap();
+#endif
+    sink = 1;
+}
+void throw_it() { throw std::runtime_error("widget broke"); }
+void crash_through_library() { int v[2] = {1, 0}; qsort(v, 2, sizeof *v, crash_in_callback); sink = v[0]; }
+void crash_on_a_thread() { pthread_t t; pthread_create(&t, nullptr, on_a_thread, nullptr); pthread_join(t, nullptr); }
+void recurse() { volatile char pad[64]; pad[0] = 1; recurse(); sink = pad[0]; }
+/* A frame pointer to nowhere: the walk must stop, not crash. */
+void smash() {
+#if defined(__arm64__)
+    asm volatile("mov x29, #0x10\n mov x30, #0x20\n mov x0, #0x30\n br x0");
+#else
+    asm volatile("pushq $0x10; popq %rbp; pushq $0x20; ret");
+#endif
+}
+/* A child that crashes blames nobody; then this process ends in peace. */
+void crash_a_child() {
+    pid_t pid = fork();
+    if (pid == 0) *null_int = 1;
+    int status = 0;
+    waitpid(pid, &status, 0);
+    _exit(WIFSIGNALED(status) ? 7 : 8);
+}
+/* Handed the host's own function to call back. */
+void call_back(void (*f)()) { f(); sink = 1; }
+}
+"#;
+
+    unsafe extern "C" {
+        fn dlopen(path: *const core::ffi::c_char, flags: i32) -> *mut core::ffi::c_void;
+        fn dlsym(
+            handle: *mut core::ffi::c_void,
+            name: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    /// A function of this program's for the plugin to call back.
+    extern "C" fn host_crash() {
+        // SAFETY: not sound: the crash is what the test is for.
+        unsafe { std::ptr::null_mut::<i32>().write_volatile(1) };
+    }
+
+    /// Load the fixture in `root` and crash in it as `scenario` says.
+    fn child(scenario: &str, root: &Path) {
+        set_crash_marker(&root.join("marker"), &root.join("plugins"));
+        println!("CODEPP_MARKER_CHILD is ready");
+        if scenario == "no_plugin" {
+            host_crash();
+        }
+        let c_string = |text: &str| std::ffi::CString::new(text).expect("no NUL");
+        let lib = root.join("plugins/Probe/libProbe.dylib");
+        let (symbol, by_host) = match scenario {
+            "host" => ("call_back", true),
+            other => (other, false),
+        };
+        // SAFETY: a library this test built; 2 is `RTLD_NOW`.
+        let handle = unsafe { dlopen(c_string(lib.to_str().expect("UTF-8")).as_ptr(), 2) };
+        assert!(!handle.is_null(), "the fixture did not load");
+        // SAFETY: a live handle and a NUL-terminated name.
+        let f = unsafe { dlsym(handle, c_string(symbol).as_ptr()) };
+        assert!(!f.is_null(), "the fixture has no {symbol}");
+        if by_host {
+            // SAFETY: `call_back`'s signature.
+            let f: unsafe extern "C" fn(extern "C" fn()) = unsafe { std::mem::transmute(f) };
+            // SAFETY: as above; the crash is what the test is for.
+            unsafe { f(host_crash) };
+        } else {
+            // SAFETY: each other one is a `void f()`.
+            let f: PluginCmd = unsafe { std::mem::transmute(f) };
+            // SAFETY: as above.
+            unsafe { run_command(1, f) };
+        }
+        std::process::exit(3);
+    }
+
+    const CHILD_TEST: &str =
+        "guard::macos_tests::a_crash_ends_the_process_as_before_and_names_the_plugin";
+
+    #[test]
+    fn a_crash_ends_the_process_as_before_and_names_the_plugin() {
+        if let Some(scenario) = std::env::var_os("CODEPP_MARKER_CHILD") {
+            let root = std::env::var_os("CODEPP_MARKER_ROOT").expect("a folder");
+            return child(&scenario.to_string_lossy(), Path::new(&root));
+        }
+        // Under /var/folders, which is a link: the paths dyld gives are
+        // not the ones asked for.
+        let tmp = tempfile::tempdir().expect("a folder");
+        let folder = tmp.path().join("plugins/Probe");
+        std::fs::create_dir_all(&folder).expect("the plugin's folder");
+        let src = tmp.path().join("probe.cxx");
+        std::fs::write(&src, FIXTURE).expect("the source");
+        let built = Command::new("c++")
+            .args(["-std=c++17", "-dynamiclib", "-O1", "-arch"])
+            .arg(if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x86_64"
+            })
+            .arg("-o")
+            .args([&folder.join("libProbe.dylib"), &src])
+            .status()
+            .expect("a C++ compiler, `c++`, on PATH");
+        assert!(built.success(), "the fixture did not compile");
+
+        let marker = tmp.path().join("marker");
+        let run = |scenario: &str, at_load: bool| {
+            let _ = std::fs::remove_file(&marker);
+            let mut command = Command::new(std::env::current_exe().expect("the test program"));
+            command
+                .args(["--exact", CHILD_TEST, "--test-threads=1", "--nocapture"])
+                .env("CODEPP_MARKER_CHILD", scenario)
+                .env("CODEPP_MARKER_ROOT", tmp.path());
+            if at_load {
+                command.env("CODEPP_CRASH_AT_LOAD", "1");
+            }
+            let output = command.output().expect("the child test process");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("CODEPP_MARKER_CHILD is ready"),
+                "{scenario}: {output:?}"
+            );
+            (output.status, std::fs::read_to_string(&marker).ok())
+        };
+
+        let (abrt, bus, segv) = (6, 10, 11);
+        let (trap, once) = if cfg!(target_arch = "aarch64") {
+            (5, 8)
+        } else {
+            (4, 5)
+        };
+        for (scenario, signals) in [
+            ("write_null", vec![segv]),
+            ("read_null_text", vec![segv]),
+            ("call_null", vec![segv]),
+            ("trap", vec![trap]),
+            ("abort_it", vec![abrt]),
+            ("crash_once", vec![once]),
+            ("crash_through_library", vec![segv]),
+            ("crash_on_a_thread", vec![segv]),
+            ("host", vec![segv]),
+            // Rust's runtime reports a stack overflow and aborts.
+            ("recurse", vec![abrt, bus, segv]),
+        ] {
+            let (status, named) = run(scenario, false);
+            let signal = status.signal().unwrap_or_default();
+            assert!(signals.contains(&signal), "{scenario}: {status:?}");
+            assert_eq!(named.as_deref(), Some("Probe"), "{scenario}");
+        }
+        let (status, named) = run("write_null", true);
+        assert_eq!(
+            (status.signal(), named.as_deref()),
+            (Some(segv), Some("Probe")),
+            "at load"
+        );
+
+        // An uncaught exception names its plugin only where a panic aborts,
+        // as in a release build. Here Rust unwinds the plugin's frames
+        // before it aborts.
+        let (status, _) = run("throw_it", false);
+        assert_eq!(status.signal(), Some(abrt), "throw_it");
+
+        for scenario in ["no_plugin", "smash"] {
+            let (status, named) = run(scenario, false);
+            assert!(status.signal().is_some(), "{scenario}: {status:?}");
+            assert_eq!(named, None, "{scenario}");
+        }
+        let (status, named) = run("crash_a_child", false);
+        assert_eq!((status.code(), named), (Some(7), None), "a forked child");
     }
 }
 

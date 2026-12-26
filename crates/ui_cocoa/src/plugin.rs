@@ -3438,6 +3438,15 @@ fn load_lexer_plugins() {
 
 /// Lazy-load every pending plugin. See [`load_plugins_where`].
 fn load_pending_plugins() {
+    if crate::DrainFreeze::active() {
+        // The menu bar answers under a modal alert, which may be asking
+        // whether to load a plugin at all (`crate::plugin_crash`).
+        return;
+    }
+    if with_state(|st| st.shell.has_plugin_load_to_start()).unwrap_or(false) {
+        // A plugin's first code runs now; see `on_plugin_command`.
+        crate::save_session_now();
+    }
     load_plugins_where(LoadScope::All);
 }
 
@@ -4107,6 +4116,12 @@ pub(crate) fn on_plugin_command(cmd_id: i32) {
         tell_of_allocated_command(cmd_id);
         return;
     };
+    if codepp_plugin_host::calling_plugin().is_none() && !crate::DrainFreeze::active() {
+        // The user's command, not one a plugin asked for in a row nor a
+        // restored panel's: a crash in it, which ends the process, costs
+        // nothing typed before.
+        crate::save_session_now();
+    }
     // SAFETY: `cmd` is a plugin `FuncItem.p_func`, invoked on the UI
     // thread with no arguments, per the N++ ABI, and marked as its own
     // plugin while it runs (`codepp_plugin_host::caller`).

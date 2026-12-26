@@ -56,6 +56,7 @@ mod menu;
 mod panes;
 mod platform;
 mod plugin;
+mod plugin_crash;
 mod preferences;
 mod print;
 mod scheme;
@@ -8504,6 +8505,52 @@ let msg = \"found scintilla_cocoa_new() calls\";
             1,
             "a second caller of the shell's setter must deliver what it queues too; \
              route it through `apply_language`"
+        );
+    }
+
+    /// A plugin's crash ends the process here, so the session is saved
+    /// right before plugin code runs for the user, and the plugin that
+    /// ended the last Code++ is asked about before any is loaded.
+    #[test]
+    fn a_plugins_crash_costs_little_and_is_asked_about_first() {
+        let src = plugin_src();
+        for (function, gate, runs) in [
+            (
+                "on_plugin_command",
+                "if codepp_plugin_host::calling_plugin().is_none() && !crate::DrainFreeze::active() {",
+                "cmd.run()",
+            ),
+            (
+                "load_pending_plugins",
+                "if with_state(|st| st.shell.has_plugin_load_to_start()).unwrap_or(false) {",
+                "load_plugins_where(",
+            ),
+        ] {
+            let body = code_only(&fn_body(&src, function));
+            assert!(
+                block_after(&body, gate).contains("crate::save_session_now();"),
+                "{function} no longer saves the session"
+            );
+            assert!(
+                body.find(gate) < body.find(runs),
+                "{function} saves too late"
+            );
+        }
+        let loads = code_only(&fn_body(&src, "load_pending_plugins"));
+        assert!(block_after(&loads, "if crate::DrainFreeze::active() {").contains("return;"));
+        let install = code_only(&fn_body(include_str!("plugin_crash.rs"), "install"));
+        let taken = install.find("take_crashed_plugin(&marker)");
+        assert!(taken.is_some() && taken < install.find("set_crash_marker(&marker, &plugins);"));
+        let launched = code_only(&fn_body(
+            include_str!("delegate.rs"),
+            "did_finish_launching",
+        ));
+        let asked = launched.find("crate::plugin_crash::install,");
+        assert!(asked.is_some() && asked < launched.find("crate::plugin::restore_panel_plugins,"));
+        let asks = code_only(&fn_body(include_str!("plugin_crash.rs"), "asks_to_disable"));
+        assert!(asks.contains("alert.window().setInitialFirstResponder(Some(&keep));"));
+        assert!(
+            asks.find("let keep = alert.addButtonWithTitle(") < asks.rfind("addButtonWithTitle(")
         );
     }
 

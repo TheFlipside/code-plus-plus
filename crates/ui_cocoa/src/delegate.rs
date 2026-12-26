@@ -85,6 +85,12 @@ define_class!(
             crate::at_callback_boundary("applicationDidFinishLaunching:", (), || {
                 crate::activate_main_window();
             });
+            // Before anything loads a plugin.
+            crate::at_callback_boundary(
+                "applicationDidFinishLaunching:plugin_crash",
+                (),
+                crate::plugin_crash::install,
+            );
             crate::at_callback_boundary(
                 "applicationDidFinishLaunching:restore",
                 (),

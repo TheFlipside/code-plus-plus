@@ -53,12 +53,8 @@ pub(crate) fn install() {
         let answer = crate::message_dialog(
             gtk::MessageType::Warning,
             gtk::ButtonsType::YesNo,
-            "A plugin crashed",
-            &format!(
-                "Code++ was ended by a crash while the plugin {} was running.\n\n\
-                 Disable this plugin? It can be enabled again in Plugins → Plugin Manager.",
-                codepp_shell::sanitize_str_for_display(&plugin.filename)
-            ),
+            codepp_shell::PLUGIN_CRASHED_TITLE,
+            &codepp_shell::plugin_crashed_text(&plugin.filename),
         );
         if answer == gtk::ResponseType::Yes {
             with_state(|st| st.shell.set_plugin_disabled(plugin.index, true));
@@ -164,7 +160,7 @@ mod tests {
         for (function, gate, runs) in [
             (
                 "on_plugin_command",
-                "if codepp_plugin_host::calling_plugin().is_none() {",
+                "if codepp_plugin_host::calling_plugin().is_none() && !crate::DrainFreeze::active() {",
                 "cmd.run()",
             ),
             (
