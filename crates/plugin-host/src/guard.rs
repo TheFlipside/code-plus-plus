@@ -38,7 +38,7 @@
 //! A crash is logged, then handed to the reporter a backend installed
 //! ([`set_crash_reporter`]), which tells the user. On Linux a crash that
 //! does end the process can leave the plugin's name for the next start
-//! ([`set_crash_marker`]).
+//! (`set_crash_marker`).
 
 use std::cell::{Cell, RefCell};
 
