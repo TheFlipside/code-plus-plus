@@ -67,7 +67,20 @@ jobs:
       # compiles to an empty rlib and its 130 tests do not exist. This
       # is the first time they run anywhere.
       - name: cargo test
+        if: matrix.runner != 'macos'
         run: cargo test --workspace --all-targets
+
+      # The shell's tests write the account's configuration folder
+      # (DESIGN.md §7.4). Only HOME moves it on macOS; cargo and rustup
+      # keep their real folders.
+      - name: cargo test (macOS)
+        if: matrix.runner == 'macos'
+        run: |
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME="$scratch" cargo test --workspace --all-targets
 
   # rustfmt is deterministic across platforms — running it on more
   # than one runner is wasted CI time. Linux is fine.

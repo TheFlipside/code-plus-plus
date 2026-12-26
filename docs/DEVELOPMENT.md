@@ -423,7 +423,8 @@ XDG_CONFIG_HOME="$(mktemp -d)" cargo test --workspace    # Linux
 
 On Windows set `APPDATA` instead. On macOS only `HOME` moves it; keep
 `CARGO_HOME` and `RUSTUP_HOME` pointing at the real ones when you override
-it, or rustup installs a fresh toolchain into the scratch home.
+it, or rustup installs a fresh toolchain into the scratch home. The macOS CI
+step does that (`.forgejo/workflows/ci.yml`).
 
 ### Check a Notepad++ plugin against Code++ (Windows)
 
