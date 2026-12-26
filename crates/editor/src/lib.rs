@@ -154,10 +154,16 @@ pub const CHANGE_HISTORY_MARKERS: [(u32, u32); 4] = [
 /// puts back: where the view stood, and which folds were contracted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedView {
-    /// The selection and the scroll.
+    /// The main selection and the scroll.
     pub position: ViewPosition,
     /// The contracted fold headers, as document lines.
     pub folds: Vec<u64>,
+    /// The whole selection, each range, a rectangle and virtual space, as
+    /// Scintilla writes it, NUL-terminated.
+    selection: Vec<u8>,
+    /// Where the document stood in its undo history. An edit moves it, and
+    /// `selection` is then about another text.
+    undo_step: sptr_t,
 }
 
 /// How many paints a top line waits for the view to wrap enough of the
@@ -1428,14 +1434,43 @@ impl EditorHandle {
         SavedView {
             position: self.view_position(),
             folds: self.contracted_folds(),
+            selection: self.whole_selection(),
+            undo_step: self.undo_step(),
         }
     }
 
+    /// [`SavedView`]'s `selection`, as it is now.
+    fn whole_selection(&self) -> Vec<u8> {
+        use codepp_scintilla_sys::SCI_GETSELECTIONSERIALIZED;
+        let len = self.send(SCI_GETSELECTIONSERIALIZED, 0, 0).max(0) as usize;
+        // One more, zeroed: the NUL Scintilla does not write.
+        let mut text = vec![0u8; len + 1];
+        self.send(SCI_GETSELECTIONSERIALIZED, 0, text.as_mut_ptr() as sptr_t);
+        text
+    }
+
     /// Put back what [`Self::save_view`] read, once the view shows the same
-    /// document again: the folds, then the position.
+    /// document again: the folds, then the position, then the selection
+    /// where it is more than the position holds. Without that last step a
+    /// save in the background turned a rectangle into the one range from
+    /// its anchor to its caret, unselected text included. Not where the
+    /// document was edited meanwhile: Scintilla takes the selection as it
+    /// is, and an end could come to lie inside a character.
     pub fn restore_view(&self, saved: &SavedView) {
         self.apply_folds(&saved.folds);
         self.set_view_position(saved.position);
+        if !saved.selection.is_empty()
+            // Without a history an edit moves no step.
+            && self.send(codepp_scintilla_sys::SCI_GETUNDOCOLLECTION, 0, 0) != 0
+            && self.undo_step() == saved.undo_step
+            && self.whole_selection() != saved.selection
+        {
+            self.send(
+                codepp_scintilla_sys::SCI_SETSELECTIONSERIALIZED,
+                0,
+                saved.selection.as_ptr() as sptr_t,
+            );
+        }
     }
 
     /// `pos` moved back to the nearest character boundary in the document
@@ -1634,13 +1669,17 @@ impl EditorHandle {
         self.send(sys::SCI_SETUNDOSELECTIONHISTORY, kept.cast_unsigned(), 0);
     }
 
+    /// How many edits the document's undo history has done.
+    fn undo_step(&self) -> sptr_t {
+        self.send(codepp_scintilla_sys::SCI_GETUNDOCURRENT, 0, 0)
+    }
+
     /// Run `edit` on a document the host shows only for that, and
     /// [`Self::forget_kept_selections`] if it changed the text.
     pub fn edit_unseen<R>(&self, edit: impl FnOnce() -> R) -> R {
-        let step = || self.send(codepp_scintilla_sys::SCI_GETUNDOCURRENT, 0, 0);
-        let before = step();
+        let before = self.undo_step();
         let out = edit();
-        if step() != before {
+        if self.undo_step() != before {
             self.forget_kept_selections();
         }
         out

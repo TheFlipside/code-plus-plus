@@ -95,6 +95,8 @@ pub use host::{
     PLUGIN_CMD_ID_BASE, PLUGIN_CMD_ID_LIMIT,
 };
 
+#[cfg(target_os = "linux")]
+pub use guard::set_crash_marker;
 pub use guard::{set_crash_reporter, PluginCrash, PluginEntry};
 pub use menu_checks::PluginMenuChecks;
 

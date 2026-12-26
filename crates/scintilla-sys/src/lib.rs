@@ -1060,6 +1060,15 @@ pub const SCI_GETUNDOSELECTIONHISTORY: u32 = 2783;
 /// The number of undo steps' actions in effect: up with an edit and a
 /// redo, down with an undo.
 pub const SCI_GETUNDOCURRENT: u32 = 2798;
+/// Whether edits of the document go into its undo history.
+pub const SCI_GETUNDOCOLLECTION: u32 = 2019;
+pub const SCI_SETUNDOCOLLECTION: u32 = 2012;
+/// Put back a selection as [`SCI_GETSELECTIONSERIALIZED`] gave it: every
+/// range, a rectangle and virtual space. `lParam` is NUL-terminated.
+pub const SCI_SETSELECTIONSERIALIZED: u32 = 2784;
+/// The whole selection as text, for this process only. Answers the
+/// length; writes no NUL.
+pub const SCI_GETSELECTIONSERIALIZED: u32 = 2785;
 /// Put the selection back. See [`SCI_SETUNDOSELECTIONHISTORY`].
 pub const SC_UNDO_SELECTION_HISTORY_ENABLED: usize = 1;
 /// Put the scroll back too. See [`SCI_SETUNDOSELECTIONHISTORY`].
@@ -10708,6 +10717,16 @@ mod tests {
         for (name, value) in [
             ("SCI_SETSELECTION", i64::from(SCI_SETSELECTION)),
             ("SCI_ADDSELECTION", i64::from(SCI_ADDSELECTION)),
+            ("SCI_GETUNDOCOLLECTION", i64::from(SCI_GETUNDOCOLLECTION)),
+            ("SCI_SETUNDOCOLLECTION", i64::from(SCI_SETUNDOCOLLECTION)),
+            (
+                "SCI_SETSELECTIONSERIALIZED",
+                i64::from(SCI_SETSELECTIONSERIALIZED),
+            ),
+            (
+                "SCI_GETSELECTIONSERIALIZED",
+                i64::from(SCI_GETSELECTIONSERIALIZED),
+            ),
             (
                 "SCI_SETRECTANGULARSELECTIONCARET",
                 i64::from(SCI_SETRECTANGULARSELECTIONCARET),

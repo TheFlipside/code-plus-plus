@@ -48,6 +48,7 @@ mod menu;
 mod panes;
 mod platform;
 mod plugin;
+mod plugin_crash;
 mod preferences;
 mod print;
 mod scheme;
@@ -380,6 +381,9 @@ pub fn run(mut initial_path: Option<PathBuf>, perf: Perf) -> Result<(), GtkUiErr
     // deferred to the first Plugins-menu open — DESIGN.md §6.4). The app
     // has already staged the bundled plugins into this directory.
     plugin::discover();
+    // Before anything loads a plugin, ask about the one that ended the
+    // last Code++, if one did, and have the guard report to the user.
+    plugin_crash::install();
     // Register cached plugin shortcuts (shortcuts.xml) on a dedicated
     // accel group now that discovery has run, so a plugin hotkey can
     // fire — and trigger that plugin's first load — before any menu
@@ -2530,6 +2534,17 @@ pub(crate) fn present_deferred_dialogs() {
         return;
     }
     DIALOG_QUEUE.with(|q| q.borrow_mut().extend(dialogs));
+    pump_dialogs();
+}
+
+/// Queue an error box behind whatever dialogs are waiting, and present
+/// them ([`pump_dialogs`]).
+pub(crate) fn show_error_box(title: &str, message: String) {
+    let dialog = PendingDialog::Error {
+        title: title.to_string(),
+        message,
+    };
+    DIALOG_QUEUE.with(|q| q.borrow_mut().push_back(dialog));
     pump_dialogs();
 }
 

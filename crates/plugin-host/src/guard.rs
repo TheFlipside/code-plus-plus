@@ -9,7 +9,11 @@
 //! still end it. Code++ catches the same, on 64-bit Windows, through the
 //! C functions in `native/plugin_guard.c`, which Rust cannot do itself: a
 //! hardware exception is no panic, and an exception that unwinds into a
-//! Rust frame aborts the process.
+//! Rust frame aborts the process. On x86-64 Linux with glibc the functions
+//! of the same names in `native/plugin_guard_linux.cxx` do it for signals
+//! and C++ exceptions, by a stricter rule, given there: GTK runs in this
+//! process, so a crash that would skip a frame of GTK's, or of any library
+//! but the plugin's own, ends the process too.
 //!
 //! One difference: an exception is caught only while every frame it
 //! would unwind is outside Code++'s own image. A plugin that crashes
@@ -27,12 +31,14 @@
 //! [`crate::PluginMessageProc::send`], the notification deliveries and the
 //! load steps. The name `getName` returns is read through it too, so a
 //! pointer that cannot be read fails the load rather than the host. The
-//! one call left out is the SDK's `codepp_plugin_set_dispatch`, made only
-//! off Windows, where nothing is caught. On other targets the calls are
-//! made directly, as before.
+//! one call left out is the SDK's `codepp_plugin_set_dispatch`, which is
+//! the SDK's own code and stores a pointer. On other targets, macOS among
+//! them, the calls are made directly and nothing is caught.
 //!
 //! A crash is logged, then handed to the reporter a backend installed
-//! ([`set_crash_reporter`]), which tells the user.
+//! ([`set_crash_reporter`]), which tells the user. On Linux a crash that
+//! does end the process can leave the plugin's name for the next start
+//! ([`set_crash_marker`]).
 
 use std::cell::{Cell, RefCell};
 
@@ -111,7 +117,8 @@ pub struct PluginCrash {
     pub plugin: String,
     /// Where in the plugin.
     pub entry: PluginEntry,
-    /// The exception's code: `0xC0000005` for an access violation.
+    /// The exception's code: `0xC0000005` for an access violation. On
+    /// Linux, the code Windows gives the same crash.
     pub code: u32,
     /// The address of the instruction that raised it.
     pub address: usize,
@@ -294,11 +301,61 @@ fn report(crash: &PluginCrash) {
     }
 }
 
+/// Have a crash that ends the process write which plugin it came from
+/// to `marker`: the name of the plugin's folder in `plugins_dir`, one
+/// line, no newline. Covers a crash no guard is around, in a GTK handler
+/// of the plugin's own say, and `abort()`. Nothing is written while
+/// Code++ runs. Called once, on the UI thread, before a plugin loads.
+///
+/// Does nothing where the guard is not built, or for a path that cannot
+/// be kept (one holding a NUL, or of 4096 bytes and more).
+#[cfg(target_os = "linux")]
+pub fn set_crash_marker(marker: &std::path::Path, plugins_dir: &std::path::Path) {
+    #[cfg(codepp_plugin_guard)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_string = |bytes: &[u8]| std::ffi::CString::new(bytes).ok();
+        let mut dir = plugins_dir.as_os_str().as_bytes().to_vec();
+        if dir.last() != Some(&b'/') {
+            dir.push(b'/');
+        }
+        let (Some(marker), Some(dir)) = (c_string(marker.as_os_str().as_bytes()), c_string(&dir))
+        else {
+            tracing::warn!("a path holds a NUL; fatal plugin crashes are not recorded");
+            return;
+        };
+        // SAFETY: two NUL-terminated strings, copied by the call.
+        unsafe { native::codepp_guard_set_marker(marker.as_ptr(), dir.as_ptr()) };
+    }
+    #[cfg(not(codepp_plugin_guard))]
+    let _ = (marker, plugins_dir);
+}
+
 #[cfg(codepp_plugin_guard)]
 mod native {
     use super::{PluginCrash, PluginEntry};
 
-    /// `CodeppPluginFault` in `native/plugin_guard.c`.
+    /// A unit of the module path the native side fills in, and how many.
+    #[cfg(windows)]
+    type PathUnit = u16;
+    #[cfg(windows)]
+    const PATH_UNITS: usize = 260;
+    #[cfg(not(windows))]
+    type PathUnit = u8;
+    #[cfg(not(windows))]
+    const PATH_UNITS: usize = 256;
+
+    #[cfg(windows)]
+    fn path_text(units: &[PathUnit]) -> String {
+        String::from_utf16_lossy(units)
+    }
+    #[cfg(not(windows))]
+    fn path_text(units: &[PathUnit]) -> String {
+        String::from_utf8_lossy(units).into_owned()
+    }
+
+    /// `CodeppPluginFault` in `native/plugin_guard.c`, and `Fault` in
+    /// `native/plugin_guard_linux.cxx`.
     #[repr(C)]
     pub(super) struct Fault {
         code: u32,
@@ -306,7 +363,7 @@ mod native {
         address: usize,
         parameters: [usize; 2],
         what: [u8; 256],
-        module: [u16; 260],
+        module: [PathUnit; PATH_UNITS],
         module_base: usize,
     }
 
@@ -318,7 +375,7 @@ mod native {
                 address: 0,
                 parameters: [0; 2],
                 what: [0; 256],
-                module: [0; 260],
+                module: [0; PATH_UNITS],
                 module_base: 0,
             }
         }
@@ -329,7 +386,7 @@ mod native {
                 .then(|| String::from_utf8_lossy(&self.what[..what_len]).into_owned());
             let module_len = self.module.iter().position(|&u| u == 0).unwrap_or(0);
             let location = (module_len > 0 && self.module_base != 0).then(|| {
-                let path = String::from_utf16_lossy(&self.module[..module_len]);
+                let path = path_text(&self.module[..module_len]);
                 let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
                 (name, self.address.wrapping_sub(self.module_base))
             });
@@ -345,6 +402,14 @@ mod native {
                 what,
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" {
+        pub(super) fn codepp_guard_set_marker(
+            marker: *const core::ffi::c_char,
+            plugins_dir: *const core::ffi::c_char,
+        );
     }
 
     unsafe extern "C" {
@@ -838,7 +903,7 @@ mod tests {
 
 /// Real crashes, in foreign code: functions of Windows' own `ntdll`,
 /// which is outside this test program's image, as a plugin is.
-#[cfg(all(test, codepp_plugin_guard))]
+#[cfg(all(test, windows, codepp_plugin_guard))]
 mod native_tests {
     use super::*;
 
@@ -1290,6 +1355,309 @@ mod native_tests {
             "breakpoint",
         );
         assert_eq!(ended, Some(0x8000_0003));
+    }
+}
+
+/// Real crashes, in a plugin built by the C++ compiler at test time,
+/// which building this crate needs already.
+#[cfg(all(test, target_os = "linux", codepp_plugin_guard))]
+mod linux_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+
+    const FIXTURE: &str = r#"
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int *volatile null_int = nullptr;
+char *volatile null_text = nullptr;
+volatile int zero = 0;
+void *volatile bad_block = reinterpret_cast<void *>(0x10);
+volatile size_t sink;
+extern "C" {
+void write_null() { *null_int = 1; }
+void read_null_text() { sink = strlen(null_text); }
+/* As a library built with _FORTIFY_SOURCE calls strcpy: two frames of
+ * libc's. */
+extern "C" char *__strcpy_chk(char *, const char *, size_t);
+char room[8];
+void copy_null_text() { __strcpy_chk(room, null_text, sizeof room); sink = 1; }
+void divide() { int n = 1, r; asm volatile("cltd; idivl %2" : "=a"(r) : "a"(n), "r"(int(zero)) : "edx"); sink = r; }
+void call_null() { void (*volatile f)() = nullptr; f(); sink = 1; }
+void throw_it() { throw std::runtime_error("widget broke"); }
+void throw_int() { throw 42; }
+void throw_in_catch() { try { throw 1; } catch (...) { throw std::runtime_error("second"); } }
+void crash_in_catch() { try { throw 1; } catch (...) { *null_int = 1; } }
+void free_bad() { free(bad_block); sink = 1; }
+void abort_it() { abort(); }
+/* libc's too, in a function that can hold a lock. */
+FILE *volatile bad_file = reinterpret_cast<FILE *>(0x10);
+void print_bad() { fputs("x", bad_file); sink = 1; }
+/* As a signal from outside that comes while the plugin runs: `kill`
+ * itself could reach another thread. */
+void sent() {
+    siginfo_t info = {};
+    info.si_signo = SIGSEGV;
+    info.si_code = SI_USER;
+    syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), SIGSEGV, &info);
+    sink = 1;
+}
+/* Return into nowhere, with nonsense where the caller's frame was. */
+void smash() { asm volatile("pushq $0x10; pushq $0x20; ret"); }
+/* A child that crashes must end, not come back as a second host. */
+void crash_a_child() {
+    pid_t pid = fork();
+    if (pid == 0) *null_int = 1;
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) throw std::runtime_error("the child came back");
+}
+static int crash_in_callback(const void *, const void *) { *null_int = 1; return 0; }
+static int throw_in_callback(const void *, const void *) { throw 1; }
+/* A frame of another library's, libc's qsort, between crash and guard. */
+void crash_through_library() { int v[2] = {1, 0}; qsort(v, 2, sizeof *v, crash_in_callback); sink = v[0]; }
+void throw_through_library() { int v[2] = {1, 0}; qsort(v, 2, sizeof *v, throw_in_callback); sink = v[0]; }
+void recurse() { volatile char pad[64]; pad[0] = 1; recurse(); sink = pad[0]; }
+void fine() { sink = 1; }
+/* beNotified, handed the host's own function to call back. */
+void call_back(void *f) { reinterpret_cast<void (*)()>(f)(); sink = 1; }
+const void *bad_name() { return reinterpret_cast<const void *>(0x10); }
+}
+"#;
+
+    /// The fixture staged as a plugin: `plugins/Probe/libProbe.so`.
+    struct Probe {
+        dir: PathBuf,
+        // Dropped after the last use of the path: the library itself
+        // stays mapped, as every plugin's does.
+        _tmp: tempfile::TempDir,
+        handle: *mut core::ffi::c_void,
+    }
+
+    unsafe extern "C" {
+        fn dlopen(path: *const core::ffi::c_char, flags: i32) -> *mut core::ffi::c_void;
+        fn dlsym(
+            handle: *mut core::ffi::c_void,
+            name: *const core::ffi::c_char,
+        ) -> *mut core::ffi::c_void;
+    }
+
+    impl Probe {
+        fn build() -> Self {
+            let tmp = tempfile::tempdir().expect("a folder");
+            let dir = tmp.path().join("plugins");
+            let folder = dir.join("Probe");
+            std::fs::create_dir_all(&folder).expect("the plugin's folder");
+            let (src, lib) = (tmp.path().join("probe.cxx"), folder.join("libProbe.so"));
+            std::fs::write(&src, FIXTURE).expect("the source");
+            let status = std::process::Command::new("c++")
+                .args(["-shared", "-fPIC", "-O1", "-o"])
+                .args([&lib, &src])
+                .status()
+                .expect("a C++ compiler, `c++`, on PATH");
+            assert!(status.success(), "the fixture did not compile");
+            let path = std::ffi::CString::new(lib.to_str().expect("UTF-8")).expect("no NUL");
+            // SAFETY: a library this test just built; 2 is `RTLD_NOW`.
+            let handle = unsafe { dlopen(path.as_ptr(), 2) };
+            assert!(!handle.is_null(), "the fixture did not load");
+            Self {
+                dir,
+                _tmp: tmp,
+                handle,
+            }
+        }
+
+        fn symbol(&self, name: &str) -> *mut core::ffi::c_void {
+            let c_name = std::ffi::CString::new(name).expect("no NUL");
+            // SAFETY: a live handle and a NUL-terminated name.
+            let f = unsafe { dlsym(self.handle, c_name.as_ptr()) };
+            assert!(!f.is_null(), "the fixture has no {name}");
+            f
+        }
+
+        fn run(&self, name: &str) {
+            // SAFETY: each is a `void f()` of the fixture's.
+            let f: PluginCmd = unsafe { std::mem::transmute(self.symbol(name)) };
+            // SAFETY: as above; the crash is what the test is for.
+            unsafe { run_command(1, f) };
+        }
+    }
+
+    thread_local! {
+        static REPORTS: RefCell<Vec<PluginCrash>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record(crash: &PluginCrash) {
+        REPORTS.with(|r| r.borrow_mut().push(crash.clone()));
+    }
+
+    fn only_report() -> PluginCrash {
+        let mut reports: Vec<_> = REPORTS.with(|r| r.borrow_mut().drain(..).collect());
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        reports.remove(0)
+    }
+
+    #[test]
+    fn a_crash_in_the_plugins_own_code_is_caught() {
+        set_crash_reporter(record);
+        name_plugin(1, "libProbe.so".to_string());
+        let probe = Probe::build();
+        for (function, reason) in [
+            ("write_null", "access violation writing address 0x0"),
+            ("read_null_text", "access violation reading address 0x0"),
+            ("copy_null_text", "access violation reading address 0x0"),
+            ("call_null", "access violation reading address 0x0"),
+            ("divide", "integer division by zero"),
+            ("throw_it", "C++ exception: widget broke"),
+            ("throw_int", "C++ exception"),
+            ("throw_in_catch", "C++ exception: second"),
+            ("crash_in_catch", "access violation writing address 0x0"),
+        ] {
+            // Twice: a crash leaves the guard as good as new.
+            for _ in 0..2 {
+                probe.run(function);
+                let crash = only_report();
+                assert_eq!(crash.reason(), reason, "{function}");
+                assert_eq!(crash.plugin, "libProbe.so");
+                assert_eq!(crash.entry, PluginEntry::Command);
+                if matches!(function, "write_null" | "call_null" | "divide") {
+                    let place = crash.place().expect("a place");
+                    assert!(place.starts_with("libProbe.so+0x"), "{place}");
+                }
+            }
+        }
+        probe.run("fine");
+        probe.run("crash_a_child");
+        assert!(REPORTS.with(|r| r.borrow().is_empty()));
+        // An exception left behind would be the next one's `what()`.
+        // SAFETY: no arguments; asks the C++ runtime for this thread's.
+        assert!(!unsafe { exception_in_flight() });
+    }
+
+    /// Whether the C++ runtime still holds an exception on this thread.
+    unsafe fn exception_in_flight() -> bool {
+        unsafe extern "C" {
+            fn __cxa_current_exception_type() -> *const core::ffi::c_void;
+        }
+        // SAFETY: the runtime's own query.
+        !unsafe { __cxa_current_exception_type() }.is_null()
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_read_fails_the_load() {
+        set_crash_reporter(record);
+        let probe = Probe::build();
+        let steps = LoadSteps { name: "Probe" };
+        // SAFETY: `bad_name` has `getName`'s signature.
+        let f: GetNameFn = unsafe { std::mem::transmute(probe.symbol("bad_name")) };
+        // SAFETY: as above; the reader catches the fault.
+        let name = unsafe { steps.get_name(f) };
+        assert_eq!(
+            name,
+            Err("getName returned a name that cannot be read".to_string())
+        );
+        // And the guard still catches the next crash.
+        probe.run("write_null");
+        let _ = only_report();
+    }
+
+    /// A function of this program's for the plugin to call back.
+    extern "C" fn host_crash() {
+        // SAFETY: not sound: the crash is what the test is for.
+        unsafe { std::ptr::null_mut::<i32>().write_volatile(1) };
+    }
+
+    fn child(scenario: &str) {
+        let probe = Probe::build();
+        let marker = PathBuf::from(std::env::var_os("CODEPP_GUARD_MARKER").expect("a marker"));
+        set_crash_marker(&marker, &probe.dir);
+        set_crash_reporter(record);
+        println!("CODEPP_GUARD_CHILD reached the guard");
+        match scenario {
+            "host" => {
+                // SAFETY: `call_back` takes one pointer, as `beNotified`.
+                let f: BeNotifiedFn = unsafe { std::mem::transmute(probe.symbol("call_back")) };
+                // SAFETY: `notify` reads the code of what it is handed, so
+                // the guard itself is called; the function is live.
+                let mut fault = native::Fault::new();
+                let arg = (host_crash as extern "C" fn() as *mut core::ffi::c_void).cast();
+                // SAFETY: as above; the crash is what the test is for.
+                let _ = unsafe { native::codepp_guard_notify(f, arg, &raw mut fault) };
+            }
+            "unguarded" => {
+                // As a GTK handler of the plugin's own is called: by no
+                // call of the host's into the plugin.
+                // SAFETY: a `void f()`; the crash is what the test is for.
+                let f: PluginCmd = unsafe { std::mem::transmute(probe.symbol("write_null")) };
+                // SAFETY: as above.
+                unsafe { f() };
+            }
+            function => probe.run(function),
+        }
+        // Not reached when the guard leaves the crash alone.
+        std::process::exit(3);
+    }
+
+    /// How the child running `scenario` ended, by signal, and what it
+    /// left in the marker file.
+    fn run_child(scenario: &str) -> (Option<i32>, Option<String>) {
+        use std::os::unix::process::ExitStatusExt;
+        let tmp = tempfile::tempdir().expect("a folder");
+        let marker = tmp.path().join("marker");
+        let output = std::process::Command::new(std::env::current_exe().expect("the test program"))
+            .args(["--exact", CHILD_TEST, "--test-threads=1", "--nocapture"])
+            .env("CODEPP_GUARD_CHILD", scenario)
+            .env("CODEPP_GUARD_MARKER", &marker)
+            .output()
+            .expect("the child test process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("CODEPP_GUARD_CHILD reached the guard"),
+            "{scenario}: the child never reached the guard: {output:?}"
+        );
+        (output.status.signal(), read_marker(&marker))
+    }
+
+    fn read_marker(path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    const SIGABRT: i32 = 6;
+    const SIGSEGV: i32 = 11;
+    const CHILD_TEST: &str =
+        "guard::linux_tests::a_crash_that_would_skip_other_code_ends_the_process_and_names_the_plugin";
+
+    /// Every crash the guard must leave alone still ends the process by
+    /// its own signal, and names the plugin for the next start. One sent
+    /// from outside is nobody's.
+    #[test]
+    fn a_crash_that_would_skip_other_code_ends_the_process_and_names_the_plugin() {
+        if let Some(scenario) = std::env::var_os("CODEPP_GUARD_CHILD") {
+            return child(&scenario.to_string_lossy());
+        }
+        let probe = || Some("Probe".to_string());
+        for (scenario, signal, marker) in [
+            ("host", SIGSEGV, probe()),
+            ("crash_through_library", SIGSEGV, probe()),
+            ("throw_through_library", SIGABRT, probe()),
+            ("free_bad", SIGSEGV, probe()),
+            ("print_bad", SIGSEGV, probe()),
+            ("abort_it", SIGABRT, probe()),
+            ("unguarded", SIGSEGV, probe()),
+            ("smash", SIGSEGV, probe()),
+            ("sent", SIGSEGV, None),
+        ] {
+            assert_eq!(run_child(scenario), (Some(signal), marker), "{scenario}");
+        }
+        // Rust's runtime reports a stack overflow and aborts.
+        let (signal, marker) = run_child("recurse");
+        assert!(matches!(signal, Some(SIGABRT | SIGSEGV)), "{signal:?}");
+        assert_eq!(marker, probe());
     }
 }
 

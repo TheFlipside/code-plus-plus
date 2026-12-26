@@ -1090,6 +1090,56 @@ pub(crate) mod doc_binding_tests {
         tabs.iter().collect()
     }
 
+    /// Several ranges, and a rectangle, survive another document being
+    /// shown for a moment.
+    fn a_swap_keeps_the_whole_selection(ui: &mut GtkUi, other: isize) {
+        use codepp_scintilla_sys as sys;
+        let editor = ui.editor;
+        let shape = || {
+            (
+                editor.send(sys::SCI_GETSELECTIONS, 0, 0),
+                editor.send(sys::SCI_SELECTIONISRECTANGLE, 0, 0),
+            )
+        };
+        let text = "abc def\nghi jkl\nmno pqr";
+        ui.set_buffer_text(text, 0);
+        editor.enable_multiple_carets();
+        editor.send(sys::SCI_SETSELECTION, 3, 0);
+        editor.send(sys::SCI_ADDSELECTION, 11, 8);
+        assert_eq!(shape(), (2, 0));
+        let several = editor.save_view();
+        let _ = ui.capture_text_from_doc(other);
+        assert_eq!(shape(), (2, 0), "several ranges");
+        assert_eq!(editor.save_view(), several, "several ranges");
+
+        editor.send(sys::SCI_SETRECTANGULARSELECTIONANCHOR, 4, 0);
+        editor.send(sys::SCI_SETRECTANGULARSELECTIONCARET, 23, 0);
+        assert_eq!(shape(), (3, 1));
+        let rectangle = editor.save_view();
+        let _ = ui.capture_text_from_doc(other);
+        assert_eq!(shape(), (3, 1), "a rectangle");
+        assert_eq!(editor.save_view(), rectangle, "a rectangle");
+
+        // Edited meanwhile, as a Replace in Files does: the caret does not
+        // go back into the middle of a character.
+        ui.set_buffer_text("ab\u{e9}", 0);
+        editor.send(sys::SCI_SETSELECTION, 2, 2);
+        let before = editor.save_view();
+        editor.send(sys::SCI_SETTEXT, 0, c"x\u{e9}y".as_ptr() as isize);
+        editor.restore_view(&before);
+        assert_eq!(editor.view_position().caret, 1);
+        // The same with nothing kept to undo, as a plugin can have it.
+        ui.set_buffer_text("ab\u{e9}", 0);
+        editor.send(sys::SCI_SETSELECTION, 2, 2);
+        editor.send(sys::SCI_SETUNDOCOLLECTION, 0, 0);
+        let before = editor.save_view();
+        editor.send(sys::SCI_SETTEXT, 0, c"x\u{e9}y".as_ptr() as isize);
+        editor.restore_view(&before);
+        editor.send(sys::SCI_SETUNDOCOLLECTION, 1, 0);
+        assert_eq!(editor.view_position().caret, 1);
+        ui.set_buffer_text("AAAA-file-A-contents", 0);
+    }
+
     /// Driven by `crate::display_tests`, not a `#[test]` of its own —
     /// see that module for why every GTK scenario in this crate has to
     /// share one test function.
@@ -1127,6 +1177,9 @@ pub(crate) mod doc_binding_tests {
             "AAAA-file-A-contents",
             "capture_text_from_doc must restore the previously bound document"
         );
+        // The user's whole selection too: the autosave makes this swap,
+        // and so does the save before every plugin command.
+        a_swap_keeps_the_whole_selection(&mut ui, doc_b);
         // A never-materialised document reads as empty, not as whatever
         // happens to be bound.
         assert_eq!(ui.capture_text_from_doc(0), "");

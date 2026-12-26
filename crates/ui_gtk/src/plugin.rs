@@ -2039,6 +2039,10 @@ fn load_lexer_plugins() {
 /// pass ran says it is loading until the pass ends
 /// ([`on_plugins_menu_shown`]). The startup restore does the same.
 fn load_pending_plugins() {
+    if plugin_load_to_start() {
+        // A plugin's first code runs now; see `on_plugin_command`.
+        crate::save_session_now();
+    }
     load_plugins_where(LoadScope::All);
     refresh_plugins_menu();
 }
@@ -3191,6 +3195,11 @@ pub(crate) fn on_plugin_command(cmd_id: i32) {
             "not running a command of a plugin whose load a quit stopped"
         );
         return;
+    }
+    if codepp_plugin_host::calling_plugin().is_none() {
+        // The user's command, not one a plugin asked for in a row: a
+        // crash in it that ends the process costs nothing typed before.
+        crate::save_session_now();
     }
     // SAFETY: `cmd` is a plugin `FuncItem.p_func`, invoked on the UI
     // thread with no arguments, per the N++ ABI, and marked as its own

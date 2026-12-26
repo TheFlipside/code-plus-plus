@@ -4542,6 +4542,35 @@ impl Shell {
         self.plugins.snapshot_for_admin()
     }
 
+    /// The plugin a crash ended the last Code++ in, as the crash left it
+    /// in `marker` ([`codepp_platform::plugin_crash_path`]), and forget
+    /// it: the file is removed, so each crash is asked about once. `None`
+    /// when there was none, or when the plugin is gone or disabled by now.
+    #[must_use]
+    pub fn take_crashed_plugin(
+        &self,
+        marker: &Path,
+    ) -> Option<codepp_plugin_host::PluginAdminEntry> {
+        use std::io::Read;
+        let mut folder = String::new();
+        let read = codepp_platform::open_regular_file(marker)
+            .and_then(|file| file.ok_or_else(codepp_platform::not_a_regular_file))
+            .and_then(|file| file.take(4096).read_to_string(&mut folder));
+        if let Err(err) = read {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return None;
+            }
+            tracing::warn!(error = ?err, "the last crash's plugin cannot be read");
+        }
+        if let Err(err) = std::fs::remove_file(marker) {
+            tracing::warn!(error = ?err, "the last crash's record stays, and is asked about again");
+        }
+        self.installed_plugins().into_iter().find(|plugin| {
+            !plugin.disabled
+                && plugin.path.parent().and_then(Path::file_name) == Some(folder.as_ref())
+        })
+    }
+
     /// Toggle a plugin's disabled flag and write the change
     /// through to `<plugins_config_dir>/disabled.txt`. Called by
     /// the Plugin Manager UI when the user clicks the per-row
@@ -19423,6 +19452,36 @@ mod tests {
             shift: false,
             key,
         }
+    }
+
+    /// The plugin a fatal crash named is found by its folder, once: the
+    /// record goes as it is read, and one that names no plugin that could
+    /// load, a folder of another case or place among them, asks nothing.
+    #[test]
+    fn a_crashed_plugin_is_asked_about_once() {
+        let (mut shell, dir) = shell_with_fake_plugins(&["cpcrash_a", "cpcrash_b"]);
+        let marker = dir.path().join("plugin-crash.txt");
+        assert!(shell.take_crashed_plugin(&marker).is_none(), "no crash");
+
+        std::fs::write(&marker, "cpcrash_b").unwrap();
+        let crashed = shell.take_crashed_plugin(&marker).expect("the plugin");
+        assert!(crashed.filename.contains("cpcrash_b"), "{crashed:?}");
+        assert!(!marker.exists());
+        assert!(shell.take_crashed_plugin(&marker).is_none(), "asked twice");
+
+        for other in ["", "gone", "../cpcrash_a", "CPCRASH_A"] {
+            std::fs::write(&marker, other).unwrap();
+            assert!(shell.take_crashed_plugin(&marker).is_none(), "{other:?}");
+            assert!(!marker.exists(), "{other:?}");
+        }
+        std::fs::write(&marker, [0xFF, 0xFE]).unwrap();
+        assert!(shell.take_crashed_plugin(&marker).is_none(), "not UTF-8");
+
+        // Straight on the registry: `set_plugin_disabled` would also
+        // write the user's disabled.txt.
+        shell.plugins.set_disabled(crashed.index, true);
+        std::fs::write(&marker, "cpcrash_b").unwrap();
+        assert!(shell.take_crashed_plugin(&marker).is_none(), "disabled");
     }
 
     #[test]

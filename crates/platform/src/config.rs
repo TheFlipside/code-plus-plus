@@ -135,6 +135,14 @@ pub fn disabled_plugins_path() -> Option<PathBuf> {
     plugins_config_dir().map(|d| d.join("disabled.txt"))
 }
 
+/// Path to `plugin-crash.txt` under [`config_dir`]: where a crash that
+/// ends Code++ leaves the name of the plugin it came from, for the next
+/// start to ask about. Only the Linux build writes one.
+#[must_use]
+pub fn plugin_crash_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("plugin-crash.txt"))
+}
+
 /// Path to `config.xml` under [`config_dir`]. Phase 4 wires this in
 /// for user settings; Phase 2 only references it for the path layout.
 #[must_use]
