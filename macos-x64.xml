@@ -3,14 +3,14 @@
   <channel>
     <title>Code++ for macOS on Intel</title>
     <item>
-      <title>Code++ 0.3.0</title>
-      <sparkle:version>0.3.0</sparkle:version>
+      <title>Code++ 0.3.5</title>
+      <sparkle:version>0.3.5</sparkle:version>
       <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
-      <enclosure url="https://git.fiedler.live/tux/code-plus-plus/releases/download/v0.3.0/codepp-macos-x64-0.3.0.zip" sparkle:edSignature="JaA9ZVC1zf6GFyrUGYgJ0xd0czWYuAdQLx0VABCxw54cTavB/MaQEdS7IeyhuCMYIXsKnEtqVVRClQsvOurYAQ==" length="6200214" type="application/octet-stream"/>
+      <enclosure url="https://git.fiedler.live/tux/code-plus-plus/releases/download/v0.3.5/codepp-macos-x64-0.3.5.zip" sparkle:edSignature="b6KO1ANN5HxH7APxVe1DUXOR+Cdwoy8SRQKzzuNZ0N3jL8aTijruUweZVil6YymmIlA+qCc0W5NKA8UQgOXDAg==" length="6317220" type="application/octet-stream"/>
     </item>
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 7Z6usX1hXo5n+s3eqA5JYXPUKr1kiVpvRN3z8VkfTkwsEACpxXggOrv8oumt712oDY//r30BxcnBMkkuAwKuDw==
+edSignature: OevI0QzIiSXePwubUVvptl9M4zCxSToqrjmbWrIVnQeg9c6bwhtmf0lPufo4UUn1uIEkjc0v5gpgaIyw4FWqDQ==
 length: 661
 -->
