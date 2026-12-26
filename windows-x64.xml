@@ -3,9 +3,9 @@
   <channel>
     <title>Code++ for Windows</title>
     <item>
-      <title>Code++ 0.3.0</title>
-      <sparkle:version>0.3.0</sparkle:version>
-      <enclosure url="https://git.fiedler.live/tux/code-plus-plus/releases/download/v0.3.0/codepp-windows-x64-0.3.0.msi" sparkle:edSignature="E9mZBfnrO/SKUXTyNmqV6jWJgdmSoxgFz3whdszenLlrb1X6TlSaC73XnfAr/OdpM92k5HBp42H7PAmur5f3CA==" length="4366336" type="application/octet-stream" sparkle:os="windows"/>
+      <title>Code++ 0.3.5</title>
+      <sparkle:version>0.3.5</sparkle:version>
+      <enclosure url="https://git.fiedler.live/tux/code-plus-plus/releases/download/v0.3.5/codepp-windows-x64-0.3.5.msi" sparkle:edSignature="rrnirNIulG+hYLj/XrlQLt2tRRKjMECAg3xp6ofWxn0XYq6O3lfIXYqUpsPf8TKVNx1Xkw9w7WGmTm6QW6sEAQ==" length="4431872" type="application/octet-stream" sparkle:os="windows"/>
     </item>
   </channel>
 </rss>
